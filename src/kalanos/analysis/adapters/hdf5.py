@@ -434,9 +434,11 @@ def _episode_labels(group: h5py.Group, *, deep: bool) -> dict[str, str]:
             and h5py.check_string_dtype(dataset.dtype) is None
         ):
             continue
+        # A label is optional: an unreadable one never refuses the episode.
         try:
             raw = dataset.asstr()[()]
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, OSError) as exc:
+            logger.debug("%s: label %r unreadable, skipping: %s", group.name, key, exc)
             continue
         # A scalar dataset reads as one string, any other as an array of them.
         label = constant_label([raw] if isinstance(raw, str) else raw.ravel().tolist())

@@ -514,3 +514,32 @@ def test_an_empty_string_dataset_gives_no_label_and_the_file_still_reads(tmp_pat
     episodes = list(Hdf5Adapter().episodes(UPath(path)))
 
     assert [e.labels for e in episodes] == [{}, {}]
+
+
+def test_an_unreadable_string_dataset_gives_no_label_and_the_file_still_reads(
+    tmp_path,
+):
+    """Verify a string dataset with a corrupt chunk is skipped as a label."""
+
+    path = tmp_path / "corrupt.hdf5"
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name in ("demo_0", "demo_1"):
+            demo = data.create_group(name)
+            demo.create_dataset("actions", data=np.zeros((4, 2), dtype=np.float32))
+            note = demo.create_dataset(
+                "note",
+                data=[b"calm"] * 64,
+                dtype="S64",
+                chunks=(64,),
+                compression="gzip",
+            )
+            chunk = note.id.get_chunk_info(0)
+            offset, size = chunk.byte_offset, chunk.size
+    with open(path, "r+b") as raw:
+        raw.seek(offset)
+        raw.write(b"\xff" * size)
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [e.labels for e in episodes] == [{"note": "calm"}, {}]
