@@ -31,6 +31,7 @@ from kalanos.analysis.models.domain import (
     Clock,
     ClockInfo,
     ClockOrigin,
+    DoneFlagCheck,
     ElementCountCheck,
     ElementCountMismatch,
     FramePayload,
@@ -59,6 +60,9 @@ logger = logging.getLogger(__name__)
 CONFIDENCE = 0.95
 
 TIME_COLUMN = "timestamp"
+
+# LeRobot marks the frame that ends an episode with this flag.
+DONE_COLUMN = "next.done"
 
 # A dataset card tag names a simulator when it starts with one of these,
 # lower-cased, so `Isaac-Sim` and `isaaclab` match `isaac`.
@@ -1154,6 +1158,43 @@ def check_element_counts(
                 )
     return ElementCountCheck(
         source_path=source_path, checked=checked, mismatches=mismatches
+    )
+
+
+def check_done_flag(frame: pl.DataFrame, source_path: UPath) -> DoneFlagCheck | None:
+    """Read the flag the episode's last row carries to mark the end of the episode.
+
+    Only a Boolean column is read: what 0/1 integers or strings mean is not guessed.
+
+    Parameters
+    ----------
+    frame : pl.DataFrame
+        The episode's rows, in source order.
+    source_path : UPath
+        The data file the rows were read from.
+
+    Returns
+    -------
+    DoneFlagCheck or None
+        The last row's flag and its `frame_index`, or its row position when the
+        data has no such column. `None` when the episode has no rows, or no
+        Boolean `next.done` column.
+    """
+
+    if (
+        DONE_COLUMN not in frame.columns
+        or frame.height == 0
+        or frame.schema[DONE_COLUMN] != pl.Boolean
+    ):
+        return None
+    last_frame = (
+        frame["frame_index"][-1] if "frame_index" in frame.columns else frame.height - 1
+    )
+    return DoneFlagCheck(
+        source_path=source_path,
+        field=DONE_COLUMN,
+        last_done=frame[DONE_COLUMN][-1],
+        last_frame=int(last_frame),
     )
 
 
