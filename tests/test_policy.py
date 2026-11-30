@@ -124,6 +124,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "schema.stats_mismatch_count":         None,
     "schema.element_count_mismatch_count": 0,
     "annotation.task_instruction_missing": 5,
+    "annotation.episode_end_not_done":     None,
 }
 # fmt: on
 

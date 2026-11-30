@@ -515,6 +515,10 @@ metrics:
     core: true
     report_only: true
 
+  # A dataset step sends an episode to review when its last row has next.done=false and another episode ends with next.done=true; the metric itself only reports.
+  annotation.episode_end_not_done:
+    report_only: true
+
 # Weights are relative and renormalise over what graded: 1 is supporting evidence, 3 a standard core check, 5 or 6 a defect that directly corrupts training.
 family_weights:
   integrity: 3

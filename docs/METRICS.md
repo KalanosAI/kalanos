@@ -465,11 +465,12 @@ Whether Kalanos read the file the way its format declares it. The metrics run at
 
 ## calibration and annotation
 
-Two families the taxonomy supports. `annotation` holds its first metric; `calibration` has none yet.
+Two families the taxonomy supports. `annotation` holds two metrics; `calibration` has none yet.
 
 | Metric | Family | Level | Unit | Definition | Threshold |
 |---|---|---|---|---|---|
 | `task_instruction_missing` | annotation | EPISODE | flag | The episode carries no task instruction, or only an empty or whitespace one. **Not applicable** when no episode in the dataset carries one: a dataset never annotated with language is not missing anything. | Report-only under the default policy: the report lists the episodes without one in a `task_instruction_missing` dataset warning. `language_conditioned` blocks them. |
+| `episode_end_not_done` | annotation | EPISODE | flag | The episode's last row, in source order, has `next.done=false`. **Not applicable** when the episode carries no Boolean `next.done` column, its data was not read, or its last row's `next.done` is null. | Report-only: a dataset step sends the episode to review, and only when at least one episode in the dataset ends with `next.done=true`. The finding names the last row's `frame_index`. |
 
 Instructions are read by the adapters — LeRobot v2/v3 from each episode's task list in `meta/`, HDF5 from an episode group's `task`, `language_instruction`, `instruction`, `lang` or `language` attribute — and every episode's instructions are in the report (`tasks`), so a reader sees what each was told. What counts as a placeholder instruction beyond an empty one is left for real recordings to show.
 
@@ -529,7 +530,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `dark_frame_pct` | default | — | — | reported, no band |
 | `bright_frame_pct` | default | — | — | reported, no band |
 
-Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
+Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
 
 An episode counts each metric once, at its worst channel, stream or camera. Its family scores are weighted means of those metrics, and its score is a weighted mean of its family scores, renormalised over the families that scored, minus a capped penalty per distinct failing metric. The dataset averages its episodes.
 
@@ -666,6 +667,7 @@ The report records, per metric, how many subjects it graded and how many it flag
 | schema | `stats_mismatch_count` | none, report-only | false |
 | schema | `element_count_mismatch_count` | 0, a contract gate that never moves the score | false |
 | annotation | `task_instruction_missing` | 5 | true |
+| annotation | `episode_end_not_done` | none, report-only | false |
 
 Family weights: integrity 3, timing 2, motion 2, vision 2, annotation 1.
 

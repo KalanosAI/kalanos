@@ -124,6 +124,10 @@ from kalanos.analysis.scoring.eligibility import (
     requirement_reasons,
     sufficiency_of,
 )
+from kalanos.analysis.scoring.episode_end import (
+    episode_end,
+    find_unfinished_episodes,
+)
 from kalanos.analysis.scoring.gate import apply_gate, gate_counts
 from kalanos.analysis.scoring.score import (
     dataset_family_tails,
@@ -593,6 +597,7 @@ def summarize(
         if instruction is not None and instruction.status is MetricStatus.REPORT_ONLY
         else None
     )
+    ends_done, end_frame, end_field = episode_end(episode) or (None, None, None)
     errors = [
         {
             "episode_id": episode.id,
@@ -619,6 +624,9 @@ def summarize(
             if stream.taxonomy_type.startswith(f"{UNMAPPED_TAXONOMY_PREFIX}.")
         ),
         ungraded_instruction_missing=ungraded_instruction_missing,
+        ends_done=ends_done,
+        end_frame=end_frame,
+        end_field=end_field,
     )
 
 
@@ -1209,6 +1217,7 @@ class ReportBuilder:
             find_duplicate_episodes([s.id for s in summaries], fingerprints)
         )
         findings.extend(duplicate_findings)
+        findings.extend(find_unfinished_episodes(summaries))
         dataset_warnings = [
             w
             for w in (

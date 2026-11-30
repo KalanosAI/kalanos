@@ -768,6 +768,30 @@ class ElementCountCheck(BaseModel):
     mismatches: list[ElementCountMismatch] = Field(default_factory=list)
 
 
+class DoneFlagCheck(BaseModel):
+    """The flag an episode's last row carries to mark the end of the episode.
+
+    Attributes
+    ----------
+    source_path : AnyPath
+        The data file the rows were read from.
+    field : str
+        The column read.
+    last_done : bool or None
+        The last row's value, in source row order. `None` when it is null.
+    last_frame : int
+        The last row's `frame_index`, or its row position in the episode
+        when the data has no such column.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source_path: AnyPath
+    field: str
+    last_done: bool | None
+    last_frame: int
+
+
 class RangeMismatch(BaseModel):
     """One episode index range field that disagrees with the data's `index` column.
 
@@ -874,6 +898,10 @@ class Episode(BaseModel):
         Each frame's values compared with the number its feature's shape declares,
         set by an adapter whose format declares a shape per feature.
         `None` when nothing was declared, or the data was not read.
+    done_flag_check : DoneFlagCheck or None
+        The flag the episode's last row carries to mark its end, set by an adapter
+        whose format marks episode completion with `next.done`.
+        `None` when the column is missing, is not Boolean, or the data was not read.
     """
 
     id: str
@@ -884,6 +912,7 @@ class Episode(BaseModel):
     layout_check: LayoutCheck | None = None
     stats_check: StatsCheck | None = None
     element_count_check: ElementCountCheck | None = None
+    done_flag_check: DoneFlagCheck | None = None
 
     @property
     def source_paths(self) -> list[UPath]:

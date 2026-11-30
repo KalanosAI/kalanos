@@ -26,6 +26,7 @@ from kalanos.analysis.adapters.lerobot.common import (
     CONFIDENCE,
     TIME_COLUMN,
     LeRobotAdapter,
+    check_done_flag,
     check_element_counts,
     check_path_template,
     check_scalar_index,
@@ -452,6 +453,11 @@ class LeRobotV2Adapter(LeRobotAdapter):
                         if materialise
                         else None
                     )
+                    done_flag_check = (
+                        check_done_flag(episode_frame, data_path)
+                        if materialise
+                        else None
+                    )
                     timestamp_dtype = timestamp_dtype_of(episode_frame[TIME_COLUMN])
                     clock = episode_clock(episode_frame, fps, timestamp_dtype)
                     timestamps = episode_frame[TIME_COLUMN].cast(pl.Float64)
@@ -521,6 +527,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     schema_check=schema_check,
                     stats_check=stats_check,
                     element_count_check=element_count_check,
+                    done_flag_check=done_flag_check,
                 )
                 if prefetcher is not None:
                     # The pipeline grades an episode before asking for the next,

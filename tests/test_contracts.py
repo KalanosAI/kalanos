@@ -72,6 +72,7 @@ BUILT_IN_DEFECTS: dict[str, Defect | None] = {
     "mean_torque": Defect.SATURATION,
     "energy_proxy": None,
     "task_instruction_missing": None,
+    "episode_end_not_done": None,
     "feature_mismatch_count": None,
     "episode_file_mismatch": None,
     "episode_not_in_metadata": None,

@@ -183,6 +183,13 @@ class EpisodeSummary(BaseModel):
     ungraded_instruction_missing : bool or None
         Whether it has no task instruction, when the policy does not grade that.
         `None` when the metric did not run or the policy grades it.
+    ends_done : bool or None
+        Whether its last row has `next.done=true`.
+        `None` when `annotation.episode_end_not_done` did not compute a value.
+    end_frame : int or None
+        That last row's `frame_index`, `None` with `ends_done`.
+    end_field : str or None
+        The column that marks the last row, `None` with `ends_done`.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -199,3 +206,6 @@ class EpisodeSummary(BaseModel):
     operational_errors: list[dict[str, str]]
     unmapped_types: frozenset[str]
     ungraded_instruction_missing: bool | None
+    ends_done: bool | None = None
+    end_frame: int | None = None
+    end_field: str | None = None
