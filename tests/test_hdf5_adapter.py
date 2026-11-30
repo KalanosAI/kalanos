@@ -470,3 +470,47 @@ def test_channels_carry_the_dataset_dtype():
 
     assert actions.channels
     assert {c.source_dtype for c in actions.channels} == {expected}
+
+
+def test_a_constant_string_dataset_is_a_label_and_an_attribute_is_not(tmp_path):
+    """Verify string datasets with one value become labels, and attributes never do."""
+
+    path = tmp_path / "labelled.hdf5"
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name, target in (("demo_0", "blue"), ("demo_1", "red")):
+            demo = data.create_group(name)
+            demo.attrs["model_file"] = "<mujoco/>"
+            demo.create_dataset("actions", data=np.zeros((4, 2), dtype=np.float32))
+            demo.create_dataset(
+                "target", data=[target] * 4, dtype=h5py.string_dtype("utf-8")
+            )
+            demo.create_dataset("note", data=np.bytes_("calm"))
+            demo.create_dataset(
+                "phase",
+                data=["reach", "grasp", "lift", "lift"],
+                dtype=h5py.string_dtype("utf-8"),
+            )
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [e.labels for e in episodes] == [
+        {"target": "blue", "note": "calm"},
+        {"target": "red", "note": "calm"},
+    ]
+
+
+def test_an_empty_string_dataset_gives_no_label_and_the_file_still_reads(tmp_path):
+    """Verify a string dataset with no dataspace is skipped as a label."""
+
+    path = tmp_path / "empty.hdf5"
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name in ("demo_0", "demo_1"):
+            demo = data.create_group(name)
+            demo.create_dataset("actions", data=np.zeros((4, 2), dtype=np.float32))
+            demo.create_dataset("note", data=h5py.Empty("S10"))
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [e.labels for e in episodes] == [{}, {}]

@@ -15,7 +15,7 @@ import logging
 import re
 import zlib
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, cast, overload
 
 # External
@@ -574,7 +574,9 @@ def with_coverage(
 
 
 def summarize(
-    episode: GradedEpisode, requirements: RequirementsSection
+    episode: GradedEpisode,
+    requirements: RequirementsSection,
+    labels: Mapping[str, str] | None = None,
 ) -> EpisodeSummary:
     """Take what every dataset-level step reads of one graded episode.
 
@@ -584,6 +586,8 @@ def summarize(
         A graded episode carrying its coverage ledger.
     requirements : RequirementsSection
         What a pass needs under this scope.
+    labels : Mapping[str, str] or None
+        The labels its source episode carried, which a graded episode does not keep.
 
     Returns
     -------
@@ -611,6 +615,8 @@ def summarize(
         id=episode.id,
         source_paths=episode.source_paths,
         first_task=next((t for t in (episode.tasks or []) if t.strip()), None),
+        tasks=tuple(episode.tasks or ()),
+        labels=dict(labels or {}),
         score=episode.score,
         requirement_reasons=requirement_reasons(episode, requirements),
         camera_samples=camera_samples(episode),
@@ -1076,7 +1082,9 @@ class ReportBuilder:
                         stored_cohort_input(item.episode, spec)
                     )
         graded_episode = with_coverage(graded_episode, self._requirements, results)
-        self._summaries.append(summarize(graded_episode, self._requirements))
+        self._summaries.append(
+            summarize(graded_episode, self._requirements, item.episode.labels)
+        )
         self._ledgers.append(graded_episode.coverage)
         if len(self._ledgers) >= _LEDGERS_HELD:
             self._ledgers = _merged(self._ledgers)

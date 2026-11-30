@@ -1308,6 +1308,28 @@ def test_a_text_feature_leaves_the_episodes_gradable(tmp_path):
     )
     for episode in episodes:
         assert all(s.source_field != "note" for s in episode.streams)
+        assert episode.labels == {"note": "calm"}
+
+
+def test_a_text_feature_that_varies_within_an_episode_is_no_label(tmp_path):
+    """Verify a string feature taking two values in one episode gives no label."""
+
+    root = _with_features(
+        tmp_path / "lerobot_v3_tiny",
+        {"note": {"dtype": "string", "shape": [1], "names": None}},
+        lambda height: [
+            pl.Series(
+                "note",
+                ["calm" if row % 2 else "busy" for row in range(height)],
+                dtype=pl.String,
+            )
+        ],
+    )
+
+    episodes = list(LeRobotV3Adapter().episodes(root))
+
+    assert len(episodes) == 2
+    assert all(episode.labels == {} for episode in episodes)
 
 
 def test_a_boolean_feature_is_still_read(tmp_path):

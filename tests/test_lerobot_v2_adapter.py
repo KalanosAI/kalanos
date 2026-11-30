@@ -351,6 +351,27 @@ def test_language_features_are_skipped_and_the_rest_reads(tmp_path):
         }
 
 
+def test_a_constant_text_feature_is_read_as_a_label(tmp_path):
+    """Verify a string feature holding one value per episode becomes its label."""
+
+    root = tmp_path / "lerobot_v2_1_tiny"
+    shutil.copytree(str(LEROBOT_V2_1_FIXTURE), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["note"] = {"dtype": "string", "shape": [1], "names": None}
+    info_path.write_text(json.dumps(info))
+    for data_path in (root / "data").rglob("*.parquet"):
+        frame = pl.read_parquet(data_path)
+        frame.with_columns(
+            pl.Series("note", ["calm"] * frame.height, dtype=pl.String)
+        ).write_parquet(data_path)
+
+    episodes = _episodes(UPath(root))
+
+    assert episodes
+    assert all(episode.labels == {"note": "calm"} for episode in episodes)
+
+
 @pytest.mark.parametrize("fixture", [LEROBOT_V2_0_FIXTURE, LEROBOT_V2_1_FIXTURE])
 @pytest.mark.parametrize("tier", [ExecutionTier.STANDARD, ExecutionTier.METADATA])
 def test_every_fixture_episode_agrees_with_its_declared_features(fixture, tier):

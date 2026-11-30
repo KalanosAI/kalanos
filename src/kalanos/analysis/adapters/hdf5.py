@@ -30,6 +30,7 @@ from upath import UPath
 # Internal
 from kalanos.analysis.adapters.registry import adapter
 from kalanos.analysis.entry_points import MissingDependency
+from kalanos.analysis.inference.labels import constant_label
 from kalanos.analysis.inference.regularity import regularity
 from kalanos.analysis.inference.roles import roles
 from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
@@ -404,6 +405,46 @@ def _recorded_timebase(
     return None
 
 
+def _episode_labels(group: h5py.Group, *, deep: bool) -> dict[str, str]:
+    """Read the episode's labels from the string datasets in its group.
+
+    Attributes are left out, since they hold configuration
+    such as a simulator model's XML.
+
+    Parameters
+    ----------
+    group : h5py.Group
+        The episode's group.
+    deep : bool
+        Whether to walk every depth, as `_episode_streams` does for a whole file.
+
+    Returns
+    -------
+    dict[str, str]
+        Each string dataset holding one non-blank value throughout,
+        by its key in the group.
+    """
+
+    reachable = _deep_datasets(group) if deep else _shallow_datasets(group)
+    labels = {}
+    for key, dataset in reachable:
+        # A dataset with no dataspace has no value to read.
+        if dataset.shape is None or (
+            dataset.dtype.kind not in "SU"
+            and h5py.check_string_dtype(dataset.dtype) is None
+        ):
+            continue
+        try:
+            raw = dataset.asstr()[()]
+        except UnicodeDecodeError:
+            continue
+        # A scalar dataset reads as one string, any other as an array of them.
+        label = constant_label([raw] if isinstance(raw, str) else raw.ravel().tolist())
+        if label is not None:
+            labels[key] = label
+    return labels
+
+
 def _episode_streams(
     group: h5py.Group,
     dictionary: Dictionary,
@@ -628,6 +669,7 @@ class Hdf5Adapter:
                             rate_hz,
                             deep=layout.whole_file,
                         )
+                        labels = _episode_labels(group, deep=layout.whole_file)
                     except Exception as exc:
                         raise AdapterRefusal(path, f"{group.name}: {exc}") from exc
                     yield Episode(
@@ -636,6 +678,7 @@ class Hdf5Adapter:
                         tasks=None
                         if task_map is None
                         else task_map.get(group.name, []),
+                        labels=labels,
                     )
         except AdapterRefusal:
             raise
