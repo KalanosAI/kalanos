@@ -188,7 +188,7 @@ class PayloadFingerprint(BaseModel):
 class MotionAcrossLabels(BaseModel):
     """Episodes with identical numeric payloads under more than one label.
 
-    It lives only for the run, to write one dataset warning, and no report carries it.
+    It lives only for the run, to write one warning, which quotes its label values.
 
     Attributes
     ----------

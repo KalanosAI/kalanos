@@ -882,7 +882,8 @@ class Episode(BaseModel):
     labels : dict[str, str]
         Each string source field that holds one non-blank value across the episode,
         such as the target a scripted motion was recorded for, by field name.
-        Grading reads it to tell episodes apart, and no report carries it.
+        Grading reads it to tell episodes apart. The report has no field for it,
+        but the `identical_motion_across_labels` warning quotes shared values.
     split : str or None
         The dataset split the source assigns this episode, such as `train`,
         `None` when it assigns none.
