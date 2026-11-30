@@ -728,8 +728,8 @@ class NearDuplicateSummary(BaseModel):
     episodes_compared : int
         The representatives the near search compared.
     pairs_compared : int
-        The pairs among them, summed over the groups of episodes
-        that hold the same streams and channels.
+        The pairs among them recorded under the same task instructions and labels,
+        summed over the groups of episodes that hold the same streams and channels.
     pairs_near : int
         Of those, the pairs within `limit` whose row counts also agree.
     pairs_listed : int
@@ -737,6 +737,10 @@ class NearDuplicateSummary(BaseModel):
         every one of `pairs_near`,
         or, when there are too many to list, those among the nearest
         `max_partners` of either episode.
+    pairs_across_labels : int or None
+        The near pairs left out because their episodes differ in task instructions
+        or labels, counted like `pairs_near`.
+        `None` in a report written before it was counted.
     episodes_with_partner : int
         The episodes, copies included, with at least one near partner.
     median_nearest_nrmse : float or None
@@ -745,7 +749,8 @@ class NearDuplicateSummary(BaseModel):
         `None` when `pairs_near` is 0.
     saturated : bool
         Whether more than half the compared pairs are near,
-        and there are more near pairs than compared episodes.
+        and there are more near pairs than compared episodes
+        that share task instructions and labels with another.
         The limit then does not separate copies from re-runs in this dataset,
         so no near-duplicate finding is emitted;
         the exact tier still applies, and `Report.duplicates` keeps the nearest pairs.
@@ -757,6 +762,7 @@ class NearDuplicateSummary(BaseModel):
     pairs_compared: int
     pairs_near: int
     pairs_listed: int
+    pairs_across_labels: int | None = None
     episodes_with_partner: int
     median_nearest_nrmse: float | None
     saturated: bool
@@ -803,6 +809,11 @@ class DatasetWarning(BaseModel):
         of its members; each was graded separately under `feature[index]`
         and no meaning was inferred from the name;
         the message names the feature, the name and the indices.
+        `identical_motion_across_labels`: episodes recorded under different labels
+        or task instructions hold identical numeric payloads, so none of them
+        is a duplicate of another;
+        the message names the streams and counts the largest group's episodes
+        per label, up to 10 labels, and says camera footage was not compared.
     message : str
         The warning, stated for a reader.
     """
@@ -820,6 +831,7 @@ class DatasetWarning(BaseModel):
         "hdr_transfer",
         "interlaced",
         "duplicate_channel_label",
+        "identical_motion_across_labels",
     ]
     message: str
 

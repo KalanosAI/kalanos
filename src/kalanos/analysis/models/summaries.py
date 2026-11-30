@@ -163,6 +163,11 @@ class EpisodeSummary(BaseModel):
         The files it was read from.
     first_task : str or None
         Its first non-blank task instruction.
+    tasks : tuple[str, ...]
+        Every task instruction it was recorded under, blank ones included.
+    labels : dict[str, str]
+        Each string source field holding one value across it, by field name,
+        which the duplicate check compares.
     score : ScoreResult
         Its score, before eligibility sets `train_ready`.
     requirement_reasons : list[EligibilityReason]
@@ -197,6 +202,8 @@ class EpisodeSummary(BaseModel):
     id: str
     source_paths: list[AnyPath]
     first_task: str | None
+    tasks: tuple[str, ...]
+    labels: dict[str, str]
     score: ScoreResult
     requirement_reasons: list[EligibilityReason]
     camera_samples: list[CameraSample]

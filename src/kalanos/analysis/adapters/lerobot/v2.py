@@ -36,6 +36,7 @@ from kalanos.analysis.adapters.lerobot.common import (
     declared_series_streams,
     describe_from_info,
     episode_clock,
+    episode_labels,
     feature_plan,
     read_info,
     sampling_is_regular,
@@ -458,6 +459,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                         if materialise
                         else None
                     )
+                    labels = episode_labels(episode_frame, plan) if materialise else {}
                     timestamp_dtype = timestamp_dtype_of(episode_frame[TIME_COLUMN])
                     clock = episode_clock(episode_frame, fps, timestamp_dtype)
                     timestamps = episode_frame[TIME_COLUMN].cast(pl.Float64)
@@ -523,6 +525,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     id=f"episode_{episode_index:06d}",
                     streams=streams,
                     tasks=None if task_map is None else task_map.get(episode_index, []),
+                    labels=labels,
                     split=split_of(info, episode_index),
                     schema_check=schema_check,
                     stats_check=stats_check,

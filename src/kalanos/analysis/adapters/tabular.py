@@ -22,6 +22,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.inference import infer_schema, roles
+from kalanos.analysis.inference.labels import frame_labels
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.dictionary import Dictionary, GroupHintKind, normalise_name
 from kalanos.analysis.models.domain import (
@@ -607,6 +608,9 @@ class TabularAdapter(ABC):
             _warn_on_duplicate_axes(stem, axis_by_column, path=path)
             ordered = _order_by_axis(group_columns, axis_by_column)
             stems.append((stem, taxonomy_type, ordered, axis_by_column))
+        labels = frame_labels(
+            frame, [name for name in frame.columns if name not in excluded]
+        )
 
         # Step 7: build one Stream per stem group, within every instance group.
         streams: list[Stream] = []
@@ -656,4 +660,4 @@ class TabularAdapter(ABC):
             logger.info("%s: %d stream(s) left unmapped", path, unmapped_count)
 
         # Step 8: a tabular file is one recording.
-        yield Episode(id=path.stem, streams=streams)
+        yield Episode(id=path.stem, streams=streams, labels=labels)

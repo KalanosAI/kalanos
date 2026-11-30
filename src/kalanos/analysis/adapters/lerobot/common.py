@@ -21,6 +21,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters.video import DeclaredFormat
+from kalanos.analysis.inference.labels import frame_labels
 from kalanos.analysis.inference.regularity import regularity
 from kalanos.analysis.inference.roles import roles
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
@@ -1429,6 +1430,26 @@ def series_streams(
             )
         )
     return streams
+
+
+def episode_labels(episode_frame: pl.DataFrame, plan: FeaturePlan) -> dict[str, str]:
+    """Read the episode's labels from its series features that hold text.
+
+    Parameters
+    ----------
+    episode_frame : pl.DataFrame
+        The episode's own rows, every column read.
+    plan : FeaturePlan
+        The dataset's resolved feature plan.
+
+    Returns
+    -------
+    dict[str, str]
+        Each `plan.series` feature holding one non-blank string on every row,
+        by feature key.
+    """
+
+    return frame_labels(episode_frame, plan.series)
 
 
 def with_episode_clock(

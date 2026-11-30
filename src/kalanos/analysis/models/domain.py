@@ -879,6 +879,11 @@ class Episode(BaseModel):
         as the source stores them, blank strings included. `None` when the dataset
         carries no instruction for any episode, so an absent one is not a defect;
         an empty list when the dataset carries them but this episode has none.
+    labels : dict[str, str]
+        Each string source field that holds one non-blank value across the episode,
+        such as the target a scripted motion was recorded for, by field name.
+        Grading reads it to tell episodes apart. The report has no field for it,
+        but the `identical_motion_across_labels` warning quotes shared values.
     split : str or None
         The dataset split the source assigns this episode, such as `train`,
         `None` when it assigns none.
@@ -907,6 +912,7 @@ class Episode(BaseModel):
     id: str
     streams: list[Stream] = Field(default_factory=list)
     tasks: list[str] | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
     split: str | None = None
     schema_check: SchemaCheck | None = None
     layout_check: LayoutCheck | None = None

@@ -10,6 +10,13 @@ so this pass compares the numeric payloads of every pair of episodes after gradi
 - a near duplicate lies within `_NEAR_RMSE` once each trajectory is resampled
   and normalized, and is only reported.
 
+Both tiers compare only episodes recorded under the same task instructions
+and holding the same labels,
+the string fields an adapter found constant across an episode.
+A label value counts only when two or more episodes hold it.
+Identical payloads under different labels are reported once,
+in `Report.dataset_warnings`.
+
 `Report.duplicates` stores each pair once, as episode indices,
 and every near pair up to `_MAX_LISTED_PAIRS`.
 A finding gives its partner count and lists no partner,
@@ -39,6 +46,7 @@ import json
 import math
 import statistics
 import struct
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -105,6 +113,15 @@ _UNCALIBRATED = {
     "reason": "candidate cross-episode rule; not calibrated",
 }
 _NO_NUMPY = "resampling trajectories needs numpy; add kalanos[numeric]"
+# The most per-label counts the identical-motion warning lists.
+_MAX_LISTED_LABELS = 10
+_EXACT_EVIDENCE = {
+    "compared": "numeric payloads, task instructions and labels",
+    "footage": "not compared",
+}
+# The most characters of one instruction or label value the warning shows,
+# so a long string field, such as a robot description, does not fill the message.
+_MAX_SHOWN_CHARS = 80
 _TOO_FEW = (
     "fewer than two episodes hold the same numeric streams and channels"
     " and could be resampled"
@@ -115,6 +132,9 @@ _TOO_FEW = (
 StreamKey = tuple[str, str | None, str | None, int]
 # Receives a block of confirmed pairs: row indices `i < j` and their distances.
 Emit = Callable[["np.ndarray", "np.ndarray", "np.ndarray"], None]
+# An episode's task instructions, then its value of each shared label,
+# `None` where it holds none or a value no other episode holds.
+LabelIdentity = tuple[tuple[str, ...], tuple[str | None, ...]]
 
 
 # ░█▄█░█▀█░█▀▄░█▀▀░█░░░█▀▀
@@ -163,6 +183,33 @@ class PayloadFingerprint(BaseModel):
     means: list[float] | None = None
     variances: list[float] | None = None
     varies: bool
+
+
+class MotionAcrossLabels(BaseModel):
+    """Episodes with identical numeric payloads under more than one label.
+
+    It lives only for the run, to write one warning, which quotes its label values.
+
+    Attributes
+    ----------
+    episodes : int
+        How many episodes share the payloads.
+    first : int
+        The earliest of them, as its index in the pass's episode ids.
+    fields : list[str]
+        The source fields their payloads were read from,
+        or the taxonomy type of a stream with no source field, sorted.
+    counts : list of tuple of (str, int)
+        Per label identity, the values that differ within the group and how many
+        episodes hold them, most first, then by text.
+        Task instructions are joined by `"; "`, and each part by `" / "`.
+        Each instruction and value is on one line and at most `_MAX_SHOWN_CHARS` long.
+    """
+
+    episodes: int
+    first: int
+    fields: list[str]
+    counts: list[tuple[str, int]]
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -760,6 +807,177 @@ def _within_duration(n_rows: "np.ndarray", emit: Emit) -> Emit:
     return filtered
 
 
+def _same_labels(identities: list[int], emit: Emit, dropped: list[int]) -> Emit:
+    """Wrap `emit` so it receives only the pairs whose label identities are equal.
+
+    Parameters
+    ----------
+    identities : list of int
+        Each row's label identity, as a code equal for equal identities.
+    emit : Emit
+        Receives the pairs recorded under the same labels and task instructions.
+    dropped : list of int
+        Receives each block's count of pairs left out.
+
+    Returns
+    -------
+    Emit
+        The filtering emit.
+    """
+
+    numpy = load_numpy()
+    assert numpy is not None
+    codes = numpy.asarray(identities, dtype=numpy.int64)
+
+    def filtered(i: "np.ndarray", j: "np.ndarray", distance: "np.ndarray") -> None:
+        """Pass on the block's pairs whose label identities are equal.
+
+        Parameters
+        ----------
+        i, j : numpy.ndarray
+            The pairs' rows, `i < j`.
+        distance : numpy.ndarray
+            Their normalized RMSE.
+        """
+
+        keep = codes[i] == codes[j]
+        dropped.append(int(len(keep) - keep.sum()))
+        emit(i[keep], j[keep], distance[keep])
+
+    return filtered
+
+
+def _shared_values(
+    labels: Mapping[str, Mapping[str, str]], episode_ids: Sequence[str]
+) -> dict[str, set[str]]:
+    """The label values that can tell episodes apart.
+
+    A value only one episode holds, such as a per-episode id, tells nothing
+    about which episodes were recorded alike, so it is left out.
+
+    Parameters
+    ----------
+    labels : Mapping
+        Each episode's labels by episode id.
+    episode_ids : Sequence[str]
+        The episodes to count values over.
+
+    Returns
+    -------
+    dict[str, set[str]]
+        Each label name with a value that two or more of `episode_ids` hold,
+        mapped to those values, in sorted name order.
+    """
+
+    held = Counter(
+        (name, value)
+        for episode_id in episode_ids
+        for name, value in labels.get(episode_id, {}).items()
+    )
+    shared: dict[str, set[str]] = {}
+    for (name, value), count in sorted(held.items()):
+        if count > 1:
+            shared.setdefault(name, set()).add(value)
+    return shared
+
+
+def _shown(text: str) -> str:
+    """Collapse a value's whitespace and shorten it to `_MAX_SHOWN_CHARS`.
+
+    Parameters
+    ----------
+    text : str
+        An instruction or label value.
+
+    Returns
+    -------
+    str
+        The value on one line, ending in `…` when it was shortened.
+    """
+
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= _MAX_SHOWN_CHARS:
+        return collapsed
+    return f"{collapsed[: _MAX_SHOWN_CHARS - 1]}…"
+
+
+def _motion_group(
+    ids: list[str],
+    keys: list[StreamKey],
+    identity: Mapping[str, LabelIdentity],
+    shared: list[str],
+    order: Mapping[str, int],
+) -> MotionAcrossLabels:
+    """Describe a group of identical payloads held under several label identities.
+
+    Parameters
+    ----------
+    ids : list of str
+        The group's episodes, in episode order.
+    keys : list of tuple
+        The stream keys their payloads sit at.
+    identity : Mapping
+        Each episode's label identity.
+    shared : list of str
+        The label names that label identities hold values of, in order.
+    order : Mapping
+        Each episode's index in the pass's episode ids.
+
+    Returns
+    -------
+    MotionAcrossLabels
+        The group, its counts naming only the values that differ within it.
+    """
+
+    held = Counter(identity[episode_id] for episode_id in ids)
+    tasks_differ = len({tasks for tasks, _values in held}) > 1
+    differing = [
+        index
+        for index in range(len(shared))
+        if len({values[index] for _tasks, values in held}) > 1
+    ]
+
+    def text(label: LabelIdentity) -> str:
+        """Name a label identity by its parts that differ within the group.
+
+        Parameters
+        ----------
+        label : LabelIdentity
+            One of the group's label identities.
+
+        Returns
+        -------
+        str
+            The differing parts, joined by `" / "`.
+        """
+
+        tasks, values = label
+        parts = (
+            ["; ".join(_shown(task) for task in tasks) or "no task"]
+            if tasks_differ
+            else []
+        )
+        for index in differing:
+            value = values[index]
+            parts.append(
+                _shown(value)
+                if value is not None
+                else f"with no shared {shared[index]}"
+            )
+        return " / ".join(parts)
+
+    counts = sorted(
+        ((text(label), count) for label, count in held.items()),
+        key=lambda item: (-item[1], item[0]),
+    )
+    return MotionAcrossLabels(
+        episodes=len(ids),
+        first=order[ids[0]],
+        fields=sorted({key[2] if key[2] is not None else key[0] for key in keys}),
+        counts=counts,
+    )
+
+
 def _finding(
     episode_id: str,
     tier: Literal["exact", "near"],
@@ -811,13 +1029,26 @@ def _finding(
 def find_duplicate_episodes(
     episode_ids: Sequence[str],
     fingerprints: Mapping[str, Mapping[StreamKey, PayloadFingerprint]],
-) -> tuple[DuplicateEpisodes, list[Finding], NearDuplicateSummary | None, Variation]:
+    labels: Mapping[str, Mapping[str, str]] | None = None,
+    tasks: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[
+    DuplicateEpisodes,
+    list[Finding],
+    NearDuplicateSummary | None,
+    Variation,
+    list[MotionAcrossLabels],
+]:
     """Pair the episodes whose numeric payloads are identical or nearly so.
 
     Only episodes whose fingerprinted streams sit at the same keys
     with the same channels are compared,
     and an episode whose every channel is constant takes no part,
     since two such episodes would pair whatever they recorded.
+    Two episodes pair only when they also share a label identity:
+    the same non-blank task instructions, trimmed and each counted once,
+    and the same value of every label, where a value only one episode holds
+    reads as none.
+    Identical payloads under several label identities are returned as one group.
 
     Episodes that hash identically form a group, which the earliest of them stands for,
     so that k copies give k - 1 pairs rather than one for every two of them:
@@ -846,6 +1077,10 @@ def find_duplicate_episodes(
         `Report.episodes` must keep this order.
     fingerprints : Mapping
         Each episode's fingerprints by episode id, as grading collected them.
+    labels : Mapping or None
+        Each episode's labels by episode id. `None` when there are none.
+    tasks : Mapping or None
+        Each episode's task instructions by episode id. `None` when there are none.
 
     Returns
     -------
@@ -858,10 +1093,29 @@ def find_duplicate_episodes(
         `None` when no group reached the near search.
     motion_variation : Variation
         How much the covered episodes' trajectories differ from each other.
+    motion_groups : list of MotionAcrossLabels
+        Each group of identical payloads held under more than one label identity.
     """
 
-    # Step 1: each taking part episode's fingerprints, grouped by what they hold.
+    # Step 1: each taking part episode's fingerprints, grouped by what they hold,
+    # and its label identity.
     order = {episode_id: index for index, episode_id in enumerate(episode_ids)}
+    labels = labels or {}
+    tasks = tasks or {}
+    shared_values = _shared_values(labels, episode_ids)
+    shared = list(shared_values)
+    identity: dict[str, LabelIdentity] = {
+        episode_id: (
+            tuple(sorted({t.strip() for t in tasks.get(episode_id, ()) if t.strip()})),
+            tuple(
+                value if value in shared_values[name] else None
+                for name in shared
+                for value in [labels.get(episode_id, {}).get(name)]
+            ),
+        )
+        for episode_id in episode_ids
+    }
+    motion_groups: list[MotionAcrossLabels] = []
     groups: dict[tuple, list[tuple[str, dict[StreamKey, PayloadFingerprint]]]] = {}
     for episode_id in episode_ids:
         prints = dict(fingerprints.get(episode_id, {}))
@@ -879,6 +1133,11 @@ def find_duplicate_episodes(
     searched: list[tuple[list[str], _Nearest]] = []
     listed = _Listed()
     episodes_compared = pairs_compared = pairs_near = 0
+    # The representatives that share a label identity with another,
+    # which are all that the saturation check weighs pairs against.
+    episodes_comparable = 0
+    # Each searched block's near pairs left out for differing label identities.
+    across_labels: list[int] = []
     nearest_distances: list[float] = []
     numpy = load_numpy()
     # The most resampled episodes in any group,
@@ -896,13 +1155,21 @@ def find_duplicate_episodes(
         if len(members) < 2:
             continue
 
-        # Step 2: exact copies hash identically, row count included, on every key.
+        # Step 2: exact copies hash identically, row count included, on every key,
+        # under the same label identity.
         by_hash: dict[tuple, list[str]] = {}
+        by_payload: dict[tuple, list[str]] = {}
         for episode_id, prints in members:
-            identity = tuple((prints[k].sha256, prints[k].n_rows) for k in keys)
-            by_hash.setdefault(identity, []).append(episode_id)
+            payload = tuple((prints[k].sha256, prints[k].n_rows) for k in keys)
+            by_hash.setdefault((payload, identity[episode_id]), []).append(episode_id)
+            by_payload.setdefault(payload, []).append(episode_id)
         for ids in by_hash.values():
             copies[ids[0]] = ids
+        motion_groups.extend(
+            _motion_group(ids, keys, identity, shared, order)
+            for ids in by_payload.values()
+            if len({identity[episode_id] for episode_id in ids}) > 1
+        )
 
         # Step 3: near pairs, among the earliest episodes of the groups
         # resampled on every key. Copies resample to the same points,
@@ -933,15 +1200,27 @@ def find_duplicate_episodes(
         )
         nearest = _Nearest(len(ids), [len(copies[episode_id]) for episode_id in ids])
         listed.group = len(searched)
+        # Equal identities share a code, which the filter compares.
+        codes: dict[LabelIdentity, int] = {}
+        rows_identity = [
+            codes.setdefault(identity[episode_id], len(codes)) for episode_id in ids
+        ]
         _search(
             vectors,
             _NEAR_RMSE,
-            _within_duration(n_rows, _fan_out(nearest.add, listed.add)),
+            _within_duration(
+                n_rows,
+                _same_labels(
+                    rows_identity, _fan_out(nearest.add, listed.add), across_labels
+                ),
+            ),
         )
 
         searched.append((ids, nearest))
         episodes_compared += len(ids)
-        pairs_compared += len(ids) * (len(ids) - 1) // 2
+        per_identity = Counter(rows_identity).values()
+        episodes_comparable += sum(count for count in per_identity if count > 1)
+        pairs_compared += sum(count * (count - 1) // 2 for count in per_identity)
         pairs_near += nearest.total
         for row in numpy.flatnonzero(nearest.counts).tolist():
             nearest_distance = float(nearest.distance[row, 0])
@@ -993,13 +1272,14 @@ def find_duplicate_episodes(
             pairs_compared=pairs_compared,
             pairs_near=pairs_near,
             pairs_listed=len(found),
+            pairs_across_labels=sum(across_labels),
             episodes_with_partner=sum(len(copies[rep]) for rep in near),
             median_nearest_nrmse=(
                 statistics.median(nearest_distances) if nearest_distances else None
             ),
             saturated=(
                 pairs_near > _SATURATED_SHARE * pairs_compared
-                and pairs_near > episodes_compared
+                and pairs_near > episodes_comparable
             ),
         )
 
@@ -1015,7 +1295,7 @@ def find_duplicate_episodes(
     for ids in copies.values():
         if len(ids) > 1:
             for episode_id in ids:
-                made[(episode_id, "exact")] = (len(ids) - 1, {})
+                made[(episode_id, "exact")] = (len(ids) - 1, _EXACT_EVIDENCE)
     if summary is not None and not summary.saturated:
         for rep, (nearest_distance, count) in near.items():
             evidence = {
@@ -1030,7 +1310,7 @@ def find_duplicate_episodes(
             made.items(), key=lambda item: (order[item[0][0]], item[0][1])
         )
     ]
-    return pairs, findings, summary, motion_variation
+    return pairs, findings, summary, motion_variation, motion_groups
 
 
 def near_duplicate_warning(
@@ -1066,4 +1346,68 @@ def near_duplicate_warning(
             " the near-duplicate check cannot tell copies from re-runs here,"
             " so no episode carries a near-duplicate finding."
         ),
+    )
+
+
+def _joined(names: Sequence[str]) -> str:
+    """Join names as `a`, `a and b`, or `a, b and c`.
+
+    Parameters
+    ----------
+    names : Sequence[str]
+        The names, in order.
+
+    Returns
+    -------
+    str
+        The names joined for a sentence, empty when there are none.
+    """
+
+    if len(names) < 2:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def identical_motion_warning(
+    groups: Sequence[MotionAcrossLabels],
+) -> DatasetWarning | None:
+    """The dataset warning for identical payloads recorded under several labels.
+
+    Parameters
+    ----------
+    groups : Sequence[MotionAcrossLabels]
+        The groups `find_duplicate_episodes` returned.
+
+    Returns
+    -------
+    DatasetWarning or None
+        The warning, giving the largest group's episodes per label,
+        and how many groups and episodes there are when there are several.
+        `None` when there is no group.
+    """
+
+    if not groups:
+        return None
+    largest = min(groups, key=lambda group: (-group.episodes, group.first))
+    listed = [f"{n:,} {text}" for text, n in largest.counts[:_MAX_LISTED_LABELS]]
+    counts = ", ".join(listed)
+    if len(largest.counts) > _MAX_LISTED_LABELS:
+        more = len(largest.counts) - _MAX_LISTED_LABELS
+        counts += f", and {more} more {'label' if more == 1 else 'labels'}"
+    fields = _joined(largest.fields)
+    if len(groups) == 1:
+        message = (
+            f"{largest.episodes:,} episodes share identical {fields} sequences:"
+            f" {counts}."
+        )
+    else:
+        total = sum(group.episodes for group in groups)
+        message = (
+            f"{total:,} episodes in {len(groups)} groups share identical {fields}"
+            f" sequences across labels; the largest has {largest.episodes:,}:"
+            f" {counts}."
+        )
+    return DatasetWarning(
+        code="identical_motion_across_labels",
+        message=f"{message} Camera footage was not compared.",
     )
