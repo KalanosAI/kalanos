@@ -28,6 +28,7 @@ from kalanos.analysis.scoring.duplicates import (
     _search,
     close_pairs,
     find_duplicate_episodes,
+    identical_motion_warning,
     near_duplicate_warning,
     payload_fingerprint,
 )
@@ -38,6 +39,10 @@ from kalanos.analysis.scoring.duplicates import (
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
 CHANNELS = ["joint_0", "joint_1", "joint_2"]
+_EXACT_EVIDENCE = {
+    "compared": "numeric payloads, task instructions and labels",
+    "footage": "not compared",
+}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -62,9 +67,13 @@ def _arm(
     )
 
 
-def _run(*frames: pl.DataFrame):
+def _pass(
+    *frames: pl.DataFrame,
+    labels: list[dict[str, str]] | None = None,
+    tasks: list[list[str]] | None = None,
+):
     """Run the pass over one episode per frame, each a single numeric stream,
-    and return its pairs, findings, near-duplicate summary and motion variation."""
+    with `labels` and `tasks` given per frame, and return all it returns."""
 
     score = ScoreResult(
         level=Level.EPISODE, score=None, grade=None, train_ready=None, n_contributing=0
@@ -80,7 +89,33 @@ def _run(*frames: pl.DataFrame):
     for episode, frame in zip(episodes, frames, strict=True):
         fingerprint = payload_fingerprint(frame, list(frame.columns))
         fingerprints[episode.id] = {key: fingerprint} if fingerprint else {}
-    return find_duplicate_episodes([e.id for e in episodes], fingerprints)
+    ids = [e.id for e in episodes]
+    return find_duplicate_episodes(
+        ids,
+        fingerprints,
+        labels=None if labels is None else dict(zip(ids, labels, strict=True)),
+        tasks=None if tasks is None else dict(zip(ids, tasks, strict=True)),
+    )
+
+
+def _run(
+    *frames: pl.DataFrame,
+    labels: list[dict[str, str]] | None = None,
+    tasks: list[list[str]] | None = None,
+):
+    """Run the pass over one episode per frame, each a single numeric stream,
+    and return its pairs, findings, near-duplicate summary and motion variation."""
+
+    pairs, findings, summary, motion, _groups = _pass(
+        *frames, labels=labels, tasks=tasks
+    )
+    return pairs, findings, summary, motion
+
+
+def _labelled(*values: str) -> list[dict[str, str]]:
+    """One `comm_target` label per episode."""
+
+    return [{"comm_target": value} for value in values]
 
 
 def _find(*frames: pl.DataFrame):
@@ -175,7 +210,7 @@ def test_exact_copies_pair_with_the_first_copy_alone():
         if f.metric_id == "integrity.duplicate_episode"
     }
     assert flagged == {
-        episode_id: (3.0, {}, Consequence.REVIEW)
+        episode_id: (3.0, _EXACT_EVIDENCE, Consequence.REVIEW)
         for episode_id in ("episode_0", "episode_2", "episode_3", "episode_4")
     }
 
@@ -810,3 +845,211 @@ def test_one_comparable_episode_has_no_motion_variation():
     *_rest, motion = _run(_arm(), flat)
 
     assert motion == Variation(episodes=1, reason=_TOO_FEW)
+
+
+# --- Labels and task instructions -------------------------------------------
+
+
+def test_identical_motion_under_different_labels_is_no_duplicate():
+    """Only the episodes matching on payload and label are copies of each other."""
+
+    pairs, findings, _summary, _motion = _run(
+        _arm(), _arm(), _arm(), labels=_labelled("green", "red", "green")
+    )
+
+    assert pairs.exact == [[0, 2]]
+    assert _ids(findings, "integrity.duplicate_episode") == ["episode_0", "episode_2"]
+    assert _ids(findings, "integrity.near_duplicate_episode") == []
+    assert pairs.near.episode == []
+
+
+def test_a_copy_with_the_same_label_is_still_held_for_review():
+    """A re-encoded copy keeps its payload and label, and footage is not compared."""
+
+    pairs, findings, _summary, _motion = _run(
+        _arm(), _arm(), labels=_labelled("blue", "blue")
+    )
+
+    assert pairs.exact == [[0, 1]]
+    assert {f.consequence for f in findings} == {Consequence.REVIEW}
+    assert {tuple(sorted(f.evidence.items())) for f in findings} == {
+        tuple(sorted(_EXACT_EVIDENCE.items()))
+    }
+
+
+def test_a_label_unique_to_every_episode_does_not_split_copies():
+    """A per-episode id holds no value twice, so copies with new ids still pair."""
+
+    pairs, _findings, _summary, _motion, groups = _pass(
+        _arm(), _arm(), labels=[{"uid": "id-0"}, {"uid": "id-1"}]
+    )
+
+    assert pairs.exact == [[0, 1]]
+    assert groups == []
+
+
+def test_different_task_instructions_split_copies():
+    """Copies recorded under different instructions are no duplicates."""
+
+    pairs, findings, _summary, _motion, groups = _pass(
+        _arm(), _arm(), tasks=[["pick the red cube"], ["pick the blue cube"]]
+    )
+
+    assert pairs.exact == []
+    assert findings == []
+    [group] = groups
+    assert group.counts == [("pick the blue cube", 1), ("pick the red cube", 1)]
+
+
+def test_near_motions_under_different_labels_are_not_compared():
+    """Two near-identical motions with different labels form no near pair,
+    and only the pairs under one label count as compared."""
+
+    pytest.importorskip("numpy")
+
+    pairs, findings, summary, _motion = _run(
+        _arm(),
+        _arm(1e-4),
+        _arm(1.0),
+        _arm(2.0),
+        labels=_labelled("blue", "red", "blue", "red"),
+    )
+
+    assert pairs.near.episode == []
+    assert findings == []
+    assert summary is not None and summary.pairs_compared == 2
+    assert summary.pairs_across_labels == 1
+
+
+def test_one_payload_across_labels_is_reported_once():
+    """Identical motion under several labels gives one warning with each count.
+
+    A seventh episode, of another motion, also holds `red`, so the value is shared.
+    """
+
+    *_rest, groups = _pass(
+        *[_arm()] * 6,
+        _arm(1.0),
+        labels=_labelled("blue", "green", "blue", "red", "green", "blue", "red"),
+    )
+
+    warning = identical_motion_warning(groups)
+
+    assert warning is not None
+    assert warning.code == "identical_motion_across_labels"
+    assert warning.message == (
+        "6 episodes share identical observation.state sequences:"
+        " 3 blue, 2 green, 1 red. Camera footage was not compared."
+    )
+
+
+def test_several_payload_groups_across_labels_name_the_largest():
+    """Two payload groups across labels give one warning naming the larger group."""
+
+    *_rest, groups = _pass(
+        _arm(1.0),
+        _arm(),
+        _arm(1.0),
+        _arm(),
+        _arm(),
+        labels=_labelled("b", "a", "a", "a", "b"),
+    )
+
+    warning = identical_motion_warning(groups)
+
+    assert warning is not None
+    assert warning.message == (
+        "5 episodes in 2 groups share identical observation.state sequences"
+        " across labels; the largest has 3: 2 a, 1 b."
+        " Camera footage was not compared."
+    )
+
+
+def test_no_payload_across_labels_gives_no_warning():
+    """Copies under one label give no identical-motion warning."""
+
+    *_rest, groups = _pass(_arm(), _arm(), labels=_labelled("blue", "blue"))
+
+    assert groups == []
+    assert identical_motion_warning(groups) is None
+
+
+def test_task_lists_differing_in_spacing_or_repeats_still_pair():
+    """Instructions compare after trimming, each counted once."""
+
+    pairs, _findings, _summary, _motion, groups = _pass(
+        _arm(),
+        _arm(),
+        _arm(),
+        tasks=[["pick cube"], ["pick cube "], ["pick cube", "pick cube"]],
+    )
+
+    assert pairs.exact == [[0, 1, 2]]
+    assert groups == []
+
+
+def test_episodes_with_no_same_label_partner_do_not_hold_off_saturation():
+    """Only episodes sharing a label identity with another count toward saturation."""
+
+    pytest.importorskip("numpy")
+
+    reruns = _alike(10)
+    others = [_arm(1.0 + index) for index in range(50)]
+
+    _pairs, findings, summary, _motion = _run(
+        *reruns,
+        *others,
+        tasks=[["pick"]] * 10 + [[f"task {index}"] for index in range(50)],
+    )
+
+    assert summary is not None and summary.pairs_compared == 45
+    assert summary.saturated
+    assert _ids(findings, "integrity.near_duplicate_episode") == []
+
+
+def test_a_label_value_held_once_does_not_split_copies():
+    """A value no other episode holds reads as no value, so copies given new ids
+    still pair even when one id repeats."""
+
+    pytest.importorskip("numpy")
+
+    resaved = _arm(2.0).with_columns(pl.all().cast(pl.Float32))
+
+    pairs, findings, _summary, _motion, groups = _pass(
+        _arm(),
+        _arm(),
+        _arm(1.0),
+        _arm(1.0),
+        _arm(2.0),
+        resaved,
+        labels=[{"uid": f"u{index}"} for index in (0, 0, 2, 3, 4, 5)],
+    )
+
+    assert pairs.exact == [[0, 1], [2, 3]]
+    assert pairs.near.episode == [4]
+    assert groups == []
+    assert len(_ids(findings, "integrity.near_duplicate_episode")) == 2
+
+
+def test_a_long_label_value_is_shortened_in_the_warning():
+    """A long or multi-line label value is collapsed and shortened in the message."""
+
+    description = "<robot>\n" + "<link/>" * 40 + "\n</robot>"
+
+    *_rest, groups = _pass(
+        *[_arm()] * 4,
+        labels=[
+            {"urdf": description},
+            {"urdf": description},
+            {"urdf": "a"},
+            {"urdf": "a"},
+        ],
+    )
+
+    warning = identical_motion_warning(groups)
+
+    assert warning is not None
+    assert "\n" not in warning.message
+    assert "2 <robot> <link/><link/>" in warning.message
+    assert "…" in warning.message
+    assert len(warning.message) < 250

@@ -339,6 +339,16 @@ def test_a_copied_recording_is_flagged_as_an_exact_duplicate(tmp_path):
         if f.metric_id == "integrity.duplicate_episode"
     ]
     assert sorted(flagged) == ["run_a.csv", "run_b.csv", "run_c.csv"]
+    assert [
+        f.evidence
+        for f in report.findings
+        if f.metric_id == "integrity.duplicate_episode"
+    ] == [
+        {
+            "compared": "numeric payloads, task instructions and labels",
+            "footage": "not compared",
+        }
+    ] * 3
     assert {e.eligibility.status.value for e in report.episodes if e.eligibility} == {
         "review"
     }

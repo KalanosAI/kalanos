@@ -833,6 +833,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         if warning.code == "duplicate_channel_label"
     )
     pairs.extend(
+        ("identical motion", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "identical_motion_across_labels"
+    )
+    pairs.extend(
         (
             _CONTAINER_HINT_LABELS[warning.code],
             Text(warning.message, style=theme.style("warn")),

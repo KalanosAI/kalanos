@@ -9,6 +9,7 @@ and camera payloads that never decode while grading.
 
 # Built-in
 import json
+import math
 import shutil
 from fractions import Fraction
 
@@ -2270,3 +2271,67 @@ def test_the_element_count_check_is_skipped_at_the_metadata_tier(tmp_path):
         episodes = list(LeRobotV3Adapter().episodes(root))
 
     assert [e.element_count_check for e in episodes] == [None, None]
+
+
+def test_identical_motion_under_different_labels_is_reported_once(tmp_path):
+    """Verify motion repeated per label holds only same-label copies for review.
+
+    Four episodes share one trajectory, labelled green, green, red and blue.
+    The two green episodes are copies, and the dataset is told once that the motion
+    repeats across labels. Two more episodes, each of its own trajectory,
+    are labelled red and blue, so every label value is held by two episodes.
+    """
+
+    meta = [(e, 0, 8 * e, 8 * (e + 1), 8) for e in range(6)]
+    base = tmp_path / "scripted"
+    root = _layout_dataset(base, meta, {0: [(e, 8 * e, 8 * (e + 1)) for e in range(6)]})
+    info_path = base / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["comm_target"] = {"dtype": "string", "shape": [1], "names": None}
+    info_path.write_text(json.dumps(info))
+    data_path = base / "data" / "chunk-000" / "file-000.parquet"
+    frame = pl.read_parquet(data_path)
+    width = info["features"]["observation.state"]["shape"][0]
+    frame.with_columns(
+        pl.Series(
+            "observation.state",
+            [
+                [
+                    math.sin(
+                        (0.5, 0.5, 0.5, 0.5, 1.3, 1.7)[e] * (frame_index + channel)
+                    )
+                    for channel in range(width)
+                ]
+                for e, frame_index in frame.select(
+                    "episode_index", "frame_index"
+                ).iter_rows()
+            ],
+            dtype=pl.Array(pl.Float32, width),
+        ),
+        pl.Series(
+            "comm_target",
+            [
+                ("green", "green", "red", "blue", "red", "blue")[e]
+                for e in frame["episode_index"].to_list()
+            ],
+            dtype=pl.String,
+        ),
+    ).write_parquet(data_path)
+
+    report = grade(root)
+
+    assert report.duplicates is not None and report.duplicates.exact == [[0, 1]]
+    assert [
+        e.eligibility is not None and e.eligibility.status == EligibilityStatus.REVIEW
+        for e in report.episodes
+    ] == [True, True, False, False, False, False]
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "identical_motion_across_labels"
+    ]
+    assert warning.message.startswith("4 episodes share identical ")
+    assert warning.message.endswith(
+        ": 2 green, 1 blue, 1 red. Camera footage was not compared."
+    )
+    assert not any(
+        f.metric_id == "integrity.near_duplicate_episode" for f in report.findings
+    )

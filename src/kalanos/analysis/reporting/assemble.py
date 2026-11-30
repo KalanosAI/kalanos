@@ -113,6 +113,7 @@ from kalanos.analysis.scoring.duplicates import (
     PayloadFingerprint,
     StreamKey,
     find_duplicate_episodes,
+    identical_motion_warning,
     near_duplicate_warning,
     payload_fingerprint,
 )
@@ -1221,8 +1222,17 @@ class ReportBuilder:
         )
         findings.extend(swap_findings)
         viewpoint_changes = find_viewpoint_changes(footage, [s.id for s in summaries])
-        duplicates, duplicate_findings, near_duplicates, motion_variation = (
-            find_duplicate_episodes([s.id for s in summaries], fingerprints)
+        (
+            duplicates,
+            duplicate_findings,
+            near_duplicates,
+            motion_variation,
+            motion_groups,
+        ) = find_duplicate_episodes(
+            [s.id for s in summaries],
+            fingerprints,
+            labels={s.id: s.labels for s in summaries},
+            tasks={s.id: s.tasks for s in summaries},
         )
         findings.extend(duplicate_findings)
         findings.extend(find_unfinished_episodes(summaries))
@@ -1230,6 +1240,7 @@ class ReportBuilder:
             w
             for w in (
                 near_duplicate_warning(near_duplicates, n_episodes),
+                identical_motion_warning(motion_groups),
                 _task_instruction_warning(summaries),
                 _corrupt_footage_warning(findings, n_episodes),
                 *_camera_swap_warnings(swaps, n_episodes),
