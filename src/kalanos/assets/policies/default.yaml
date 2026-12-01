@@ -440,6 +440,29 @@ metrics:
   motion.energy_proxy:
     report_only: true
 
+  # Report-only by design: an idle stretch can be an intentional hold,
+  # so it is shown for inspection and never graded.
+  motion.idle_lead_s:
+    report_only: true
+
+  motion.longest_mid_pause_s:
+    report_only: true
+
+  motion.idle_tail_s:
+    report_only: true
+
+  motion.suggested_inspection_range_s:
+    report_only: true
+
+  motion.end_motion_ratio:
+    report_only: true
+
+  motion.robot_idle_s:
+    report_only: true
+
+  motion.arm_idle_s:
+    report_only: true
+
   # A data file that lacks a declared feature, or stores it as another kind of value,
   # breaks a declared invariant with direct evidence, so it blocks through the contract route.
   # The count is a whole number, so any good bound below 1 grades it the same.
