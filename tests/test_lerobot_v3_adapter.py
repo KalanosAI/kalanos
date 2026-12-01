@@ -98,6 +98,7 @@ _POINTER_FINDING = f"schema.{_POINTER_METRIC}"
 _ORPHAN_FINDING = "schema.episode_not_in_metadata"
 _RANGE_METRIC = "index_range_mismatch_count"
 _RANGE_FINDING = f"schema.{_RANGE_METRIC}"
+_CAMERA_FINDING = "schema.camera_not_indexed_count"
 
 _FEATURE_DTYPES = {"float32": pl.Float32, "int64": pl.Int64}
 
@@ -2445,3 +2446,33 @@ def test_a_video_column_without_a_field_names_no_camera():
     )
 
     assert check == CameraIndexCheck(unindexed=["observation.images.up"], undeclared=[])
+
+
+def test_a_camera_the_index_does_not_name_blocks_its_episodes(tmp_path):
+    """Verify each indexed episode is blocked for a declared camera it cannot find."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    report = grade(root)
+
+    findings = _episode_findings(report, _CAMERA_FINDING)
+    assert [_episode_number(e) for e in findings] == [0]
+    [finding] = next(iter(findings.values()))
+    assert finding.consequence == Consequence.BLOCK
+    assert finding.evidence == {
+        "unindexed": ["observation.images.up"],
+        "undeclared": ["observation.images.cam1"],
+    }
+    assert {0, 1} <= _blocked(report)
+
+
+def test_matching_cameras_raise_no_camera_finding():
+    """Verify a camera the index names gives the camera metric 0."""
+
+    report = grade(LEROBOT_FIXTURE)
+
+    assert not _episode_findings(report, _CAMERA_FINDING)
+    for episode in report.episodes:
+        result = episode.metrics["camera_not_indexed_count"]
+        assert result.status == MetricStatus.GOOD
+        assert result.value == 0.0

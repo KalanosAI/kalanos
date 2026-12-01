@@ -77,6 +77,7 @@ BUILT_IN_DEFECTS: dict[str, Defect | None] = {
     "episode_file_mismatch": None,
     "episode_not_in_metadata": None,
     "episode_index_repeated": None,
+    "camera_not_indexed_count": None,
     "index_range_mismatch_count": None,
     "stats_mismatch_count": None,
     "element_count_mismatch_count": None,
