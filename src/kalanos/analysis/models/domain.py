@@ -838,6 +838,10 @@ class LayoutCheck(BaseModel):
         How many rows of the episode metadata carry this episode's index.
         Above 1, the rows describe different recordings under one index,
         and none of them can be told apart by it.
+    found_rows : int or None
+        The episode's rows across `holding_paths`,
+        set for an episode with no metadata row.
+        `None` otherwise.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -848,6 +852,7 @@ class LayoutCheck(BaseModel):
     range_mismatches: list[RangeMismatch] | None = None
     pointer_effect: str | None = None
     index_rows: int = 1
+    found_rows: int | None = None
 
     @property
     def pointer_matches(self) -> bool:

@@ -56,6 +56,20 @@ from helpers import (
 )
 
 
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+
+_DATA_ONLY = [
+    ("ds/episode_000004", 810),
+    ("ds/episode_000001", 823),
+    ("ds/episode_000007", 1),
+    ("ds/episode_000003", 790),
+    ("ds/episode_000010", 5),
+]
+
+
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
@@ -382,6 +396,42 @@ def test_a_repeated_label_warns_once_per_feature(tmp_path):
         'observation.state uses "gripper" at indices 4 and 5. '
         "Both were checked separately; their meanings were not inferred."
     ]
+
+
+@pytest.mark.parametrize(
+    ("data_only", "tail"),
+    [
+        ([], ""),
+        (_DATA_ONLY[1:2], " Episode 1 has 823 rows but no index entry."),
+        (
+            _DATA_ONLY[:2],
+            " Episodes 1 (823 rows) and 4 (810 rows) have no index entry.",
+        ),
+        (
+            _DATA_ONLY[:3],
+            " Episodes 1 (823 rows), 4 (810 rows) and 7 (1 row) have no index entry.",
+        ),
+        (
+            _DATA_ONLY,
+            " Episodes 1 (823 rows), 3 (790 rows), 4 (810 rows) +2 more"
+            " have no index entry.",
+        ),
+        ([("ds/episode_000001", None)], " Episode 1 has no index entry."),
+        (
+            [("ds/tail", 3), ("ds/episode_000002", None)],
+            " Episodes 2 and ds/tail (3 rows) have no index entry.",
+        ),
+    ],
+)
+def test_the_inventory_mismatch_message_names_up_to_three_data_only_episodes(
+    data_only, tail
+):
+    """Verify the message's counts, then its data-only episodes in number order."""
+
+    message = pipeline._inventory_mismatch_message(UPath("ds"), 0, 1, 2, data_only)
+
+    counts = "0 declared, 1 indexed, 2 found in frame data."
+    assert message == f"ds: Inventory mismatch: {counts}{tail}"
 
 
 def test_a_camera_message_without_undeclared_cameras_names_one_set():

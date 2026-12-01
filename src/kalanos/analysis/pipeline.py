@@ -15,8 +15,10 @@ It never writes a file; its caller, such as the CLI, does that with
 
 # Built-in
 import logging
+import re
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
+from fractions import Fraction
 from time import perf_counter
 from typing import Literal, overload
 
@@ -313,6 +315,86 @@ def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     )
 
 
+def _episode_number(episode_id: str) -> int | None:
+    """Read the episode number off the end of an episode id.
+
+    Parameters
+    ----------
+    episode_id : str
+        The episode's id, such as `data/episode_000001`.
+
+    Returns
+    -------
+    int or None
+        The id's trailing digits as a number, `None` when it has none.
+    """
+
+    match = re.search(r"(\d+)$", episode_id)
+    return int(match.group(1)) if match else None
+
+
+def _inventory_mismatch_message(
+    path: UPath,
+    declared: int | None,
+    indexed: int,
+    found: int,
+    data_only: Sequence[tuple[str, int | None]],
+) -> str:
+    """State an `episode_count_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source whose counts disagree.
+    declared : int or None
+        The episode count the source declares, `None` when it declares none.
+    indexed : int
+        The episodes its episode index lists.
+    found : int
+        The episodes found in its frame data.
+    data_only : Sequence[tuple[str, int | None]]
+        Each episode found in the data with no index entry: its id and its rows,
+        `None` when the rows were not counted.
+
+    Returns
+    -------
+    str
+        For example:
+        `<path>: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data.
+        Episode 1 has 823 rows but no index entry.`
+        The data-only episodes go by number, ids without one last and shown whole.
+        At most 3 are named, then `+K more`.
+    """
+
+    stated = "no count" if declared is None else str(declared)
+    message = (
+        f"{path}: Inventory mismatch: {stated} declared, {indexed} indexed, "
+        f"{found} found in frame data."
+    )
+    if not data_only:
+        return message
+
+    numbered = [(_episode_number(i), i, rows) for i, rows in data_only]
+    numbered.sort(key=lambda e: (e[0] is None, e[0] or 0, e[1]))
+    names = [str(i if n is None else n) for n, i, _ in numbered]
+    counts = [
+        None if rows is None else f"{rows} row" + ("" if rows == 1 else "s")
+        for _, _, rows in numbered
+    ]
+    if len(numbered) == 1:
+        held = "has" if counts[0] is None else f"has {counts[0]} but"
+        return f"{message} Episode {names[0]} {held} no index entry."
+    shown = [
+        name if count is None else f"{name} ({count})"
+        for name, count in zip(names[:3], counts[:3], strict=True)
+    ]
+    if len(numbered) > 3:
+        listed = ", ".join(shown) + f" +{len(numbered) - 3} more"
+    else:
+        listed = ", ".join(shown[:-1]) + f" and {shown[-1]}"
+    return f"{message} Episodes {listed} have no index entry."
+
+
 def _lies_under(path: UPath, claimed_root: UPath) -> bool:
     """Check whether `path` sits inside `claimed_root`, itself excluded."""
 
@@ -468,6 +550,8 @@ def run(
     matched_channels: set[tuple[str | None, str, int | None]] = set()
     unresolved_episodes = 0
     refused_sources: list[str] = []
+    # Set when a source's episode index and its data disagree on its episodes.
+    counts_disagree = False
     graded_ids: set[str] = set()
     failed: list[FailedEpisode] = []
     inventory_notes: list[str] = []
@@ -528,8 +612,10 @@ def run(
         # The source's episodes by where they were found, for an adapter that
         # locates each episode's rows: listed in its metadata, held in its data.
         located_any = False
-        in_metadata = 0
-        in_data = 0
+        in_metadata = Fraction(0)
+        in_data = Fraction(0)
+        # Each episode found in the data alone, with the rows the adapter counted.
+        data_only: list[tuple[str, int | None]] = []
         # Every episode with an index row carries the same camera check,
         # so the first one found is kept.
         camera_check: CameraIndexCheck | None = None
@@ -561,8 +647,13 @@ def run(
                 check = episode.layout_check
                 if check is not None:
                     located_any = True
-                    in_metadata += check.pointed_path is not None
-                    in_data += bool(check.holding_paths)
+                    # The k rows that repeat one episode index count 1/k each,
+                    # so the episode they share is counted once.
+                    share = Fraction(1, check.index_rows)
+                    in_metadata += share * (check.pointed_path is not None)
+                    in_data += share * bool(check.holding_paths)
+                    if check.pointed_path is None and check.holding_paths:
+                        data_only.append((episode.id, check.found_rows))
                 if camera_check is None:
                     camera_check = episode.camera_index_check
                 # Later stages key on the id, so a second episode with it is
@@ -664,19 +755,28 @@ def run(
             )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
+        # A declared total that disagrees alone is a stale count, worth a warning;
+        # an index and data that disagree leave unclear which episodes exist.
+        declared = info.episode_count
+        index_and_data_disagree = in_metadata != in_data or bool(data_only)
+        declared_disagrees = declared is not None and (
+            declared != in_metadata or declared != in_data
+        )
         if (
             refusal is None
             and located_any
-            and info.episode_count is not None
-            and (info.episode_count != in_metadata or info.episode_count != in_data)
+            and (index_and_data_disagree or declared_disagrees)
         ):
+            counts_disagree |= index_and_data_disagree
             dataset_warnings.append(
                 DatasetWarning(
                     code="episode_count_mismatch",
-                    message=(
-                        f"{candidate.path}: declares {info.episode_count} episodes;"
-                        f" its episode metadata lists {in_metadata}"
-                        f" and its data holds {in_data}"
+                    message=_inventory_mismatch_message(
+                        candidate.path,
+                        declared,
+                        int(in_metadata),
+                        int(in_data),
+                        data_only,
                     ),
                 )
             )
@@ -712,7 +812,11 @@ def run(
         refused_sources=refused_sources,
         # Finishing the walk proves nothing about episodes a source declared
         # but never yielded, and a refused source may hold any number of them.
-        complete=unresolved_episodes == 0 and not refused_sources and not failed,
+        # An index and data that disagree leave unclear which episodes exist.
+        complete=unresolved_episodes == 0
+        and not refused_sources
+        and not failed
+        and not counts_disagree,
         notes=inventory_notes,
     )
     if run_info is not None:

@@ -496,7 +496,8 @@ class LeRobotV3Adapter(LeRobotAdapter):
             When `sample` is `None`, then one Episode per `episode_index`
             found in the data and absent from the episode index, in index order:
             no streams, `tasks` `None`, and a `layout_check` whose `pointed_path`
-            is `None` and whose `holding_paths` are the data files holding its rows.
+            is `None`, whose `holding_paths` are the data files holding its rows
+            and whose `found_rows` counts those rows.
             Every episode with a row in the episode index
             carries a `camera_index_check`;
             a declared camera it lists as `unindexed` has no video stream.
@@ -592,6 +593,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
         # the files no metadata row names.
         read_paths: set[UPath] = set()
         held: dict[int, list[UPath]] = {}
+        held_rows: dict[int, int] = {}
         # Each named data file is checked for existence once, since on a remote
         # host every check is a request and many episodes can name the same file.
         missing_paths: set[UPath] = set()
@@ -725,8 +727,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     cached_path = data_path
                     if sample is None and data_path not in read_paths:
                         read_paths.add(data_path)
-                        for idx in cached_frame["episode_index"].unique().to_list():
+                        for idx, rows in (
+                            cached_frame.group_by("episode_index").len().iter_rows()
+                        ):
                             held.setdefault(idx, []).append(data_path)
+                            held_rows[idx] = held_rows.get(idx, 0) + rows
                 assert cached_frame is not None
                 frame = cached_frame
 
@@ -849,18 +854,21 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 # The miss scan already read every data file.
                 located_paths, located_rows = located
                 held = {}
-                for source, idx in located_rows.select(
-                    "source", "episode_index"
+                held_rows = {}
+                for source, idx, rows in located_rows.select(
+                    "source", "episode_index", "rows"
                 ).iter_rows():
                     held.setdefault(idx, []).append(located_paths[source])
+                    held_rows[idx] = held_rows.get(idx, 0) + rows
             else:
                 orphans = [p for p in _data_files(path, info) if p not in read_paths]
                 if orphans:
                     orphan_rows = read_episode_rows(orphans, with_index=False)
-                    for source, idx in orphan_rows.select(
-                        "source", "episode_index"
+                    for source, idx, rows in orphan_rows.select(
+                        "source", "episode_index", "rows"
                     ).iter_rows():
                         held.setdefault(idx, []).append(orphans[source])
+                        held_rows[idx] = held_rows.get(idx, 0) + rows
             metadata = set(episode_index["episode_index"].to_list())
         except AdapterRefusal:
             raise
@@ -880,5 +888,6 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 layout_check=LayoutCheck(
                     pointed_path=None,
                     holding_paths=sorted(set(held[idx]), key=str),
+                    found_rows=held_rows.get(idx),
                 ),
             )

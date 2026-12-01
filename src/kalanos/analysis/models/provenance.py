@@ -207,9 +207,9 @@ class Inventory(BaseModel):
         incomplete rather than short by one.
     complete : bool
         Whether every episode the sources declared was enumerated and graded.
-        `False` whenever `unresolved > 0`, a source was refused, or an episode
-        failed. A run that finished its walk has not thereby proved the
-        inventory complete.
+        `False` whenever `unresolved > 0`, a source was refused, an episode failed,
+        or a source's episode index and data disagree on which episodes it holds.
+        A run that finished its walk has not thereby proved the inventory complete.
     notes : list[str]
         Anything odd about the accounting, e.g. more episodes loaded than
         declared.

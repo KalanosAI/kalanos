@@ -795,7 +795,9 @@ class DatasetWarning(BaseModel):
         follows, and the episodes on each side as runs of consecutive numbers.
         `episode_count_mismatch`: a source declares an episode count
         that disagrees with its episode metadata or its data;
-        the message gives the counts.
+        the message gives the declared, indexed and found counts
+        and up to 3 episodes found in the data with no index entry.
+        It makes the inventory incomplete when the index and the data disagree.
         `camera_name_mismatch`: the source declares video cameras
         its episode index has no columns for; they were not graded as video,
         and the message names them, and the cameras the index has columns for

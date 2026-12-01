@@ -654,7 +654,8 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
     """Verify a declared count that disagrees renders as its own coverage row."""
 
     message = (
-        "ds: declares 0 episodes; its episode metadata lists 8 and its data holds 8"
+        "ds: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data."
+        " Episode 1 has 823 rows but no index entry."
     )
     warned = csv_report.model_copy(
         update={
@@ -701,6 +702,30 @@ def test_a_camera_name_warning_gets_a_camera_names_row(csv_report):
         if row.strip().startswith("camera names")
     ] == [message]
     assert not any(row.strip().startswith("camera names") for row in unwarned)
+
+
+def test_an_incomplete_inventory_with_a_count_warning_says_counts_disagree(
+    csv_report,
+):
+    """Verify the inventory row says the counts disagree only beside the warning."""
+
+    incomplete = csv_report.model_copy(
+        update={"coverage": Coverage(inventory_complete=False)}
+    )
+    warned = incomplete.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="episode_count_mismatch", message="ds: counts")
+            ]
+        }
+    )
+
+    plain = _row(render_terminal(incomplete, width=200), "inventory")
+    flagged = _row(render_terminal(warned, width=200), "inventory")
+
+    assert not plain.endswith("episode counts disagree")
+    assert flagged.startswith(plain)
+    assert flagged.endswith("episode counts disagree")
 
 
 def test_a_duplicate_label_warning_gets_a_channel_labels_row(csv_report):

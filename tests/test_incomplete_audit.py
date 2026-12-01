@@ -238,6 +238,19 @@ def test_exploratory_blocked_only_permits_a_partial_audit_but_says_so(tmp_path):
     assert "1 source(s) refused" in (result.stderr or result.output)
 
 
+def test_exploratory_gate_names_episode_counts_that_disagree(tmp_path):
+    """Verify the exploratory gate's warning names disagreeing episode counts."""
+
+    folder = tmp_path / "lerobot_v3_tiny"
+    shutil.copytree(TINY_V3, folder)
+    index_path = folder / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    index = pl.read_parquet(index_path)
+    index.filter(pl.col("episode_index") != 1).write_parquet(index_path)
+    result = CliRunner().invoke(app, ["grade", str(folder), "--fail-on", "blocked"])
+    output = result.stderr or result.output
+    assert "audit incomplete and not gated: episode counts disagree (" in output
+
+
 def test_a_complete_clean_audit_still_exits_zero():
     assert CliRunner().invoke(app, ["grade", str(TINY_V3)]).exit_code == 0
 
