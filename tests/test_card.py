@@ -26,6 +26,7 @@ from kalanos.analysis.models.eligibility import (
     SufficiencyStatus,
 )
 from kalanos.analysis.models.metrics import Level
+from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.scoring import MetricRollup
 from kalanos.analysis.reporting.card import render_terminal
@@ -654,7 +655,8 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
     """Verify a declared count that disagrees renders as its own coverage row."""
 
     message = (
-        "ds: declares 0 episodes; its episode metadata lists 8 and its data holds 8"
+        "ds: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data."
+        " Episode 1 has 823 rows but no index entry."
     )
     warned = csv_report.model_copy(
         update={
@@ -673,6 +675,61 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
         if row.strip().startswith("episode count")
     ] == [message]
     assert not any(row.strip().startswith("episode count") for row in unwarned)
+
+
+def test_a_camera_name_warning_gets_a_camera_names_row(csv_report):
+    """Verify declared cameras the index does not name render as their own row."""
+
+    message = (
+        "ds: info.json declares cameras the episode index has no columns for:"
+        " observation.images.top; the episode index names cameras info.json does"
+        " not declare: observation.images.camera1. Neither set was graded as"
+        " video, and no camera was matched to another."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="camera_name_mismatch", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=300), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=300), "Coverage")
+
+    assert [
+        row.strip().removeprefix("camera names").strip()
+        for row in rows
+        if row.strip().startswith("camera names")
+    ] == [message]
+    assert not any(row.strip().startswith("camera names") for row in unwarned)
+
+
+def test_an_inventory_whose_index_and_data_disagree_says_counts_disagree(csv_report):
+    """Verify the inventory row names the cause only when the inventory notes it."""
+
+    incomplete = csv_report.model_copy(
+        update={
+            "coverage": Coverage(inventory_complete=False),
+            "dataset_warnings": [
+                DatasetWarning(code="episode_count_mismatch", message="ds: counts")
+            ],
+        }
+    )
+    noted = incomplete.model_copy(
+        update={
+            "inventory": Inventory(
+                complete=False, notes=[f"ds: {INDEX_DATA_DISAGREE_NOTE}"]
+            )
+        }
+    )
+
+    plain = _row(render_terminal(incomplete, width=200), "inventory")
+    flagged = _row(render_terminal(noted, width=200), "inventory")
+
+    assert not plain.endswith("episode counts disagree")
+    assert flagged.startswith(plain)
+    assert flagged.endswith("episode counts disagree")
 
 
 def test_a_duplicate_label_warning_gets_a_channel_labels_row(csv_report):

@@ -35,6 +35,7 @@ from kalanos.analysis.execution import use_tier
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.binding import Representation
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Channel,
     Clock,
     FramePayload,
@@ -97,6 +98,7 @@ _POINTER_FINDING = f"schema.{_POINTER_METRIC}"
 _ORPHAN_FINDING = "schema.episode_not_in_metadata"
 _RANGE_METRIC = "index_range_mismatch_count"
 _RANGE_FINDING = f"schema.{_RANGE_METRIC}"
+_CAMERA_FINDING = "schema.camera_not_indexed_count"
 
 _FEATURE_DTYPES = {"float32": pl.Float32, "int64": pl.Int64}
 
@@ -580,6 +582,41 @@ def _short_row_dataset(root):
         {"ee.position": {"dtype": "float32", "shape": [3], "names": None}},
         columns,
     )
+
+
+def _renamed_cameras(root):
+    """Copy the fixture with its camera renamed in the episode index alone.
+
+    The four `videos/observation.images.up/*` index columns become
+    `videos/observation.images.cam1/*`, episode 1's index row is dropped,
+    and `info.json` declares 0 episodes.
+
+    Parameters
+    ----------
+    root : Path
+        Where to write the copy.
+
+    Returns
+    -------
+    UPath
+        The dataset root.
+    """
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    index_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    index = pl.read_parquet(index_path)
+    index.rename(
+        {
+            c: c.replace("observation.images.up", "observation.images.cam1")
+            for c in index.columns
+            if c.startswith("videos/observation.images.up/")
+        }
+    ).filter(pl.col("episode_index") != 1).write_parquet(index_path)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["total_episodes"] = 0
+    info_path.write_text(json.dumps(info))
+    return UPath(root)
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -1735,8 +1772,8 @@ def test_an_episode_with_rows_in_no_file_is_blocked(tmp_path, tier):
     assert finding.evidence["holding_paths"] == []
     assert 8 in _blocked(report)
     [message] = _count_warnings(report)
-    assert "metadata lists 9" in message
-    assert "data holds 8" in message
+    assert "9 declared, 9 indexed, 8 found in frame data." in message
+    assert report.inventory is not None and report.inventory.complete is False
 
 
 @pytest.mark.parametrize("declared", [0, 9])
@@ -1753,9 +1790,166 @@ def test_a_declared_count_that_disagrees_is_a_warning(tmp_path, tier, declared):
     report = grade(root, tier=tier)
 
     [message] = _count_warnings(report)
-    assert f"declares {declared} episodes" in message
-    assert "metadata lists 8" in message
-    assert "data holds 8" in message
+    assert f"{declared} declared, 8 indexed, 8 found in frame data." in message
+    # Declaring more than were loaded leaves the gap unresolved, as before;
+    # a declared total below what the index and data agree on does not.
+    assert report.inventory is not None
+    assert report.inventory.complete is (declared < 8)
+
+
+def test_a_camera_the_index_does_not_name_is_skipped_not_refused(tmp_path):
+    """Verify a declared camera with no index columns is skipped, not refused."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    episodes = list(LeRobotV3Adapter().episodes(root))
+
+    [listed] = [e for e in episodes if e.layout_check.pointed_path is not None]
+    assert not [s for s in listed.streams if s.kind == Kind.VIDEO]
+    assert listed.camera_index_check == CameraIndexCheck(
+        unindexed=["observation.images.up"], undeclared=["observation.images.cam1"]
+    )
+
+
+def test_renamed_cameras_raise_one_camera_name_warning(tmp_path):
+    """Verify renamed cameras give one warning naming both, and neither is graded."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    report = grade(root)
+
+    [message] = [
+        w.message for w in report.dataset_warnings if w.code == "camera_name_mismatch"
+    ]
+    assert "observation.images.up" in message
+    assert "observation.images.cam1" in message
+    graded_fields = {
+        s.source_field for e in report.episodes for s in e.streams if s.source_field
+    }
+    assert not graded_fields & {"observation.images.up", "observation.images.cam1"}
+
+
+def test_a_count_mismatch_names_the_data_only_episode(tmp_path):
+    """Verify the count warning gives all three counts and the data-only episode."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+    data = pl.read_parquet(
+        tmp_path / "renamed" / "data" / "chunk-000" / "file-000.parquet"
+    )
+    rows = data.filter(pl.col("episode_index") == 1).height
+
+    report = grade(root)
+
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data."
+        f" Episode 1 has {rows} rows but no index entry."
+    ]
+
+
+def test_a_count_mismatch_leaves_the_inventory_incomplete(tmp_path):
+    """Verify disagreeing counts leave the inventory incomplete, readiness undefined."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    report = grade(root)
+
+    assert report.inventory is not None and report.inventory.complete is False
+    assert report.readiness is not None and report.readiness.score is None
+    assert "no episodes in the inventory" not in report.readiness.reasons
+    assert 1 in _blocked(report)
+    assert list(_episode_findings(report, _ORPHAN_FINDING)) == [
+        e.id for e in report.episodes if _episode_number(e.id) == 1
+    ]
+
+
+def test_a_camera_with_some_index_columns_is_still_refused(tmp_path):
+    """Verify a camera missing only some of its index columns is still refused."""
+
+    root = tmp_path / "partial"
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    index_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    pl.read_parquet(index_path).drop(
+        "videos/observation.images.up/from_timestamp"
+    ).write_parquet(index_path)
+
+    with pytest.raises(
+        AdapterRefusal,
+        match="lacks the LeRobot v3 columns "
+        "videos/observation.images.up/from_timestamp$",
+    ):
+        list(LeRobotV3Adapter().episodes(UPath(root)))
+
+
+def test_more_than_three_data_only_episodes_are_cut_at_three(tmp_path):
+    """Verify the count warning names 3 data-only episodes, then how many more."""
+
+    root = _layout_dataset(tmp_path / "libero", _CLEAN_LIBERO_META[:3], _LIBERO_DATA)
+    rows = {e: hi - lo for episodes in _LIBERO_DATA.values() for e, lo, hi in episodes}
+
+    report = grade(root)
+
+    [message] = _count_warnings(report)
+    assert message.endswith(
+        "3 declared, 3 indexed, 8 found in frame data."
+        f" Episodes 3 ({rows[3]} rows), 4 ({rows[4]} rows), 5 ({rows[5]} rows)"
+        " +2 more have no index entry."
+    )
+
+
+def test_matching_cameras_carry_an_empty_camera_check():
+    """Verify a camera the index names gives an empty check and no warning."""
+
+    episodes = _episodes()
+    report = grade(LEROBOT_FIXTURE)
+
+    assert episodes
+    for episode in episodes:
+        assert episode.camera_index_check == CameraIndexCheck(
+            unindexed=[], undeclared=[]
+        )
+    assert not [w for w in report.dataset_warnings if w.code == "camera_name_mismatch"]
+
+
+def test_an_index_and_data_naming_different_episodes_warn_with_equal_totals(tmp_path):
+    """Verify a data-only episode warns and leaves the inventory incomplete."""
+
+    meta = [*_CLEAN_LIBERO_META[:7], (9, 2, 2197, 2300, 103)]
+    root = _layout_dataset(tmp_path / "libero", meta, _LIBERO_DATA)
+
+    report = grade(root)
+
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 8 declared, 8 indexed, 8 found in frame data."
+        " Episode 7 has 272 rows but no index entry."
+    ]
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_an_index_and_data_that_disagree_warn_without_a_declared_count(tmp_path):
+    """Verify a source declaring no count still warns when index and data disagree."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    del info["total_episodes"]
+    info_path.write_text(json.dumps(info))
+
+    report = grade(root)
+
+    [message] = _count_warnings(report)
+    assert "Inventory mismatch: no count declared, 1 indexed, 2 found" in message
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_repeated_index_rows_count_their_episode_once(tmp_path):
+    """Verify rows repeating an episode index raise no count warning."""
+
+    root = _with_repeated_index(tmp_path / "repeated")
+
+    report = grade(root)
+
+    assert not _count_warnings(report)
+    assert report.inventory is not None and report.inventory.complete is True
 
 
 @pytest.mark.parametrize("tier", [ExecutionTier.STANDARD, ExecutionTier.METADATA])
@@ -2335,3 +2529,43 @@ def test_identical_motion_under_different_labels_is_reported_once(tmp_path):
     assert not any(
         f.metric_id == "integrity.near_duplicate_episode" for f in report.findings
     )
+
+
+def test_a_video_column_without_a_field_names_no_camera():
+    """Verify a `videos/<name>` column with no field is not read as a camera."""
+
+    check = v3._camera_index_check(
+        ["observation.images.up"], ["episode_index", "videos/foo"]
+    )
+
+    assert check == CameraIndexCheck(unindexed=["observation.images.up"], undeclared=[])
+
+
+def test_a_camera_the_index_does_not_name_blocks_its_episodes(tmp_path):
+    """Verify each indexed episode is blocked for a declared camera it cannot find."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    report = grade(root)
+
+    findings = _episode_findings(report, _CAMERA_FINDING)
+    assert [_episode_number(e) for e in findings] == [0]
+    [finding] = next(iter(findings.values()))
+    assert finding.consequence == Consequence.BLOCK
+    assert finding.evidence == {
+        "unindexed": ["observation.images.up"],
+        "undeclared": ["observation.images.cam1"],
+    }
+    assert {0, 1} <= _blocked(report)
+
+
+def test_matching_cameras_raise_no_camera_finding():
+    """Verify a camera the index names gives the camera metric 0."""
+
+    report = grade(LEROBOT_FIXTURE)
+
+    assert not _episode_findings(report, _CAMERA_FINDING)
+    for episode in report.episodes:
+        result = episode.metrics["camera_not_indexed_count"]
+        assert result.status == MetricStatus.GOOD
+        assert result.value == 0.0

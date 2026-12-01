@@ -774,6 +774,7 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `camera swap` row for each `camera_swap` dataset warning,
         a `viewpoint change` row for each `camera_viewpoint_change` dataset warning,
         an `episode count` row for each `episode_count_mismatch` dataset warning,
+        a `camera names` row for each `camera_name_mismatch` dataset warning,
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
         a row for each container hint warning, labelled by its kind,
         a `mapping` row when any stream type went unmapped, then an `inventory` row.
@@ -834,6 +835,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         if warning.code == "episode_count_mismatch"
     )
     pairs.extend(
+        ("camera names", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "camera_name_mismatch"
+    )
+    pairs.extend(
         ("channel labels", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
         if warning.code == "duplicate_channel_label"
@@ -870,9 +876,13 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     if recorded.inventory_complete:
         inventory: Cell = "complete"
     else:
+        counts_disagree = (
+            report.inventory is not None and report.inventory.index_and_data_disagree
+        )
         inventory = Text(
             f"incomplete {sep} {recorded.unassessed_episodes} episodes unassessed "
-            f"{sep} {recorded.refused_sources} sources refused",
+            f"{sep} {recorded.refused_sources} sources refused"
+            + (f" {sep} episode counts disagree" if counts_disagree else ""),
             style=theme.style("warn"),
         )
     pairs.append(("inventory", inventory))

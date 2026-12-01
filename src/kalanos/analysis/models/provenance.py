@@ -23,6 +23,17 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+# The inventory note for a source whose episode index and data disagree,
+# after the source's path and `: `. `Inventory.index_and_data_disagree` reads it.
+INDEX_DATA_DISAGREE_NOTE = (
+    "its episode index and data disagree on which episodes it holds"
+)
+
+
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
@@ -207,12 +218,12 @@ class Inventory(BaseModel):
         incomplete rather than short by one.
     complete : bool
         Whether every episode the sources declared was enumerated and graded.
-        `False` whenever `unresolved > 0`, a source was refused, or an episode
-        failed. A run that finished its walk has not thereby proved the
-        inventory complete.
+        `False` whenever `unresolved > 0`, a source was refused, an episode failed,
+        or a source's episode index and data disagree on which episodes it holds.
+        A run that finished its walk has not thereby proved the inventory complete.
     notes : list[str]
         Anything odd about the accounting, e.g. more episodes loaded than
-        declared.
+        declared, or a source whose episode index and data disagree.
     """
 
     expected: int | None = None
@@ -232,6 +243,18 @@ class Inventory(BaseModel):
                 "inventory with unresolved episodes or refused sources is not complete"
             )
         return self
+
+    @property
+    def index_and_data_disagree(self) -> bool:
+        """Whether a source's episode index and data disagree on its episodes.
+
+        Returns
+        -------
+        bool
+            `True` when a note ends with `INDEX_DATA_DISAGREE_NOTE`.
+        """
+
+        return any(note.endswith(INDEX_DATA_DISAGREE_NOTE) for note in self.notes)
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀

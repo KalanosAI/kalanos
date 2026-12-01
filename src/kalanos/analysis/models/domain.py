@@ -838,6 +838,10 @@ class LayoutCheck(BaseModel):
         How many rows of the episode metadata carry this episode's index.
         Above 1, the rows describe different recordings under one index,
         and none of them can be told apart by it.
+    found_rows : int or None
+        The episode's rows across `holding_paths`,
+        set for an episode with no metadata row.
+        `None` otherwise.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -848,6 +852,7 @@ class LayoutCheck(BaseModel):
     range_mismatches: list[RangeMismatch] | None = None
     pointer_effect: str | None = None
     index_rows: int = 1
+    found_rows: int | None = None
 
     @property
     def pointer_matches(self) -> bool:
@@ -862,6 +867,25 @@ class LayoutCheck(BaseModel):
         """
 
         return self.pointed_path in self.holding_paths
+
+
+class CameraIndexCheck(BaseModel):
+    """The cameras a source declares compared with the cameras its episode index names.
+
+    Attributes
+    ----------
+    unindexed : list[str]
+        The declared video features with none of their columns in the episode index,
+        sorted. They are not read as video.
+    undeclared : list[str]
+        The camera keys the episode index has columns for
+        that the source does not declare as video, sorted.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    unindexed: list[str]
+    undeclared: list[str]
 
 
 class Episode(BaseModel):
@@ -895,6 +919,11 @@ class Episode(BaseModel):
         The data file the episode's metadata names compared with the files that hold
         its rows, set by an adapter whose format points each episode at a data file.
         `None` when the format has no such pointer.
+    camera_index_check : CameraIndexCheck or None
+        The cameras the source declares
+        compared with the cameras its episode index names,
+        set by an adapter whose index names a file per camera.
+        `None` otherwise.
     stats_check : StatsCheck or None
         The per-feature statistics the source stores for the episode compared with
         statistics recomputed from its data, set by an adapter whose format stores them.
@@ -916,6 +945,7 @@ class Episode(BaseModel):
     split: str | None = None
     schema_check: SchemaCheck | None = None
     layout_check: LayoutCheck | None = None
+    camera_index_check: CameraIndexCheck | None = None
     stats_check: StatsCheck | None = None
     element_count_check: ElementCountCheck | None = None
     done_flag_check: DoneFlagCheck | None = None

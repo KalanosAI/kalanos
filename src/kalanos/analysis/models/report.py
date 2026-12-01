@@ -795,7 +795,13 @@ class DatasetWarning(BaseModel):
         follows, and the episodes on each side as runs of consecutive numbers.
         `episode_count_mismatch`: a source declares an episode count
         that disagrees with its episode metadata or its data;
-        the message gives the counts.
+        the message gives the declared, indexed and found counts
+        and up to 3 episodes found in the data with no index entry.
+        It makes the inventory incomplete when the index and the data disagree.
+        `camera_name_mismatch`: the source declares video cameras
+        its episode index has no columns for; they were not graded as video,
+        and the message names them, and the cameras the index has columns for
+        that the source does not declare.
         `low_bitrate`, `high_bitrate`: video files whose bitrate is far below
         or far above the median of the same camera's other files;
         the message names each camera, file and bitrate, up to 10 files.
@@ -828,6 +834,7 @@ class DatasetWarning(BaseModel):
         "camera_swap",
         "camera_viewpoint_change",
         "episode_count_mismatch",
+        "camera_name_mismatch",
         "low_bitrate",
         "high_bitrate",
         "rotation",
