@@ -42,7 +42,7 @@ from kalanos.analysis.models.discovery import (
     SourceCandidate,
     SourceInfo,
 )
-from kalanos.analysis.models.domain import Episode
+from kalanos.analysis.models.domain import CameraIndexCheck, Episode
 from kalanos.analysis.models.errors import MappingOverrideError
 from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
@@ -278,6 +278,41 @@ def _duplicate_label_message(feature: str, label: str, indices: Sequence[int]) -
     )
 
 
+def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
+    """State a `camera_name_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source the cameras belong to.
+    check : CameraIndexCheck
+        Its declared cameras compared with its episode index, `unindexed` non-empty.
+
+    Returns
+    -------
+    str
+        For example:
+        `<path>: info.json declares cameras the episode index has no columns for:
+        observation.images.top; the episode index names cameras info.json does not
+        declare: observation.images.camera1. Neither set was graded as video,
+        and no camera was matched to another.`
+        When the index names no undeclared camera, the first clause
+        is followed by `They were not graded as video.`
+    """
+
+    unindexed = (
+        f"{path}: info.json declares cameras the episode index has no columns for: "
+        + ", ".join(check.unindexed)
+    )
+    if not check.undeclared:
+        return f"{unindexed}. They were not graded as video."
+    return (
+        f"{unindexed}; the episode index names cameras info.json does not declare: "
+        f"{', '.join(check.undeclared)}. Neither set was graded as video, "
+        "and no camera was matched to another."
+    )
+
+
 def _lies_under(path: UPath, claimed_root: UPath) -> bool:
     """Check whether `path` sits inside `claimed_root`, itself excluded."""
 
@@ -495,6 +530,9 @@ def run(
         located_any = False
         in_metadata = 0
         in_data = 0
+        # Every episode with an index row carries the same camera check,
+        # so the first one found is kept.
+        camera_check: CameraIndexCheck | None = None
         reader: Iterator[Episode] | None = None
         with use_tier(tier):
             try:
@@ -525,6 +563,8 @@ def run(
                     located_any = True
                     in_metadata += check.pointed_path is not None
                     in_data += bool(check.holding_paths)
+                if camera_check is None:
+                    camera_check = episode.camera_index_check
                 # Later stages key on the id, so a second episode with it is
                 # dropped and recorded.
                 if episode.id in graded_ids:
@@ -615,6 +655,13 @@ def run(
                     f"{candidate.path}: declared {info.episode_count} episodes, "
                     f"loaded {loaded} (more than declared)"
                 )
+        if camera_check is not None and camera_check.unindexed:
+            dataset_warnings.append(
+                DatasetWarning(
+                    code="camera_name_mismatch",
+                    message=_camera_mismatch_message(candidate.path, camera_check),
+                )
+            )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
         if (

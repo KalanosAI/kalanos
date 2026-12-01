@@ -34,6 +34,7 @@ from kalanos.analysis.adapters.discover import (
 from kalanos.analysis.models.adapters import DatasetInfo
 from kalanos.analysis.models.diagnostics import VisionSpec
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Channel,
     Clock,
     Episode,
@@ -381,3 +382,16 @@ def test_a_repeated_label_warns_once_per_feature(tmp_path):
         'observation.state uses "gripper" at indices 4 and 5. '
         "Both were checked separately; their meanings were not inferred."
     ]
+
+
+def test_a_camera_message_without_undeclared_cameras_names_one_set():
+    """Verify the camera message names one set when the index names no other."""
+
+    check = CameraIndexCheck(unindexed=["observation.images.up"], undeclared=[])
+
+    message = pipeline._camera_mismatch_message(UPath("ds"), check)
+
+    assert message == (
+        "ds: info.json declares cameras the episode index has no columns for: "
+        "observation.images.up. They were not graded as video."
+    )

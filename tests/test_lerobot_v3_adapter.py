@@ -35,6 +35,7 @@ from kalanos.analysis.execution import use_tier
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.binding import Representation
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Channel,
     Clock,
     FramePayload,
@@ -580,6 +581,41 @@ def _short_row_dataset(root):
         {"ee.position": {"dtype": "float32", "shape": [3], "names": None}},
         columns,
     )
+
+
+def _renamed_cameras(root):
+    """Copy the fixture with its camera renamed in the episode index alone.
+
+    The four `videos/observation.images.up/*` index columns become
+    `videos/observation.images.cam1/*`, episode 1's index row is dropped,
+    and `info.json` declares 0 episodes.
+
+    Parameters
+    ----------
+    root : Path
+        Where to write the copy.
+
+    Returns
+    -------
+    UPath
+        The dataset root.
+    """
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    index_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    index = pl.read_parquet(index_path)
+    index.rename(
+        {
+            c: c.replace("observation.images.up", "observation.images.cam1")
+            for c in index.columns
+            if c.startswith("videos/observation.images.up/")
+        }
+    ).filter(pl.col("episode_index") != 1).write_parquet(index_path)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["total_episodes"] = 0
+    info_path.write_text(json.dumps(info))
+    return UPath(root)
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -1758,6 +1794,70 @@ def test_a_declared_count_that_disagrees_is_a_warning(tmp_path, tier, declared):
     assert "data holds 8" in message
 
 
+def test_a_camera_the_index_does_not_name_is_skipped_not_refused(tmp_path):
+    """Verify a declared camera with no index columns is skipped, not refused."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    episodes = list(LeRobotV3Adapter().episodes(root))
+
+    [listed] = [e for e in episodes if e.layout_check.pointed_path is not None]
+    assert not [s for s in listed.streams if s.kind == Kind.VIDEO]
+    assert listed.camera_index_check == CameraIndexCheck(
+        unindexed=["observation.images.up"], undeclared=["observation.images.cam1"]
+    )
+
+
+def test_renamed_cameras_raise_one_camera_name_warning(tmp_path):
+    """Verify renamed cameras give one warning naming both, and neither is graded."""
+
+    root = _renamed_cameras(tmp_path / "renamed")
+
+    report = grade(root)
+
+    [message] = [
+        w.message for w in report.dataset_warnings if w.code == "camera_name_mismatch"
+    ]
+    assert "observation.images.up" in message
+    assert "observation.images.cam1" in message
+    graded_fields = {
+        s.source_field for e in report.episodes for s in e.streams if s.source_field
+    }
+    assert not graded_fields & {"observation.images.up", "observation.images.cam1"}
+
+
+def test_a_camera_with_some_index_columns_is_still_refused(tmp_path):
+    """Verify a camera missing only some of its index columns is still refused."""
+
+    root = tmp_path / "partial"
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    index_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    pl.read_parquet(index_path).drop(
+        "videos/observation.images.up/from_timestamp"
+    ).write_parquet(index_path)
+
+    with pytest.raises(
+        AdapterRefusal,
+        match="lacks the LeRobot v3 columns "
+        "videos/observation.images.up/from_timestamp$",
+    ):
+        list(LeRobotV3Adapter().episodes(UPath(root)))
+
+
+def test_matching_cameras_carry_an_empty_camera_check():
+    """Verify a camera the index names gives an empty check and no warning."""
+
+    episodes = _episodes()
+    report = grade(LEROBOT_FIXTURE)
+
+    assert episodes
+    for episode in episodes:
+        assert episode.camera_index_check == CameraIndexCheck(
+            unindexed=[], undeclared=[]
+        )
+    assert not [w for w in report.dataset_warnings if w.code == "camera_name_mismatch"]
+
+
 @pytest.mark.parametrize("tier", [ExecutionTier.STANDARD, ExecutionTier.METADATA])
 def test_a_matching_declared_count_raises_no_warning(tmp_path, tier):
     """Verify a clean layout with a matching count raises no inventory finding."""
@@ -2335,3 +2435,13 @@ def test_identical_motion_under_different_labels_is_reported_once(tmp_path):
     assert not any(
         f.metric_id == "integrity.near_duplicate_episode" for f in report.findings
     )
+
+
+def test_a_video_column_without_a_field_names_no_camera():
+    """Verify a `videos/<name>` column with no field is not read as a camera."""
+
+    check = v3._camera_index_check(
+        ["observation.images.up"], ["episode_index", "videos/foo"]
+    )
+
+    assert check == CameraIndexCheck(unindexed=["observation.images.up"], undeclared=[])

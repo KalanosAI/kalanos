@@ -10,6 +10,10 @@ The per-episode stats in the `stats/*` columns of `meta/episodes` are compared
 with each episode's data when numeric payloads are read.
 Each row whose `episode_index` repeats in `meta/episodes` is yielded under an id
 naming its row, `row<k>_episode_<index>`, so the report can block it.
+A camera `info.json` declares is not read as video
+when none of its `videos/<key>/*` columns are in `meta/episodes`.
+Each episode's `camera_index_check` names such cameras,
+and the cameras the index names that `info.json` does not declare.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -18,7 +22,7 @@ naming its row, `row<k>_episode_<index>`, so the report can block it.
 
 # Built-in
 import itertools
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -63,6 +67,7 @@ from kalanos.analysis.execution import reads_numeric_payloads
 from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Clock,
     Episode,
     Kind,
@@ -160,6 +165,44 @@ def _check_same_columns(
                 f"episode index file {other} stores {column} as "
                 f"{other_schema[column]} where {first} stores {first_schema[column]}",
             )
+
+
+def _camera_index_check(
+    video_keys: Iterable[str], columns: Iterable[str]
+) -> CameraIndexCheck:
+    """Compare the declared cameras with the ones the episode index has columns for.
+
+    Parameters
+    ----------
+    video_keys : Iterable[str]
+        The video features `info.json` declares.
+    columns : Iterable[str]
+        The episode index's columns.
+
+    Returns
+    -------
+    CameraIndexCheck
+        `unindexed`: the declared keys with none of their four columns,
+        `videos/<key>/{chunk_index,file_index,from_timestamp,to_timestamp}`.
+        `undeclared`: the keys named by one of those columns that are not declared.
+    """
+
+    fields = ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+    declared = set(video_keys)
+    present = set(columns)
+    indexed = set()
+    for column in present:
+        key, _, field = column.removeprefix("videos/").rpartition("/")
+        if column.startswith("videos/") and key and field in fields:
+            indexed.add(key)
+    unindexed = [
+        key
+        for key in declared
+        if not any(f"videos/{key}/{field}" in present for field in fields)
+    ]
+    return CameraIndexCheck(
+        unindexed=sorted(unindexed), undeclared=sorted(indexed - declared)
+    )
 
 
 def _read_episode_index(path: UPath) -> pl.DataFrame:
@@ -454,6 +497,9 @@ class LeRobotV3Adapter(LeRobotAdapter):
             found in the data and absent from the episode index, in index order:
             no streams, `tasks` `None`, and a `layout_check` whose `pointed_path`
             is `None` and whose `holding_paths` are the data files holding its rows.
+            Every episode with a row in the episode index
+            carries a `camera_index_check`;
+            a declared camera it lists as `unindexed` has no video stream.
             An episode whose row names a data file that does not exist has no
             streams, no `schema_check`, and a `layout_check` with `pointed_exists`
             `False`.
@@ -484,8 +530,14 @@ class LeRobotV3Adapter(LeRobotAdapter):
             episode_index = _read_episode_index(path)
             stats_map = _read_episode_stats(path) if reads_numeric_payloads() else {}
             plan = feature_plan(info, self._resolve_dictionary())
+            camera_check = _camera_index_check(plan.video, episode_index.columns)
+            # A camera with none of its columns is skipped and reported;
+            # one with only some of them is still refused below.
+            video_keys = {
+                k: v for k, v in plan.video.items() if k not in camera_check.unindexed
+            }
             required = {"episode_index", "data/chunk_index", "data/file_index"}
-            for video_key in plan.video:
+            for video_key in video_keys:
                 required |= {
                     f"videos/{video_key}/chunk_index",
                     f"videos/{video_key}/file_index",
@@ -637,6 +689,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     split=split_of(info, row["episode_index"]),
                     schema_check=None,
                     layout_check=missing_layout,
+                    camera_index_check=camera_check,
                 )
                 continue
 
@@ -760,7 +813,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                         timestamp_dtype=timestamp_dtype,
                         is_regular=is_regular,
                     )
-                    for video_key, (taxonomy_type, mapping_source) in plan.video.items()
+                    for video_key, (taxonomy_type, mapping_source) in video_keys.items()
                 )
             except AdapterRefusal:
                 raise
@@ -783,6 +836,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 split=split_of(info, row["episode_index"]),
                 schema_check=cached_check,
                 layout_check=episode_layout,
+                camera_index_check=camera_check,
                 stats_check=stats_check,
                 element_count_check=element_count_check,
                 done_flag_check=done_flag_check,

@@ -675,6 +675,34 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
     assert not any(row.strip().startswith("episode count") for row in unwarned)
 
 
+def test_a_camera_name_warning_gets_a_camera_names_row(csv_report):
+    """Verify declared cameras the index does not name render as their own row."""
+
+    message = (
+        "ds: info.json declares cameras the episode index has no columns for:"
+        " observation.images.top; the episode index names cameras info.json does"
+        " not declare: observation.images.camera1. Neither set was graded as"
+        " video, and no camera was matched to another."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="camera_name_mismatch", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=300), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=300), "Coverage")
+
+    assert [
+        row.strip().removeprefix("camera names").strip()
+        for row in rows
+        if row.strip().startswith("camera names")
+    ] == [message]
+    assert not any(row.strip().startswith("camera names") for row in unwarned)
+
+
 def test_a_duplicate_label_warning_gets_a_channel_labels_row(csv_report):
     """Verify a name a feature repeats renders as its own coverage row."""
 
