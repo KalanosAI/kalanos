@@ -50,6 +50,7 @@ from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
 from kalanos.analysis.models.policy import Policy
 from kalanos.analysis.models.provenance import (
+    INDEX_DATA_DISAGREE_NOTE,
     ExecutionTier,
     FailedEpisode,
     Inventory,
@@ -767,7 +768,9 @@ def run(
             and located_any
             and (index_and_data_disagree or declared_disagrees)
         ):
-            counts_disagree |= index_and_data_disagree
+            if index_and_data_disagree:
+                counts_disagree = True
+                inventory_notes.append(f"{candidate.path}: {INDEX_DATA_DISAGREE_NOTE}")
             dataset_warnings.append(
                 DatasetWarning(
                     code="episode_count_mismatch",

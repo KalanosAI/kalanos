@@ -26,6 +26,7 @@ from kalanos.analysis.models.eligibility import (
     SufficiencyStatus,
 )
 from kalanos.analysis.models.metrics import Level
+from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.scoring import MetricRollup
 from kalanos.analysis.reporting.card import render_terminal
@@ -704,24 +705,27 @@ def test_a_camera_name_warning_gets_a_camera_names_row(csv_report):
     assert not any(row.strip().startswith("camera names") for row in unwarned)
 
 
-def test_an_incomplete_inventory_with_a_count_warning_says_counts_disagree(
-    csv_report,
-):
-    """Verify the inventory row says the counts disagree only beside the warning."""
+def test_an_inventory_whose_index_and_data_disagree_says_counts_disagree(csv_report):
+    """Verify the inventory row names the cause only when the inventory notes it."""
 
     incomplete = csv_report.model_copy(
-        update={"coverage": Coverage(inventory_complete=False)}
-    )
-    warned = incomplete.model_copy(
         update={
+            "coverage": Coverage(inventory_complete=False),
             "dataset_warnings": [
                 DatasetWarning(code="episode_count_mismatch", message="ds: counts")
-            ]
+            ],
+        }
+    )
+    noted = incomplete.model_copy(
+        update={
+            "inventory": Inventory(
+                complete=False, notes=[f"ds: {INDEX_DATA_DISAGREE_NOTE}"]
+            )
         }
     )
 
     plain = _row(render_terminal(incomplete, width=200), "inventory")
-    flagged = _row(render_terminal(warned, width=200), "inventory")
+    flagged = _row(render_terminal(noted, width=200), "inventory")
 
     assert not plain.endswith("episode counts disagree")
     assert flagged.startswith(plain)

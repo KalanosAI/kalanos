@@ -706,9 +706,7 @@ def gate_warnings(report: Report, gate_on: set[EligibilityStatus]) -> list[str]:
         refused = len(inventory.refused_sources) if inventory else 0
         gap = inventory.unresolved if inventory else 0
         failed = len(inventory.failed) if inventory else 0
-        counts_disagree = any(
-            w.code == "episode_count_mismatch" for w in report.dataset_warnings
-        )
+        counts_disagree = inventory.index_and_data_disagree if inventory else False
         warnings.append(
             "audit incomplete and not gated: "
             + ", ".join(

@@ -876,8 +876,8 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     if recorded.inventory_complete:
         inventory: Cell = "complete"
     else:
-        counts_disagree = any(
-            w.code == "episode_count_mismatch" for w in report.dataset_warnings
+        counts_disagree = (
+            report.inventory is not None and report.inventory.index_and_data_disagree
         )
         inventory = Text(
             f"incomplete {sep} {recorded.unassessed_episodes} episodes unassessed "
