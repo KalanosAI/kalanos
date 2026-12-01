@@ -80,6 +80,12 @@ def _instruction_warnings(report):
     return [w for w in report.dataset_warnings if w.code == "task_instruction_missing"]
 
 
+def _label_warnings(report):
+    """The report's `task_label_not_assessed` dataset warnings."""
+
+    return [w for w in report.dataset_warnings if w.code == "task_label_not_assessed"]
+
+
 def _missing_and_present(report):
     """The ids of episodes flagged as missing an instruction, and of the rest."""
 
@@ -378,3 +384,34 @@ def test_the_warning_names_ten_episodes_and_counts_the_rest(tmp_path):
     assert warning.message.startswith("12 of 13 episodes checked")
     assert warning.message.endswith(f": {', '.join(missing[:10])}, and 2 more")
     assert not any(episode_id in warning.message for episode_id in missing[10:])
+
+
+def test_instructions_raise_a_not_assessed_warning(tmp_path):
+    """Labelled episodes get one warning that counts them against every graded one."""
+
+    report = _grade_hdf5(tmp_path, _PARTLY_ANNOTATED)
+
+    [warning] = _label_warnings(report)
+    assert warning.message.startswith("Task-label correctness not assessed")
+    assert "2 of 4 episodes" in warning.message
+
+
+def test_the_not_assessed_warning_changes_no_verdict(tmp_path):
+    """The warning is descriptive: every labelled episode stays eligible, unflagged."""
+
+    report = _grade_hdf5(tmp_path, ["a", "b", "c"])
+
+    assert len(_label_warnings(report)) == 1
+    for episode in report.episodes:
+        assert episode.eligibility is not None
+        assert episode.eligibility.status is EligibilityStatus.PASS
+    assert report.findings == []
+
+
+@pytest.mark.parametrize("tasks", [[None, None], ["", " "]])
+def test_no_instructions_raise_no_not_assessed_warning(tmp_path, tasks):
+    """Without a non-blank instruction there is no label to assess."""
+
+    report = _grade_hdf5(tmp_path, tasks)
+
+    assert _label_warnings(report) == []

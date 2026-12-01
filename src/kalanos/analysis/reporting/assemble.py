@@ -672,6 +672,34 @@ def _task_instruction_warning(
     )
 
 
+def _task_label_warning(summaries: Sequence[EpisodeSummary]) -> DatasetWarning | None:
+    """The warning that no check compares the task labels with what episodes record.
+
+    Parameters
+    ----------
+    summaries : Sequence[EpisodeSummary]
+        Every graded episode's summary.
+
+    Returns
+    -------
+    DatasetWarning or None
+        The warning, counting the episodes with a non-blank instruction
+        against every graded episode.
+        `None` when no episode has one.
+    """
+
+    labelled = sum(1 for s in summaries if any(t.strip() for t in s.tasks))
+    if not labelled:
+        return None
+    return DatasetWarning(
+        code="task_label_not_assessed",
+        message=(
+            "Task-label correctness not assessed: no check compares the task labels"
+            f" of {labelled} of {len(summaries)} episodes with what they record."
+        ),
+    )
+
+
 def _episode_runs(ids: Sequence[str]) -> list[str]:
     """Group episode ids into runs of consecutive episode numbers.
 
@@ -1242,6 +1270,7 @@ class ReportBuilder:
                 near_duplicate_warning(near_duplicates, n_episodes),
                 identical_motion_warning(motion_groups),
                 _task_instruction_warning(summaries),
+                _task_label_warning(summaries),
                 _corrupt_footage_warning(findings, n_episodes),
                 *_camera_swap_warnings(swaps, n_episodes),
                 *_viewpoint_change_warnings(viewpoint_changes),
