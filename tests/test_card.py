@@ -788,3 +788,27 @@ def test_a_container_hint_warning_gets_a_row_of_its_kind(csv_report):
         if row.strip().startswith("rotation")
     ] == [message]
     assert not any(row.strip().startswith("rotation") for row in unwarned)
+
+
+def test_a_task_label_warning_gets_a_task_labels_row(csv_report):
+    message = (
+        "Task-label correctness not assessed: no check compares the task labels"
+        " of 2 of 4 episodes with what they record."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="task_label_not_assessed", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("task labels").strip()
+        for row in rows
+        if row.strip().startswith("task labels")
+    ] == [message]
+    assert not any(row.strip().startswith("task labels") for row in unwarned)

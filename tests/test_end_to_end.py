@@ -575,6 +575,19 @@ def test_the_lerobot_v2_1_fixture_grades_end_to_end():
             assert "declared under limits" not in reason
 
 
+def test_a_lerobot_dataset_with_tasks_warns_that_labels_were_not_assessed():
+    """Verify task labels raise the not-assessed warning, and none without them."""
+
+    labelled = _grade(LEROBOT_V2_1_FIXTURE)
+    unlabelled = _grade(CSV_FIXTURE)
+
+    codes = [w.code for w in labelled.dataset_warnings]
+    assert codes.count("task_label_not_assessed") == 1
+    assert not any(
+        w.code == "task_label_not_assessed" for w in unlabelled.dataset_warnings
+    )
+
+
 def test_repeated_timestamps_request_review_with_their_rows(tmp_path):
     """Verify repeated timestamps raise one review finding that matches the measurement.
 

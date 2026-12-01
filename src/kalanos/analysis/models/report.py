@@ -814,6 +814,9 @@ class DatasetWarning(BaseModel):
         is a duplicate of another;
         the message names the streams and counts the largest group's episodes
         per label, up to 10 labels, and says camera footage was not compared.
+        `task_label_not_assessed`: some episodes carry a task instruction
+        and no check compares it with what the episode records;
+        the message counts those episodes.
     message : str
         The warning, stated for a reader.
     """
@@ -832,6 +835,7 @@ class DatasetWarning(BaseModel):
         "interlaced",
         "duplicate_channel_label",
         "identical_motion_across_labels",
+        "task_label_not_assessed",
     ]
     message: str
 

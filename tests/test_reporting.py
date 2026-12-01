@@ -1540,6 +1540,24 @@ def test_html_shows_dataset_warnings():
     assert "Dataset warnings" not in render_html(_sample_report())
 
 
+def test_the_html_shows_the_task_label_warning():
+    """The task-label warning renders once, under its own code."""
+
+    warning = DatasetWarning(
+        code="task_label_not_assessed",
+        message=(
+            "Task-label correctness not assessed: no check compares the task labels"
+            " of 2 of 2 episodes with what they record."
+        ),
+    )
+    report = _sample_report().model_copy(update={"dataset_warnings": [warning]})
+
+    html = render_html(report)
+
+    assert html.count('data-warning="task_label_not_assessed"') == 1
+    assert html.count("Task-label correctness not assessed") == 1
+
+
 def test_a_stream_less_finding_omits_the_stream_separator_in_the_html_table():
     """Verify the findings table drops the stream segment, not just its label.
 
