@@ -19,6 +19,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters import prefetch, video
+from kalanos.analysis.adapters.lerobot import v2
 from kalanos.analysis.adapters.lerobot.common import split_of
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.video import RemoteReads, use_remote_reads
@@ -240,6 +241,18 @@ def _blocked(report):
         if e.eligibility is not None
         and e.eligibility.status == EligibilityStatus.BLOCKED
     )
+
+
+def _break_parquet(parquet_path):
+    """Cut a parquet down to its first 100 bytes, so its footer can't be read.
+
+    Parameters
+    ----------
+    parquet_path : Path
+        The file to break.
+    """
+
+    parquet_path.write_bytes(parquet_path.read_bytes()[:100])
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -983,3 +996,61 @@ def test_matching_camera_folders_carry_an_empty_check(fixture, expected):
     assert [e.camera_index_check for e in episodes] == [expected, expected]
     assert _camera_warnings(report) == []
     assert _count_warnings(report) == []
+
+
+def test_an_unreadable_episode_parquet_is_named_and_the_rest_graded(tmp_path):
+    """Verify a broken episode parquet is refused by name and the other is graded."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    broken = root / "data" / "chunk-000" / "episode_000000.parquet"
+    _break_parquet(broken)
+
+    report = grade(UPath(root))
+
+    assert [_episode_number(e.id) for e in report.episodes] == [1]
+    [entry] = report.unresolved
+    assert str(entry.path) == str(broken)
+    assert entry.reason == "invalid Parquet footer"
+    assert report.inventory is not None
+    assert report.inventory.complete is False
+    assert report.inventory.refused_sources == [str(root)]
+
+
+def test_an_unreadable_episode_parquet_past_total_episodes_is_named(tmp_path):
+    """Verify a broken parquet past `total_episodes` is refused by name."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _edit_info(root, total_episodes=1)
+    broken = root / "data" / "chunk-001" / "episode_000001.parquet"
+    _break_parquet(broken)
+
+    report = grade(UPath(root))
+
+    assert [_episode_number(e.id) for e in report.episodes] == [0]
+    [entry] = report.unresolved
+    assert str(entry.path) == str(broken)
+    assert entry.reason == "invalid Parquet footer"
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_a_later_refusal_still_names_the_unreadable_files(tmp_path, monkeypatch):
+    """Verify a failure after a skipped file keeps that file in the refusal."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    broken = root / "data" / "chunk-000" / "episode_000000.parquet"
+    _break_parquet(broken)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("bad pages")
+
+    monkeypatch.setattr(v2, "check_scalar_index", fail)
+
+    with pytest.raises(AdapterRefusal) as caught:
+        list(LeRobotV2Adapter().episodes(UPath(root)))
+
+    entries = caught.value.as_unresolved_all()
+    assert [e.reason for e in entries] == [
+        "episode 1: bad pages",
+        "invalid Parquet footer",
+    ]
+    assert str(entries[1].path) == str(broken)

@@ -8,6 +8,7 @@
 import dataclasses
 import json
 import logging
+import re
 import shutil
 
 # External
@@ -76,6 +77,7 @@ from kalanos.analysis.reporting.assemble import (
     grade_episode,
     grade_stream,
 )
+from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.families import FAMILY_LABELS, family_scores
 from kalanos.analysis.reporting.omit import omit_empty_defaults
 from kalanos.analysis.reporting.registry import registered_reporters
@@ -109,6 +111,7 @@ from helpers import (
     decided,
     scene_frames,
     score_attr,
+    with_unreadable_v3_parquets,
     write_arm,
 )
 
@@ -446,6 +449,20 @@ def test_a_report_maps_every_category_to_its_group():
     report = assemble_report(root=UPath("."), analysed=[], policy=_POLICY)
 
     assert report.categories == _DICTIONARY.category_groups
+
+
+def test_the_no_schema_tile_counts_files_and_coverage_counts_sources(tmp_path):
+    """Verify one source with two unreadable parquets reads 2 files, 1 source."""
+
+    root = with_unreadable_v3_parquets(tmp_path / "ds")
+
+    report = grade(UPath(root))
+    html = render_html(report)
+
+    assert re.search(
+        r'<p class="tile-count">2</p>\s*<p class="tile-label">NO SCHEMA</p>', html
+    )
+    assert "1 sources refused" in render_terminal(report)
 
 
 def test_skipped_and_unresolved_sources_land_on_the_report_verbatim():

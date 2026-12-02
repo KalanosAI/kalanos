@@ -20,6 +20,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.metrics.registry import metric_label
+from kalanos.analysis.models.discovery import SkipReason
 from kalanos.analysis.models.domain import UNMAPPED_TAXONOMY_PREFIX
 from kalanos.analysis.models.eligibility import (
     _PRECEDENCE,
@@ -235,7 +236,9 @@ def _under_root(path: UPath, root: UPath) -> str:
         relative = path.relative_to(root)
     except ValueError:
         return str(path)
-    return path.name if str(relative) == "." else str(relative)
+    # Forward slashes on every OS, so the card reads the same on Windows.
+    shown = relative.as_posix()
+    return path.name if shown == "." else shown
 
 
 def _episode_label(episode: CardRow, root: UPath) -> str:
@@ -892,6 +895,12 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
 def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
     """The source files that never reached grading, and why.
 
+    Refused files come first, then skipped ones, then hidden entries,
+    so a run with many hidden entries still shows what was refused.
+    The path column is as wide as the longest path shown.
+    When a row would not fit on one line, every row puts its reason on a line of
+    its own under its path, indented.
+
     Parameters
     ----------
     report : Report
@@ -906,17 +915,33 @@ def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
         or nothing when every file was graded.
     """
 
-    sources: list[tuple[Cell, Cell]] = [
-        (_under_root(item.path, report.root), item.reason.value.replace("_", " "))
-        for item in report.skipped
-    ]
-    sources += [
+    sources: list[tuple[str, str]] = [
         (_under_root(item.path, report.root), f"no schema: {item.reason}")
         for item in report.unresolved
     ]
+    skipped = sorted(report.skipped, key=lambda item: item.reason is SkipReason.HIDDEN)
+    sources += [
+        (_under_root(item.path, report.root), item.reason.value.replace("_", " "))
+        for item in skipped
+    ]
     if not sources:
         return []
-    lines = _rows(sources[:_MAX_ROWS], ctx)
+    shown = sources[:_MAX_ROWS]
+    left_width = max(cell_len(left) for left, _ in shown)
+    right_width = max(cell_len(right) for _, right in shown)
+    lines = []
+    if _INDENT + left_width + _GUTTER + right_width <= ctx.width:
+        for left, right in shown:
+            line = Text(" " * _INDENT + left)
+            line.pad_right(_INDENT + left_width + _GUTTER - line.cell_len)
+            line.append(right)
+            lines.append(line)
+    else:
+        for left, right in shown:
+            lines.append(Text(" " * _INDENT) + ctx.theme.fit(left, ctx.width - _INDENT))
+            lines.append(
+                Text(" " * _INDENT * 2) + ctx.theme.fit(right, ctx.width - _INDENT * 2)
+            )
     remaining = len(sources) - _MAX_ROWS
     if remaining > 0:
         lines.append(_note(f"+ {remaining} more in report", "muted", ctx))

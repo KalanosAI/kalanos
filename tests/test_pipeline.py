@@ -44,6 +44,7 @@ from kalanos.analysis.models.domain import (
     TimestampDtype,
 )
 from kalanos.analysis.models.policy import MetricPolicy, Policy, ScoreMode
+from kalanos.analysis.models.schema import RefusalCode
 from kalanos.analysis.pipeline import with_declared_limits
 from kalanos.assets.policy import load_default_policy
 
@@ -52,7 +53,9 @@ from helpers import (
     CSV_FIXTURE,
     LEROBOT_FIXTURE,
     LEROBOT_V2_1_FIXTURE,
+    UNREADABLE_V3_PARQUETS,
     with_repeated_gripper,
+    with_unreadable_v3_parquets,
 )
 
 
@@ -167,6 +170,22 @@ def test_a_deliberate_refusal_becomes_an_unresolved_source_and_the_run_completes
     [unresolved] = report.unresolved
     assert unresolved.path == no_time
     assert "time axis" in unresolved.reason
+
+
+def test_a_refusal_with_several_files_gives_one_unresolved_entry_each(tmp_path):
+    """Verify each file of one refused source gets its own entry, the source one."""
+
+    root = with_unreadable_v3_parquets(tmp_path / "ds")
+
+    report = pipeline.run(UPath(root), policy=load_default_policy())
+
+    assert [str(u.path) for u in report.unresolved] == [
+        str(root / relative) for relative in UNREADABLE_V3_PARQUETS
+    ]
+    assert {u.code for u in report.unresolved} == {RefusalCode.UNSPECIFIED}
+    assert report.inventory is not None
+    assert report.inventory.refused_sources == [str(root)]
+    assert report.inventory.loaded == 0
 
 
 def test_a_validation_error_from_a_model_bug_propagates_rather_than_reads_unresolved(
