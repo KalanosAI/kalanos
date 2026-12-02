@@ -482,8 +482,9 @@ metrics:
         good: 0.5
         bad: 1
 
-  # A declared camera the episode index has no columns for has no video file a trainer
-  # can find, so it blocks through the contract route. Weight 0.
+  # A declared camera the episode index has no columns for, or that has no folder under
+  # videos/, has no video file a trainer can find, so it blocks through the contract
+  # route. Weight 0.
   schema.camera_not_indexed_count:
     weight: 0
     route: contract

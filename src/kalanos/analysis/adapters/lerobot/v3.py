@@ -46,6 +46,7 @@ from kalanos.analysis.adapters.lerobot.common import (
     episode_clock,
     episode_labels,
     feature_plan,
+    parquet_files,
     read_info,
     sampling_is_regular,
     series_streams,
@@ -91,30 +92,6 @@ _INDEX_ROW = "__kalanos_index_row"
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
 # ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
-
-
-def _parquet_files(root: UPath) -> list[UPath]:
-    """List every parquet under `root`, at any depth, sorted, leaving hidden ones out.
-
-    A file or directory below `root` whose name starts with `.` is left out,
-    such as the `._*` AppleDouble sidecars macOS writes beside each file it copies.
-
-    Parameters
-    ----------
-    root : UPath
-        The directory to search.
-
-    Returns
-    -------
-    list[UPath]
-        Every `*.parquet` under `root` with no dot-named part below `root`, sorted.
-    """
-
-    return sorted(
-        candidate
-        for candidate in root.rglob("*.parquet")
-        if not any(part.startswith(".") for part in candidate.relative_to(root).parts)
-    )
 
 
 def _check_same_columns(
@@ -237,7 +214,7 @@ def _read_episode_index(path: UPath) -> pl.DataFrame:
 
     episodes_dir = path / "meta" / "episodes"
     try:
-        parquet_paths = _parquet_files(episodes_dir)
+        parquet_paths = parquet_files(episodes_dir)
         if not parquet_paths:
             raise AdapterRefusal(path, f"no episode index parquet under {episodes_dir}")
         frames = []
@@ -307,7 +284,7 @@ def _read_episode_stats(
     """
 
     per_episode: dict[int, tuple[UPath, dict[str, dict[str, Any]]]] = {}
-    for parquet_path in _parquet_files(path / "meta" / "episodes"):
+    for parquet_path in parquet_files(path / "meta" / "episodes"):
         with parquet_path.open("rb") as handle:
             names = list(pl.read_parquet_schema(handle))
         stats_columns = [name for name in names if name.startswith("stats/")]
@@ -344,7 +321,7 @@ def _data_files(path: UPath, info: dict[str, Any]) -> list[UPath]:
     """
 
     data_root = path / PurePosixPath(info["data_path"]).parts[0]
-    return _parquet_files(data_root)
+    return parquet_files(data_root)
 
 
 def _video_stream(

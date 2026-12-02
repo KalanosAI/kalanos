@@ -870,22 +870,26 @@ class LayoutCheck(BaseModel):
 
 
 class CameraIndexCheck(BaseModel):
-    """The cameras a source declares compared with the cameras its episode index names.
+    """Declared cameras compared with those the episode index or video folders name.
 
     Attributes
     ----------
     unindexed : list[str]
-        The declared video features with none of their columns in the episode index,
+        The declared video features the episode index or video folders do not name,
         sorted. They are not read as video.
     undeclared : list[str]
-        The camera keys the episode index has columns for
+        The camera keys the episode index or video folders name
         that the source does not declare as video, sorted.
+    source : {"episode_index", "video_folders"}
+        Where the cameras were looked for: the episode index's columns,
+        or the folders of a per-episode video layout.
     """
 
     model_config = ConfigDict(frozen=True)
 
     unindexed: list[str]
     undeclared: list[str]
+    source: Literal["episode_index", "video_folders"] = "episode_index"
 
 
 class Episode(BaseModel):
