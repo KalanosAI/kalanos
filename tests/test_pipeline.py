@@ -445,3 +445,32 @@ def test_a_camera_message_without_undeclared_cameras_names_one_set():
         "ds: info.json declares cameras the episode index has no columns for: "
         "observation.images.up. They were not graded as video."
     )
+
+
+@pytest.mark.parametrize(
+    ("undeclared", "tail"),
+    [
+        ([], ". They were not graded as video."),
+        (
+            ["observation.images.cam1"],
+            "; videos/ has folders for cameras info.json does not declare: "
+            "observation.images.cam1. Neither set was graded as video, "
+            "and no camera was matched to another.",
+        ),
+    ],
+)
+def test_a_camera_message_for_video_folders_names_the_folders(undeclared, tail):
+    """Verify the camera message names videos/ when folders were compared."""
+
+    check = CameraIndexCheck(
+        unindexed=["observation.images.up"],
+        undeclared=undeclared,
+        source="video_folders",
+    )
+
+    message = pipeline._camera_mismatch_message(UPath("ds"), check)
+
+    assert message == (
+        "ds: info.json declares cameras videos/ has no folder for: "
+        f"observation.images.up{tail}"
+    )

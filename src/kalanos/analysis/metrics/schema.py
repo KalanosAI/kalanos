@@ -209,10 +209,10 @@ def episode_index_repeated(ctx: EpisodeContext) -> MetricResult:
 @metric(
     level=Level.EPISODE,
     family=Family.SCHEMA,
-    label="declared cameras the episode index has no columns for",
+    label="declared cameras the episode index or video folders do not name",
 )
 def camera_not_indexed_count(ctx: EpisodeContext) -> MetricResult:
-    """Count the declared cameras the episode's index row names no video file for.
+    """Count the declared cameras the episode index or video folders do not name.
 
     Parameters
     ----------
@@ -222,17 +222,19 @@ def camera_not_indexed_count(ctx: EpisodeContext) -> MetricResult:
     Returns
     -------
     MetricResult
-        `not_applicable` when the source's episode index names no file per camera,
-        or the episode has no row in it.
+        `not_applicable` when the source names no file per camera, neither through
+        its episode index nor through per-episode video folders,
+        or the episode has no row in its episode index.
         `report_only` otherwise, with the number of such cameras as the value,
-        and as evidence those cameras and the ones the index names
+        and as evidence those cameras and the ones the index or folders name
         that the source does not declare.
     """
 
     check = ctx.episode.camera_index_check
     if check is None:
         return not_applicable(
-            "the episode has no index row naming a video file per camera"
+            "the episode has no index row naming a video file per camera, "
+            "and the source has no video folder per camera"
         )
 
     return MetricResult(

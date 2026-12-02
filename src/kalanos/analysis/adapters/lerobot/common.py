@@ -163,6 +163,30 @@ class FeaturePlan:
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
+def parquet_files(root: UPath) -> list[UPath]:
+    """List every parquet under `root`, at any depth, sorted, leaving hidden ones out.
+
+    A file or directory below `root` whose name starts with `.` is left out,
+    such as the `._*` AppleDouble sidecars macOS writes beside each file it copies.
+
+    Parameters
+    ----------
+    root : UPath
+        The directory to search.
+
+    Returns
+    -------
+    list[UPath]
+        Every `*.parquet` under `root` with no dot-named part below `root`, sorted.
+    """
+
+    return sorted(
+        candidate
+        for candidate in root.rglob("*.parquet")
+        if not any(part.startswith(".") for part in candidate.relative_to(root).parts)
+    )
+
+
 def read_info(path: UPath) -> dict[str, Any]:
     """Read and parse `path/meta/info.json`.
 

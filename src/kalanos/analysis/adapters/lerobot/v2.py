@@ -1,11 +1,14 @@
-"""LeRobot v2.0/v2.1: one parquet and one mp4 per episode, no episode table.
+"""LeRobot v2.0/v2.1: one parquet and one mp4 per episode, no per-episode pointers.
 
-v2.0 and v2.1 share one on-disk layout: one parquet per episode under
-`data/chunk-{episode_chunk:03d}/`, one mp4 per episode per camera under
-`videos/chunk-{episode_chunk:03d}/{video_key}/`, no episode table, boundaries
-carried by the filenames themselves. The two versions differ only in which
-stats file `meta/` holds (`meta/stats.json` for v2.0, `meta/episodes_stats.jsonl`
-for v2.1). v2.1's per-episode stats are compared with each episode's data
+v2.0 and v2.1 share one on-disk layout:
+one parquet per episode under `data/chunk-{episode_chunk:03d}/`,
+one mp4 per episode per camera under `videos/chunk-{episode_chunk:03d}/{video_key}/`,
+and boundaries carried by the filenames themselves.
+Episodes are read from the list in `meta/episodes.jsonl`
+and from the data files matching `data_path`.
+The two versions differ only in which stats file `meta/` holds
+(`meta/stats.json` for v2.0, `meta/episodes_stats.jsonl` for v2.1).
+v2.1's per-episode stats are compared with each episode's data
 when numeric payloads are read; v2.0's dataset-wide `meta/stats.json` is not read.
 """
 
@@ -15,7 +18,10 @@ when numeric payloads are read; v2.0's dataset-wide `meta/stats.json` is not rea
 
 # Built-in
 import json
+import re
+import string
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 from typing import Any
 
 # External
@@ -38,6 +44,7 @@ from kalanos.analysis.adapters.lerobot.common import (
     episode_clock,
     episode_labels,
     feature_plan,
+    parquet_files,
     read_info,
     sampling_is_regular,
     series_streams,
@@ -61,9 +68,11 @@ from kalanos.analysis.hosts import LOCAL_PROTOCOLS
 from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Clock,
     Episode,
     Kind,
+    LayoutCheck,
     MappingSource,
     Stream,
     TimestampDtype,
@@ -197,13 +206,148 @@ def _video_stream(
     )
 
 
+def _template_pattern(template: str) -> re.Pattern[str]:
+    """Turn a v2 path template into a pattern that matches the paths it names.
+
+    `check_path_template` has already refused any field other than
+    `episode_chunk`, `episode_index` and `video_key`.
+
+    Parameters
+    ----------
+    template : str
+        An `info.json` path template, such as `data_path`.
+
+    Returns
+    -------
+    re.Pattern[str]
+        A pattern for `fullmatch` against a POSIX path relative to the dataset root,
+        capturing each field the template names as a group of that name.
+    """
+
+    parts = []
+    for literal, name, _, _ in string.Formatter().parse(template):
+        parts.append(re.escape(literal))
+        if name == "video_key":
+            parts.append(f"(?P<{name}>[^/]+)")
+        elif name is not None:
+            parts.append(rf"(?P<{name}>\d+)")
+    return re.compile("".join(parts))
+
+
+def _template_root(path: UPath, template: str) -> UPath:
+    """Return the folder every path a template names sits under.
+
+    Parameters
+    ----------
+    path : UPath
+        The dataset root.
+    template : str
+        An `info.json` path template.
+
+    Returns
+    -------
+    UPath
+        The template's first segment under `path`, such as `data/`,
+        or `path` itself when that segment holds a field.
+    """
+
+    first = PurePosixPath(template).parts[0]
+    return path if "{" in first else path / first
+
+
+def _relative(path: UPath, file: UPath) -> str:
+    """Return `file`'s path below the dataset root, as a POSIX string.
+
+    Parameters
+    ----------
+    path : UPath
+        The dataset root.
+    file : UPath
+        A file below it.
+
+    Returns
+    -------
+    str
+        The relative path, its parts joined by `/`.
+    """
+
+    return "/".join(file.relative_to(path).parts)
+
+
+def _episode_files(path: UPath, info: dict[str, Any]) -> dict[int, list[UPath]]:
+    """Find the data files that match `data_path`, keyed by episode index.
+
+    Parameters
+    ----------
+    path : UPath
+        The dataset root.
+    info : dict
+        The parsed `info.json`.
+
+    Returns
+    -------
+    dict[int, list[UPath]]
+        The matching parquet files keyed by the `episode_index` their path names,
+        each list sorted. Empty when the data folder does not exist.
+    """
+
+    template = info["data_path"]
+    root = _template_root(path, template)
+    if not root.is_dir():
+        return {}
+    pattern = _template_pattern(template)
+    found: dict[int, list[UPath]] = {}
+    for file in parquet_files(root):
+        match = pattern.fullmatch(_relative(path, file))
+        if match is not None:
+            found.setdefault(int(match["episode_index"]), []).append(file)
+    return {index: sorted(files, key=str) for index, files in found.items()}
+
+
+def _camera_folders(path: UPath, info: dict[str, Any]) -> set[str] | None:
+    """Find the cameras the mp4 files `video_path` names are filed under.
+
+    Parameters
+    ----------
+    path : UPath
+        The dataset root.
+    info : dict
+        The parsed `info.json`.
+
+    Returns
+    -------
+    set[str] or None
+        The `video_key` of every non-hidden mp4 whose path matches `video_path`.
+        `None` when `info.json` names no `video_path`, when its folder does not exist,
+        or when the template's first segment is a field, so it names no video folder.
+    """
+
+    template = info.get("video_path")
+    if not isinstance(template, str):
+        return None
+    root = _template_root(path, template)
+    if root == path or not root.is_dir():
+        return None
+    pattern = _template_pattern(template)
+    folders = set()
+    for file in root.rglob("*.mp4"):
+        if any(part.startswith(".") for part in file.relative_to(root).parts):
+            continue
+        match = pattern.fullmatch(_relative(path, file))
+        if match is not None:
+            folders.add(match["video_key"])
+    return folders
+
+
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
 
 
-def _read_episode_tasks(path: UPath) -> dict[int, list[str]] | None:
-    """Read each episode's task instructions from `meta/episodes.jsonl`.
+def _read_episode_index(
+    path: UPath,
+) -> tuple[frozenset[int], dict[int, list[str]] | None]:
+    """Read the episodes `meta/episodes.jsonl` lists, and their task instructions.
 
     Parameters
     ----------
@@ -212,6 +356,8 @@ def _read_episode_tasks(path: UPath) -> dict[int, list[str]] | None:
 
     Returns
     -------
+    frozenset[int]
+        Every `episode_index` the file lists; empty when the file is absent.
     dict[int, list[str]] or None
         Each episode's instructions keyed by `episode_index`; `None` when the file
         is absent, names no `tasks` at all, or holds no non-blank instruction for
@@ -220,18 +366,19 @@ def _read_episode_tasks(path: UPath) -> dict[int, list[str]] | None:
 
     episodes_path = path / "meta" / "episodes.jsonl"
     if not episodes_path.exists():
-        return None
+        return frozenset(), None
+    indexed: set[int] = set()
     per_episode: dict[int, list[str]] = {}
     with episodes_path.open("r", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
                 continue
             record = json.loads(line)
+            episode_index = int(record["episode_index"])
+            indexed.add(episode_index)
             if "tasks" in record:
-                per_episode[int(record["episode_index"])] = as_task_list(
-                    record["tasks"]
-                )
-    return dataset_tasks(per_episode) if per_episode else None
+                per_episode[episode_index] = as_task_list(record["tasks"])
+    return frozenset(indexed), dataset_tasks(per_episode) if per_episode else None
 
 
 def _read_episode_stats(path: UPath) -> dict[int, dict[str, Any]] | None:
@@ -330,7 +477,11 @@ class LeRobotV2Adapter(LeRobotAdapter):
         return describe_from_info(self.name, path, read_info(path))
 
     def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
-        """Yield one Episode per file pair, resolved from `total_episodes` alone.
+        """Yield one Episode per episode `meta/episodes.jsonl` lists or the data holds.
+
+        The episodes read are the union of the `episode_index` values listed in
+        `meta/episodes.jsonl` and those named by the data files matching
+        `data_path`, in index order. `total_episodes` is not read here.
 
         Parameters
         ----------
@@ -343,7 +494,18 @@ class LeRobotV2Adapter(LeRobotAdapter):
         ------
         Episode
             One recording, its streams drawn from its own data parquet
-            and, for each declared camera, its own mp4.
+            and, for each declared camera with a video folder, its own mp4.
+            Every episode carries a `layout_check`:
+            a listed episode with a data file has `pointed_path` set to the file
+            `data_path` names for it;
+            a listed episode with no data file has no streams, and a `layout_check`
+            with `pointed_exists` `False` and no `holding_paths`;
+            an episode found in the data alone is read in full, with `tasks` `None`
+            and a `layout_check` whose `pointed_path` is `None` and whose
+            `found_rows` counts its rows.
+            When the `video_path` folder exists, every listed episode carries a
+            `camera_index_check` comparing the declared cameras with its folders;
+            a declared camera it lists as `unindexed` has no video stream.
 
         Raises
         ------
@@ -366,17 +528,35 @@ class LeRobotV2Adapter(LeRobotAdapter):
                 frozenset({"video_key", "episode_chunk", "episode_index"}),
             )
             plan = feature_plan(info, self._resolve_dictionary())
-            total = int(info["total_episodes"])
             fps = float(info["fps"])
             chunks_size = int(info.get("chunks_size", _DEFAULT_CHUNKS_SIZE))
-            task_map = _read_episode_tasks(path)
+            indexed, task_map = _read_episode_index(path)
+            found = _episode_files(path, info)
+            folders = _camera_folders(path, info)
             stats_map = _read_episode_stats(path) if reads_numeric_payloads() else None
         except AdapterRefusal:
             raise
         except Exception as exc:
             raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
 
-        episode_count = total if sample is None else min(total, sample)
+        camera_check = (
+            None
+            if folders is None
+            else CameraIndexCheck(
+                unindexed=sorted(plan.video.keys() - folders),
+                undeclared=sorted(folders - plan.video.keys()),
+                source="video_folders",
+            )
+        )
+        video_keys = {
+            key: value
+            for key, value in plan.video.items()
+            if camera_check is None or key not in camera_check.unindexed
+        }
+
+        order = sorted(indexed | found.keys())
+        if sample is not None:
+            order = order[:sample]
 
         # Each episode's video files, fetched whole ahead of the reader when remote.
         # A metadata tier, or a run without the decoder, opens no video,
@@ -384,30 +564,70 @@ class LeRobotV2Adapter(LeRobotAdapter):
         cap = (
             current_remote_reads().prefetch_bytes
             if path.protocol not in LOCAL_PROTOCOLS
-            and plan.video
+            and video_keys
             and reads_numeric_payloads()
             and decoder_available()
             else 0
         )
+        # Listed by position in `order`, since episode indices may skip numbers.
+        # An episode with no data file reads no video, so nothing is fetched for it.
         video_paths = (
             [
                 [
                     _video_path(info, path, video_key, index, index // chunks_size)
-                    for video_key in plan.video
+                    for video_key in video_keys
                 ]
-                for index in range(episode_count)
+                if index in found
+                else []
+                for index in order
             ]
             if cap
             else []
         )
 
         with prefetching(video_paths, cap) as prefetcher:
-            for episode_index in range(episode_count):
-                try:
-                    episode_chunk = episode_index // chunks_size
-                    data_path = path / info["data_path"].format(
+            for position, episode_index in enumerate(order):
+                episode_chunk = episode_index // chunks_size
+                pointed = (
+                    path
+                    / info["data_path"].format(
                         episode_chunk=episode_chunk, episode_index=episode_index
                     )
+                    if episode_index in indexed
+                    else None
+                )
+                holding = found.get(episode_index, [])
+                tasks = (
+                    None
+                    if pointed is None or task_map is None
+                    else task_map.get(episode_index, [])
+                )
+
+                if not holding:
+                    # Listed with no data file: nothing to read, and the layout
+                    # finding blocks the episode anyway.
+                    yield Episode(
+                        id=f"episode_{episode_index:06d}",
+                        streams=[],
+                        tasks=tasks,
+                        split=split_of(info, episode_index),
+                        layout_check=LayoutCheck(
+                            pointed_path=pointed,
+                            pointed_exists=False,
+                            holding_paths=[],
+                        ),
+                        camera_index_check=camera_check,
+                    )
+                    if prefetcher is not None:
+                        prefetcher.release(video_paths[position])
+                    continue
+
+                data_path = (
+                    pointed
+                    if pointed is not None and pointed in holding
+                    else holding[0]
+                )
+                try:
                     # One parquet holds exactly one episode, unlike v3's shared chunks:
                     # no episode_index filter and no chunk cache are needed here.
                     materialise = reads_numeric_payloads()
@@ -506,7 +726,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                         for video_key, (
                             taxonomy_type,
                             mapping_source,
-                        ) in plan.video.items()
+                        ) in video_keys.items()
                     )
                 except AdapterRefusal:
                     raise
@@ -524,17 +744,25 @@ class LeRobotV2Adapter(LeRobotAdapter):
                 yield Episode(
                     id=f"episode_{episode_index:06d}",
                     streams=streams,
-                    tasks=None if task_map is None else task_map.get(episode_index, []),
+                    tasks=tasks,
                     labels=labels,
                     split=split_of(info, episode_index),
                     schema_check=schema_check,
                     stats_check=stats_check,
                     element_count_check=element_count_check,
                     done_flag_check=done_flag_check,
+                    layout_check=LayoutCheck(
+                        pointed_path=pointed,
+                        pointed_exists=pointed is None or pointed in holding,
+                        holding_paths=holding,
+                        found_rows=frame.height if pointed is None else None,
+                    ),
+                    # An episode found only in the data has no index row to compare.
+                    camera_index_check=None if pointed is None else camera_check,
                 )
                 if prefetcher is not None:
                     # The pipeline grades an episode before asking for the next,
                     # so its files are done with. Pooled containers are closed first,
                     # since one left idle would keep the released bytes alive.
-                    close_video_files(video_paths[episode_index])
-                    prefetcher.release(video_paths[episode_index])
+                    close_video_files(video_paths[position])
+                    prefetcher.release(video_paths[position])

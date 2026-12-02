@@ -799,8 +799,9 @@ class DatasetWarning(BaseModel):
         and up to 3 episodes found in the data with no index entry.
         It makes the inventory incomplete when the index and the data disagree.
         `camera_name_mismatch`: the source declares video cameras
-        its episode index has no columns for; they were not graded as video,
-        and the message names them, and the cameras the index has columns for
+        its episode index has no columns for or, for a per-episode video layout,
+        has no video folder for; they were not graded as video,
+        and the message names them, and the cameras the index or folders name
         that the source does not declare.
         `low_bitrate`, `high_bitrate`: video files whose bitrate is far below
         or far above the median of the same camera's other files;

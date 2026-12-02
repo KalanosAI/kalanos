@@ -289,7 +289,8 @@ def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     path : UPath
         The source the cameras belong to.
     check : CameraIndexCheck
-        Its declared cameras compared with its episode index, `unindexed` non-empty.
+        Its declared cameras compared with its episode index or video folders,
+        `unindexed` non-empty.
 
     Returns
     -------
@@ -299,18 +300,24 @@ def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
         observation.images.top; the episode index names cameras info.json does not
         declare: observation.images.camera1. Neither set was graded as video,
         and no camera was matched to another.`
-        When the index names no undeclared camera, the first clause
+        For video folders, the clauses read `info.json declares cameras videos/
+        has no folder for: …` and `videos/ has folders for cameras info.json
+        does not declare: …`.
+        When no undeclared camera is named, the first clause
         is followed by `They were not graded as video.`
     """
 
-    unindexed = (
-        f"{path}: info.json declares cameras the episode index has no columns for: "
-        + ", ".join(check.unindexed)
-    )
+    if check.source == "video_folders":
+        missing = "info.json declares cameras videos/ has no folder for"
+        extra = "videos/ has folders for cameras info.json does not declare"
+    else:
+        missing = "info.json declares cameras the episode index has no columns for"
+        extra = "the episode index names cameras info.json does not declare"
+    unindexed = f"{path}: {missing}: " + ", ".join(check.unindexed)
     if not check.undeclared:
         return f"{unindexed}. They were not graded as video."
     return (
-        f"{unindexed}; the episode index names cameras info.json does not declare: "
+        f"{unindexed}; {extra}: "
         f"{', '.join(check.undeclared)}. Neither set was graded as video, "
         "and no camera was matched to another."
     )
