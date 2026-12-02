@@ -168,6 +168,11 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 | `end_motion_ratio` | EPISODE | `proprio.joint_position` | ratio | For each joint-position stream, the median relative speed over the last 0.5 s divided by the median over its moving steps; the highest across streams. Near 1, the recording ends at its usual moving speed; near 0, it ends still. Evidence carries the end window as `window_s` and the stream as `stream`. **Not applicable** when the last 0.5 s holds no known step. | report-only, no band |
 | `robot_idle_s` | EPISODE | `proprio.joint_position` | s | Total time every joint-position stream sits still at once. Evidence lists each stretch as `stretches_s`. Joints that never move read the whole time they cover. | report-only, no band |
 | `arm_idle_s` | STREAM | `proprio.joint_position` | s | Total time one joint-position stream sits still. With one stream per arm, from a declared `device:` binding or a keyed adapter, it reads per arm; evidence carries the stream's `instance` and each stretch as `stretches_s`. | report-only, no band |
+| `gripper_transitions` | EPISODE | `proprio.gripper_width` | count | Every open and every close, over all gripper channels. Evidence carries the count per gripper as `by_gripper` and each transition with its gripper, kind and `window_s` as `transitions`. A gripper that never moves reads 0. | report-only, no band |
+| `gripper_transitions_per_s` | EPISODE | `proprio.gripper_width` | 1/s | `gripper_transitions` over the time the gripper streams cover. Evidence carries each gripper's own rate as `by_gripper`. | report-only, no band |
+| `grasp_attempts` | EPISODE | `proprio.gripper_width` | count | Every close, over all gripper channels. Evidence carries the count per gripper as `by_gripper`, each close as `windows_s`, and the first as `window_s`. A partial close that never reaches the closed band is not an attempt. | report-only, no band |
+| `regrasp_candidates` | EPISODE | `proprio.gripper_width` + `proprio.joint_position` | count | A close, a reopen and a close again on one gripper, with the arm at the same pose at both closes. Evidence carries the count per gripper as `by_gripper`, each candidate from the reopen's start to the reclose's end as `windows_s`, and the first as `window_s`. | report-only, no band |
+| `suspected_empty_grasps` | EPISODE | `proprio.gripper_width` + declared limits + a contact or load signal | count | Closes that settle at the calibrated closed position with no contact or load signal rising. Evidence carries the count per gripper as `by_gripper`, each suspected close as `windows_s`, the first as `window_s`, and the grippers left out with their reason as `skipped`. | report-only, no band |
 
 ### Jerk metrics are report-only
 
@@ -192,6 +197,33 @@ Stillness is relative to each channel's own motion, so a channel without a decla
 The 5% and 0.5 s are uncalibrated candidates: no recordings have been measured against them yet. What counts as a high `end_motion_ratio`, one that would suggest a truncated recording, is not decided either; the value is shown and nothing grades it.
 
 A metric that can't run (no table payload, fewer than 3 samples, no channel to read, no known step, joints that never move, or, for the lead-in, tail and inspection range, a recording that starts or ends on an unknown step) is not applicable with its reason, never 0. `robot_idle_s` and `arm_idle_s` are the exception for joints that never move: still the whole time, they read the whole duration.
+
+
+### Gripper metrics are an inspection aid
+
+The five gripper metrics show how each gripper opens and closes. Moving the gripper, retrying a grasp and succeeding at the task are three separate things: a retry or an empty close is something to look at, and none of them grades, raises a finding or trims anything. Each channel of a `proprio.gripper_width` stream is one gripper, named by its channel, behind its stream's instance when it has one (`left:gripper`). `action.gripper_command` is not read.
+
+How a gripper's motion is read:
+
+- Each value is placed on the gripper's span: its declared `limits` when the binding has them, else the lowest and highest value it records.
+- A gripper is closed at or below 25% of its span from the low end, and open at or above 50%. Between the two it keeps its last state, so a partial close (pre-shaping, or a release that only half opens) is no transition.
+- The first sample in either band sets the state without counting. Entering the other band and holding it for 0.1 s is one transition, so a one-sample glitch is none. A missing value is skipped, and the state carries across it.
+- Without declared limits, a gripper whose span is under 10 times its noise step never moves and reads 0. The noise step is the median of the non-zero steps smaller than half the span, so a gripper that reports only open or closed has none and moves.
+- Two closes are at the same pose when every joint of the gripper's arm moved at most 10% of its own range over the recording between them. The arm is the joint-position stream with the gripper's instance, or the only joint-position stream. When one stream holds both arms' joints, the other arm's motion counts in that distance too.
+- A close is suspected empty when the median value while it stays closed sits within 10% of the declared span from the lower limit, and no contact or load signal shows contact over that stretch.
+- A contact or load signal is a `proprio.grasp_contact` flag, an `extero.taxel_pressure` or `proprio.ee_wrench` stream, or the gripper channels of a `proprio.joint_torque` or `proprio.motor_current` stream. A flag shows contact when it is true while closed. A numeric stream shows contact when the median of its magnitude while closed rises above its median over the open stretch before by more than 20% of its 5th-95th percentile range. Signals with the gripper's instance speak for it, else those with no instance.
+
+Calibration comes from the `limits` on the gripper channel's binding, declared through a binding bundle, with the lower bound fully closed. A feature the dictionary does not type as one of the contact or load signals above is not read, so a dataset whose tactile sensor stays unmapped reads `suspected_empty_grasps` as not applicable.
+
+Every threshold here (25%, 50%, 0.1 s, 10 noise steps, 10% for same pose, 10% for the closed position and 20% for the contact rise) is an uncalibrated candidate. A retry made with an open gripper, by moving the arm away and back before the only close, is not detected.
+
+A metric that can't run is not applicable with its reason, never 0:
+
+- `no gripper channel` when the recording has no `proprio.gripper_width` stream;
+- the stream's reason when no gripper channel can be read (no table payload, fewer than 3 samples, every value missing);
+- `the gripper streams cover no time` for the rate;
+- `no arm pose for <gripper>` for `regrasp_candidates`, when a gripper closes twice or more and no arm stream can be matched to it;
+- `no calibrated closed position` and `no contact or load signal` for `suspected_empty_grasps`. When only some grippers lack one, the others are read and `skipped` names those left out.
 
 ---
 
@@ -666,6 +698,7 @@ The report records, per metric, how many subjects it graded and how many it flag
 | motion | `p99_torque` | 1 | false |
 | motion | `max_torque`, `mean_torque`, `energy_proxy` | none, report-only | false |
 | motion | `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s` | none, report-only | false |
+| motion | `gripper_transitions`, `gripper_transitions_per_s`, `grasp_attempts`, `regrasp_candidates`, `suspected_empty_grasps` | none, report-only | false |
 | vision | `frozen_frame_pct` | 6 | true |
 | vision | `sharpness_score` | 5 | true |
 | vision | `blank_frame_pct` | 5 | false |
