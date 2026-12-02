@@ -202,6 +202,37 @@ def with_repeated_gripper(source: UPath, root: Path) -> Path:
     return root
 
 
+def with_variable_length_velocity(
+    source: UPath, root: Path, *, named: bool = True
+) -> Path:
+    """Copy a LeRobot fixture whose `observation.velocity` declares shape `[-1]`.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot fixture to copy; its `observation.velocity` is stored as a List.
+    root : Path
+        Where to put the copy. It must not exist yet.
+    named : bool
+        Whether the feature keeps its 6 declared names. Without them, the copy's
+        `observation.velocity` declares no channel count at all.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["observation.velocity"]["shape"] = [-1]
+    if not named:
+        del info["features"]["observation.velocity"]["names"]
+    info_path.write_text(json.dumps(info))
+    return root
+
+
 def with_unreadable_v3_parquets(root: Path) -> Path:
     """Copy the LeRobot v3 fixture with its index and data parquet cut short.
 

@@ -570,11 +570,15 @@ def channels_for(
         as that member's declared name. A scalar feature yields
         exactly one channel, named after the feature itself.
         Each carries the feature's declared `dtype`, `None` when it declares none.
+        A shape whose values multiply to zero or less, such as `[-1]`, takes
+        its width from `names`, and yields no channels when it declares none.
     """
 
     names: list[str] = declared_names(spec)
     shape = _declared_shape(spec)
     width = math.prod(shape) if shape else 1
+    if width <= 0:
+        width = len(names)
 
     if width == 1:
         channel_names = [feature]

@@ -129,6 +129,28 @@ def test_a_multi_dimensional_feature_takes_its_nested_names():
     assert [channel.name for channel in channels] == ["x", "y", "z"]
 
 
+@pytest.mark.parametrize("shape", [[-1], [0], [-1, 3]])
+def test_a_variable_length_feature_takes_its_width_from_its_names(shape):
+    """A shape of no fixed width, such as `[-1]`, gets one channel per name."""
+
+    spec = {"dtype": "float32", "shape": shape, "names": ["a", "b", "c"]}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["a", "b", "c"]
+    assert [channel.source_index for channel in channels] == [0, 1, 2]
+
+
+def test_a_variable_length_feature_takes_its_nested_names():
+    """Names nested under a label size a `[-1]` feature too."""
+
+    spec = {"shape": [-1], "names": {"motors": ["a", "b"]}}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["a", "b"]
+
+
 def test_a_square_grid_has_one_channel_per_cell():
     """A `[2, 2]` grid yields four channels, not one per row."""
 

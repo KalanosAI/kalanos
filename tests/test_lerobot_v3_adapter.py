@@ -62,6 +62,7 @@ from helpers import (
     lerobot_stats,
     with_repeated_gripper,
     with_unreadable_v3_parquets,
+    with_variable_length_velocity,
 )
 
 
@@ -2179,6 +2180,30 @@ def test_a_repeated_channel_name_is_indexed_and_warned(tmp_path):
         w for w in report.dataset_warnings if w.code == "duplicate_channel_label"
     ]
     assert 'observation.state uses "gripper" at indices 4 and 5' in warning.message
+
+
+def test_a_variable_length_feature_with_names_grades_one_channel_per_name(tmp_path):
+    """Verify a v3 `[-1]` List feature gets one channel per declared name."""
+
+    root = with_variable_length_velocity(LEROBOT_FIXTURE, tmp_path / "ds")
+    info = json.loads((root / "meta" / "info.json").read_text())
+    names = info["features"]["observation.velocity"]["names"]
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert not report.unresolved
+    for episode in report.episodes:
+        [velocity] = [
+            s for s in episode.streams if s.source_field == "observation.velocity"
+        ]
+        assert [c.channel.name for c in velocity.channels] == names
+    assert not [
+        f
+        for f in report.findings
+        if f.metric_id
+        in {"schema.element_count_mismatch_count", "schema.feature_mismatch_count"}
+    ]
 
 
 def test_macos_sidecar_files_are_ignored(tmp_path):
