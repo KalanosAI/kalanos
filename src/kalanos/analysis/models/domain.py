@@ -940,6 +940,10 @@ class Episode(BaseModel):
         The flag the episode's last row carries to mark its end, set by an adapter
         whose format marks episode completion with `next.done`.
         `None` when the column is missing, is not Boolean, or the data was not read.
+    unsized_features : list[str]
+        The series features the source declares with no fixed width and no channel
+        names, which were not read as streams.
+        Empty when every declared series feature was read.
     """
 
     id: str
@@ -953,6 +957,7 @@ class Episode(BaseModel):
     stats_check: StatsCheck | None = None
     element_count_check: ElementCountCheck | None = None
     done_flag_check: DoneFlagCheck | None = None
+    unsized_features: list[str] = Field(default_factory=list)
 
     @property
     def source_paths(self) -> list[UPath]:

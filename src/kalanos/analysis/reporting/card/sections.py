@@ -779,6 +779,7 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         an `episode count` row for each `episode_count_mismatch` dataset warning,
         a `camera names` row for each `camera_name_mismatch` dataset warning,
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
+        a `channel count` row for each `channel_count_undeclared` dataset warning,
         a row for each container hint warning, labelled by its kind,
         a `mapping` row when any stream type went unmapped, then an `inventory` row.
     """
@@ -846,6 +847,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         ("channel labels", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
         if warning.code == "duplicate_channel_label"
+    )
+    pairs.extend(
+        ("channel count", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "channel_count_undeclared"
     )
     pairs.extend(
         ("identical motion", Text(warning.message, style=theme.style("warn")))

@@ -629,6 +629,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                             holding_paths=[],
                         ),
                         camera_index_check=camera_check,
+                        unsized_features=plan.unsized,
                     )
                     if prefetcher is not None:
                         prefetcher.release(video_paths[position])
@@ -781,6 +782,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     ),
                     # An episode found only in the data has no index row to compare.
                     camera_index_check=None if pointed is None else camera_check,
+                    unsized_features=plan.unsized,
                 )
                 if prefetcher is not None:
                     # The pipeline grades an episode before asking for the next,

@@ -18,6 +18,8 @@ An adapter teaches Kalanos to read a format. It is the main extension point, and
 
 **Per-episode camera files are checked, when the index or the video folders name them.** If the format's episode metadata names a video file for each camera, set `Episode.camera_index_check` on every episode with a metadata row to a `CameraIndexCheck` listing the declared cameras the metadata names no file for and the cameras it names that the source does not declare. If the format instead files each camera's videos in a folder of its own, as LeRobot v2 does under `videos/`, compare the declared cameras with those folders and set `source="video_folders"`. Don't read the first list as video. The camera metric blocks the episode on any, and a `camera_name_mismatch` dataset warning names both lists. Leave it `None` when the format names no file per camera.
 
+**A feature of unknown width goes in `Episode.unsized_features`.** When the format declares a feature whose width is unknown, such as a LeRobot shape of `[-1]`, and which names no channels, leave it out of the streams and list it in `Episode.unsized_features`. The pipeline then raises a `channel_count_undeclared` dataset warning naming it.
+
 ## Clock and row-order contract
 
 Preserve recorded row order and timestamp/payload alignment. Use `clock_info` to state origin, source field, native unit/dtype, known epoch/domain and transforms; leave unknown facts unset. `native_timestamps` retains numeric source ticks for precise differencing. For frame counters with a known rate, `tick_period_s` states seconds per native tick. These raw arrays stay inside the analysis stream.
