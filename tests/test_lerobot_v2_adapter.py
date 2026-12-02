@@ -919,6 +919,29 @@ def test_renamed_camera_folders_raise_one_camera_name_warning(tmp_path):
     assert _blocked_by(report, _CAMERA_FINDING) == [0, 1]
 
 
+def test_a_video_path_naming_no_camera_reads_its_one_camera(tmp_path):
+    """Verify a `video_path` with the camera folder written out grades its video."""
+
+    root = _copy(LEROBOT_V2_0_FIXTURE, tmp_path / "ds")
+    _edit_info(
+        root,
+        video_path="videos/chunk-{episode_chunk:03d}/observation.images.up/"
+        "episode_{episode_index:06d}.mp4",
+    )
+
+    episodes = _episodes(UPath(root))
+    report = grade(UPath(root))
+
+    assert not report.unresolved
+    assert len(episodes) == 2
+    for episode in episodes:
+        assert episode.camera_index_check is None
+        assert [s.source_field for s in episode.streams if s.kind == Kind.VIDEO] == [
+            "observation.images.up"
+        ]
+    assert _camera_warnings(report) == []
+
+
 def test_a_dataset_without_a_declared_total_grades(tmp_path):
     """Verify an `info.json` without `total_episodes` grades with no count warning."""
 
