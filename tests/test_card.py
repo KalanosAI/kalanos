@@ -5,7 +5,8 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import cast
 
 # External
 import pytest
@@ -14,6 +15,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.models.coverage import Coverage, CoverageRow
+from kalanos.analysis.models.discovery import SkippedSource, SkipReason
 from kalanos.analysis.models.eligibility import (
     Consequence,
     EligibilityCounts,
@@ -28,6 +30,7 @@ from kalanos.analysis.models.eligibility import (
 from kalanos.analysis.models.metrics import Level
 from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
+from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
 from kalanos.analysis.models.scoring import MetricRollup
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.card.sections import _under_root
@@ -39,7 +42,12 @@ from kalanos.analysis.reporting.families import (
 from kalanos.api import grade
 
 # Local
-from helpers import CSV_FIXTURE, FIXTURES_DIR, LEROBOT_FIXTURE
+from helpers import (
+    CSV_FIXTURE,
+    FIXTURES_DIR,
+    LEROBOT_FIXTURE,
+    UNREADABLE_V3_PARQUETS,
+)
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -90,6 +98,27 @@ def _row(text: str, label: str) -> str:
         if parts and parts[0] == label:
             return parts[1] if len(parts) > 1 else ""
     raise AssertionError(f"no {label!r} row")
+
+
+def _with_refused_files(report: Report) -> Report:
+    """A copy of `report` with two unreadable parquets and four hidden entries."""
+
+    root = UPath("/datasets/eval_act-trajectory-pickplace_v1_00")
+    unresolved = [
+        UnresolvedSource(
+            path=root / relative,
+            schema_so_far=SourceSchema(),
+            reason="invalid Parquet footer",
+        )
+        for relative in UNREADABLE_V3_PARQUETS
+    ]
+    hidden = [
+        SkippedSource(path=root / f".cache-{n}", reason=SkipReason.HIDDEN)
+        for n in range(4)
+    ]
+    return report.model_copy(
+        update={"root": root, "unresolved": unresolved, "skipped": hidden}
+    )
 
 
 def _without_tails(report: Report) -> Report:
@@ -365,6 +394,13 @@ def test_a_path_is_shown_under_the_root(path, root, shown):
     assert _under_root(UPath(path), UPath(root)) == shown
 
 
+def test_under_root_uses_forward_slashes():
+    path = cast(UPath, PureWindowsPath("C:/d/meta/episodes/x.parquet"))
+    root = cast(UPath, PureWindowsPath("C:/d"))
+
+    assert _under_root(path, root) == "meta/episodes/x.parquet"
+
+
 @pytest.mark.parametrize(
     ("counts", "errors", "verdict"),
     [
@@ -607,9 +643,42 @@ def test_no_line_exceeds_the_width(corpus_report, width):
 
 def test_not_analysed_names_skipped_and_unresolved_files(corpus_report):
     rows = _section(render_terminal(corpus_report), "Not analysed")
+    # A row's reason sits beside its path, or on the line after it when stacked.
+    pairs = [
+        row if len(row.split()) > 1 else " ".join(rows[i : i + 2])
+        for i, row in enumerate(rows)
+    ]
 
-    assert any("README.md" in row and "no adapter" in row for row in rows)
-    assert any("video_meta.json" in row and "no schema: " in row for row in rows)
+    assert any(p.split()[0] == "README.md" and "no adapter" in p for p in pairs)
+    assert any(p.split()[0] == "video_meta.json" and "no schema: " in p for p in pairs)
+
+
+def test_not_analysed_shows_long_paths_in_full_at_80_columns(csv_report):
+    rows = _section(
+        render_terminal(_with_refused_files(csv_report), width=80), "Not analysed"
+    )
+
+    for relative in UNREADABLE_V3_PARQUETS:
+        assert any(
+            relative in row and "no schema: invalid Parquet footer" in row
+            for row in rows
+        )
+    assert "hidden" in rows[2]
+    assert rows[3].strip() == "+ 3 more in report"
+
+
+def test_not_analysed_stacks_the_reason_when_a_row_does_not_fit(csv_report):
+    rows = _section(
+        render_terminal(_with_refused_files(csv_report), width=60), "Not analysed"
+    )
+
+    assert [row.strip() for row in rows[:4]] == [
+        UNREADABLE_V3_PARQUETS[0],
+        "no schema: invalid Parquet footer",
+        UNREADABLE_V3_PARQUETS[1],
+        "no schema: invalid Parquet footer",
+    ]
+    assert rows[1].startswith("    no schema")
 
 
 def test_the_footer_points_at_the_report_only_when_one_was_written(csv_report):

@@ -48,11 +48,13 @@ from kalanos.analysis.adapters.lerobot.common import (
     feature_plan,
     parquet_files,
     read_info,
+    refuse_together,
     sampling_is_regular,
     series_streams,
     split_of,
     storage_columns,
     timestamp_dtype_of,
+    unreadable_parquets,
     with_episode_clock,
 )
 from kalanos.analysis.adapters.lerobot.layout import (
@@ -489,6 +491,9 @@ class LeRobotV3Adapter(LeRobotAdapter):
         ------
         AdapterRefusal
             If anything about the input could not be read.
+            When an episode index parquet's schema can't be read, the refusal names
+            that file, and carries in `also` one refusal per other index or data
+            parquet whose schema can't be read.
         """
 
         if sample is not None and sample <= 0:
@@ -505,6 +510,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 "video_path",
                 frozenset({"video_key", "chunk_index", "file_index"}),
             )
+            unreadable = unreadable_parquets(parquet_files(path / "meta" / "episodes"))
+            if unreadable:
+                # Nothing grades without the index, but each broken file is named.
+                unreadable += unreadable_parquets(_data_files(path, info))
+                raise refuse_together(unreadable)
             episode_index = _read_episode_index(path)
             stats_map = _read_episode_stats(path) if reads_numeric_payloads() else {}
             plan = feature_plan(info, self._resolve_dictionary())

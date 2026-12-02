@@ -9,7 +9,7 @@ and is found through the discovery mechanism in `kalanos.analysis.adapters`.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Protocol, runtime_checkable
 
 # External
@@ -69,6 +69,8 @@ class AdapterRefusal(Exception):
         Whatever `inference` had resolved before the refusal, if any.
     code : RefusalCode
         The machine-readable counterpart to `reason`.
+    also : Sequence[AdapterRefusal]
+        The other files of the same source, refused alongside this one.
     """
 
     def __init__(
@@ -78,11 +80,13 @@ class AdapterRefusal(Exception):
         *,
         schema_so_far: SourceSchema | None = None,
         code: RefusalCode = RefusalCode.UNSPECIFIED,
+        also: Sequence["AdapterRefusal"] = (),
     ) -> None:
         self.path = path
         self.reason = reason
         self.schema_so_far = schema_so_far
         self.code = code
+        self.also = tuple(also)
         super().__init__(f"{path}: {reason}")
 
     def as_unresolved(self) -> UnresolvedSource:
@@ -104,6 +108,17 @@ class AdapterRefusal(Exception):
             reason=self.reason,
             code=self.code,
         )
+
+    def as_unresolved_all(self) -> list[UnresolvedSource]:
+        """Convert this refusal and every one in `also` into `UnresolvedSource`s.
+
+        Returns
+        -------
+        list[UnresolvedSource]
+            This refusal's entry first, then one per refusal in `also`, in order.
+        """
+
+        return [self.as_unresolved(), *(r.as_unresolved() for r in self.also)]
 
 
 class AdapterTie(KalanosError):

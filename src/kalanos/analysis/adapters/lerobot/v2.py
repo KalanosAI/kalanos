@@ -45,7 +45,9 @@ from kalanos.analysis.adapters.lerobot.common import (
     episode_labels,
     feature_plan,
     parquet_files,
+    parquet_read_reason,
     read_info,
+    refuse_together,
     sampling_is_regular,
     series_streams,
     split_of,
@@ -511,6 +513,10 @@ class LeRobotV2Adapter(LeRobotAdapter):
         ------
         AdapterRefusal
             If anything about the input could not be read.
+            An episode parquet whose schema can't be read is skipped. The refusal
+            raised after every readable episode has been yielded names each such
+            file, the first in `path` and the rest in `also`. A refusal raised earlier
+            for another reason carries the files skipped so far in its `also`.
         """
 
         if sample is not None and sample <= 0:
@@ -585,6 +591,9 @@ class LeRobotV2Adapter(LeRobotAdapter):
             else []
         )
 
+        # Episode parquets whose schema can't be read, refused together once every
+        # readable episode has been yielded.
+        unreadable: list[AdapterRefusal] = []
         with prefetching(video_paths, cap) as prefetcher:
             for position, episode_index in enumerate(order):
                 episode_chunk = episode_index // chunks_size
@@ -628,11 +637,19 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     else holding[0]
                 )
                 try:
+                    with data_path.open("rb") as handle:
+                        parquet_schema = pl.read_parquet_schema(handle)
+                except Exception as exc:
+                    unreadable.append(
+                        AdapterRefusal(data_path, parquet_read_reason(exc))
+                    )
+                    if prefetcher is not None:
+                        prefetcher.release(video_paths[position])
+                    continue
+                try:
                     # One parquet holds exactly one episode, unlike v3's shared chunks:
                     # no episode_index filter and no chunk cache are needed here.
                     materialise = reads_numeric_payloads()
-                    with data_path.open("rb") as handle:
-                        parquet_schema = pl.read_parquet_schema(handle)
                     check_scalar_index(path, parquet_schema)
                     schema_check = check_schema(info, parquet_schema, data_path)
                     with data_path.open("rb") as handle:
@@ -728,11 +745,13 @@ class LeRobotV2Adapter(LeRobotAdapter):
                             mapping_source,
                         ) in video_keys.items()
                     )
-                except AdapterRefusal:
+                # The files skipped so far are named whatever ends the read.
+                except AdapterRefusal as exc:
+                    exc.also = (*exc.also, *unreadable)
                     raise
                 except Exception as exc:
                     raise AdapterRefusal(
-                        path, f"episode {episode_index}: {exc}"
+                        path, f"episode {episode_index}: {exc}", also=unreadable
                     ) from exc
 
                 streams = with_episode_clock(
@@ -766,3 +785,5 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     # since one left idle would keep the released bytes alive.
                     close_video_files(video_paths[position])
                     prefetcher.release(video_paths[position])
+        if unreadable:
+            raise refuse_together(unreadable)

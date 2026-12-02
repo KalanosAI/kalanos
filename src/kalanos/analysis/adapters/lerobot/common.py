@@ -9,7 +9,7 @@ import json
 import logging
 import math
 import string
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Literal
@@ -185,6 +185,72 @@ def parquet_files(root: UPath) -> list[UPath]:
         for candidate in root.rglob("*.parquet")
         if not any(part.startswith(".") for part in candidate.relative_to(root).parts)
     )
+
+
+def parquet_read_reason(exc: Exception) -> str:
+    """Shorten the error raised while reading a parquet to a reason for the report.
+
+    Parameters
+    ----------
+    exc : Exception
+        The error polars raised.
+
+    Returns
+    -------
+    str
+        `invalid Parquet footer` when the file does not end with the parquet magic
+        bytes, as a truncated or non-parquet file does; otherwise the first line of
+        the error's message.
+    """
+
+    message = str(exc)
+    # polars says "must end with PAR1" in 1.x and "must end with PAR1 or PARE" in 2.x.
+    if "must end with PAR1" in message:
+        return "invalid Parquet footer"
+    return message.split("\n", 1)[0]
+
+
+def unreadable_parquets(paths: Iterable[UPath]) -> list[AdapterRefusal]:
+    """Refuse each parquet in `paths` whose schema can't be read.
+
+    Parameters
+    ----------
+    paths : Iterable[UPath]
+        The parquet files to check.
+
+    Returns
+    -------
+    list[AdapterRefusal]
+        One refusal per file whose footer or schema fails to read, naming that file,
+        in the order of `paths`.
+    """
+
+    refusals = []
+    for parquet_path in paths:
+        try:
+            with parquet_path.open("rb") as handle:
+                pl.read_parquet_schema(handle)
+        except Exception as exc:
+            refusals.append(AdapterRefusal(parquet_path, parquet_read_reason(exc)))
+    return refusals
+
+
+def refuse_together(refusals: Sequence[AdapterRefusal]) -> AdapterRefusal:
+    """Combine the refusals of several files of one source into one refusal.
+
+    Parameters
+    ----------
+    refusals : Sequence[AdapterRefusal]
+        The files' refusals; must not be empty.
+
+    Returns
+    -------
+    AdapterRefusal
+        The first refusal's path and reason, with the rest in `also`.
+    """
+
+    first, *rest = refusals
+    return AdapterRefusal(first.path, first.reason, also=rest)
 
 
 def read_info(path: UPath) -> dict[str, Any]:

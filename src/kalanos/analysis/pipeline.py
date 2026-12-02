@@ -733,7 +733,7 @@ def run(
                 loaded,
                 refusal.reason,
             )
-            unresolved.append(refusal.as_unresolved())
+            unresolved.extend(refusal.as_unresolved_all())
             # A refused source is not one failed episode: the episodes it did
             # not yield are a gap of unknown size unless it declared a count.
             refused_sources.append(str(candidate.path))

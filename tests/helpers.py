@@ -66,6 +66,12 @@ NO_TIMESERIES_FIXTURE = FIXTURES_DIR / "video_meta.json"
 
 _CHANNEL_SOURCE_PATH = UPath("test_integrity.csv")
 
+# The two parquet files `with_unreadable_v3_parquets` breaks, relative to the root.
+UNREADABLE_V3_PARQUETS = (
+    "meta/episodes/chunk-000/file-000.parquet",
+    "data/chunk-000/file-000.parquet",
+)
+
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
@@ -193,6 +199,30 @@ def with_repeated_gripper(source: UPath, root: Path) -> Path:
     names = info["features"]["observation.state"]["names"]
     info["features"]["observation.state"]["names"] = [*names[:4], "gripper", "gripper"]
     info_path.write_text(json.dumps(info))
+    return root
+
+
+def with_unreadable_v3_parquets(root: Path) -> Path:
+    """Copy the LeRobot v3 fixture with its index and data parquet cut short.
+
+    Each file in `UNREADABLE_V3_PARQUETS` keeps only its first 100 bytes,
+    so its footer can't be read.
+
+    Parameters
+    ----------
+    root : Path
+        Where to put the copy. It must not exist yet.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    for relative in UNREADABLE_V3_PARQUETS:
+        parquet_path = root / relative
+        parquet_path.write_bytes(parquet_path.read_bytes()[:100])
     return root
 
 
