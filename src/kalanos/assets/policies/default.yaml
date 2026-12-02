@@ -463,6 +463,23 @@ metrics:
   motion.arm_idle_s:
     report_only: true
 
+  # Report-only by design: a retry or an empty close is something to inspect, not a defect,
+  # and the thresholds are uncalibrated candidates.
+  motion.gripper_transitions:
+    report_only: true
+
+  motion.gripper_transitions_per_s:
+    report_only: true
+
+  motion.grasp_attempts:
+    report_only: true
+
+  motion.regrasp_candidates:
+    report_only: true
+
+  motion.suspected_empty_grasps:
+    report_only: true
+
   # A data file that lacks a declared feature, or stores it as another kind of value,
   # breaks a declared invariant with direct evidence, so it blocks through the contract route.
   # The count is a whole number, so any good bound below 1 grades it the same.
