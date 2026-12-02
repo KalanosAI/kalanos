@@ -199,13 +199,17 @@ def parquet_read_reason(exc: Exception) -> str:
     -------
     str
         `invalid Parquet footer` when the file does not end with the parquet magic
-        bytes, as a truncated or non-parquet file does; otherwise the first line of
-        the error's message.
+        bytes, or is too short to hold them, as a truncated or non-parquet file is;
+        otherwise the first line of the error's message.
     """
 
     message = str(exc)
     # polars says "must end with PAR1" in 1.x and "must end with PAR1 or PARE" in 2.x.
-    if "must end with PAR1" in message:
+    # A file under 12 bytes fails earlier, before the magic bytes are compared.
+    if (
+        "must end with PAR1" in message
+        or "must contain a header and footer with at least 12 bytes" in message
+    ):
         return "invalid Parquet footer"
     return message.split("\n", 1)[0]
 

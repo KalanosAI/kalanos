@@ -2605,8 +2605,27 @@ def test_unreadable_index_and_data_files_are_each_refused(tmp_path):
             "parquet: File out of specification: The file must end with PAR1",
             "invalid Parquet footer",
         ),
+        (
+            "parquet: File out of specification: A Parquet file must contain a "
+            "header and footer with at least 12 bytes",
+            "invalid Parquet footer",
+        ),
         ("could not read page\nat offset 12", "could not read page"),
     ],
 )
 def test_a_parquet_read_error_is_shortened_to_a_reason(message, reason):
     assert parquet_read_reason(pl.exceptions.ComputeError(message)) == reason
+
+
+def test_an_empty_data_parquet_is_refused_as_an_invalid_footer(tmp_path):
+    """Verify a 0-byte data parquet beside a broken index reads as a bad footer."""
+
+    root = with_unreadable_v3_parquets(tmp_path / "ds")
+    (root / UNREADABLE_V3_PARQUETS[1]).write_bytes(b"")
+
+    with pytest.raises(AdapterRefusal) as caught:
+        list(LeRobotV3Adapter().episodes(UPath(root)))
+
+    assert [e.reason for e in caught.value.as_unresolved_all()] == [
+        "invalid Parquet footer"
+    ] * 2
