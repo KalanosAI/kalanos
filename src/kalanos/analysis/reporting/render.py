@@ -111,14 +111,29 @@ def _metric_text(metric: MetricResult) -> str:
     -------
     str
         `"—"` when the metric is `not_applicable` or carries no value —
-        a metric with no opinion must never be mistaken for a measured zero.
-        Otherwise the value, rounded, with its unit when it has one.
+        a metric with no opinion must never be mistaken for a measured zero —
+        followed by the reason in parentheses when its evidence gives one.
+        Otherwise the value, rounded, with its unit when it has one,
+        followed by its time window in parentheses when its evidence gives one.
     """
 
     if metric.status == MetricStatus.NOT_APPLICABLE or metric.value is None:
-        return "—"
+        reason = metric.evidence.get("reason")
+        return f"— ({reason})" if isinstance(reason, str) and reason else "—"
     unit = f" {metric.unit}" if metric.unit else ""
-    return f"{metric.value:.4g}{unit}"
+    text = f"{metric.value:.4g}{unit}"
+    window = metric.evidence.get("window_s")
+    if (
+        isinstance(window, list)
+        and len(window) == 2
+        and all(
+            isinstance(bound, (int, float)) and not isinstance(bound, bool)
+            for bound in window
+        )
+    ):
+        start, end = (f"{bound:.3f}".rstrip("0").rstrip(".") for bound in window)
+        text += f" ({start}-{end} s)"
+    return text
 
 
 _TEMPLATE_ENVIRONMENT.filters["score_attr"] = _score_attr

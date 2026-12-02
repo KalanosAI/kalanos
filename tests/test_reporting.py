@@ -25,6 +25,7 @@ from kalanos.analysis.adapters.video import (
     DeclaredFormat,
     VideoPayload,
 )
+from kalanos.analysis.metrics.results import not_applicable
 from kalanos.analysis.models.discovery import SkippedSource, SkipReason
 from kalanos.analysis.models.domain import (
     Attribution,
@@ -79,6 +80,7 @@ from kalanos.analysis.reporting.families import FAMILY_LABELS, family_scores
 from kalanos.analysis.reporting.omit import omit_empty_defaults
 from kalanos.analysis.reporting.registry import registered_reporters
 from kalanos.analysis.reporting.render import (
+    _metric_text,
     _stream_finding_counts,
     render_compact_json,
     render_html,
@@ -2075,3 +2077,26 @@ def test_corrupt_footage_warning_lists_blocked_episodes(tmp_path):
         if e.eligibility is not None and e.eligibility.status == "blocked"
     }
     assert blocked == {"episode_000002", "episode_000003"}
+
+
+def test_metric_text_shows_reason_and_window():
+    """An unavailable chip says why; a located value says where."""
+
+    unavailable = not_applicable("x")
+    located = MetricResult(
+        value=7.0,
+        unit="s",
+        status=MetricStatus.REPORT_ONLY,
+        evidence={"window_s": [2.0, 9.0]},
+    )
+    unexplained = MetricResult(
+        value=None, unit=None, status=MetricStatus.NOT_APPLICABLE
+    )
+
+    assert _metric_text(unavailable) == "— (x)"
+    assert _metric_text(located) == "7 s (2-9 s)"
+    assert _metric_text(unexplained) == "—"
+    epoch = located.model_copy(
+        update={"evidence": {"window_s": [1700000002.5, 1700000009.0]}}
+    )
+    assert _metric_text(epoch) == "7 s (1700000002.5-1700000009 s)"

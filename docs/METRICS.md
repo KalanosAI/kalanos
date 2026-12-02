@@ -161,6 +161,13 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 | `hf_vibration_ratio` | CHANNEL | `proprio.joint_torque` | fraction | Share of the torque signal's energy above 20 Hz. Deliberate motion lives below about 5 Hz; energy above that is mechanical. | *candidate: good < 0.1, bad > 0.3* |
 | `p99_torque`, `max_torque`, `mean_torque` | CHANNEL | `proprio.joint_torque` | N·m | 99th percentile, peak and mean of absolute torque. | **report-only, always.** What counts as high depends entirely on the robot and the task |
 | `energy_proxy` | EPISODE | torque + velocity | J (robot units) | Sum of \|torque × velocity\| over time, roughly the mechanical work done. Two runs of one task should land close; an outlier used the robot differently. | report-only |
+| `idle_lead_s` | EPISODE | `proprio.joint_position` | s | How long every joint-position stream sits still from the start of the time they all cover, before the first motion. 0 when the recording moves from its start. Evidence carries the stretch as `window_s`. | report-only, no band |
+| `longest_mid_pause_s` | EPISODE | `proprio.joint_position` | s | The longest still stretch, shared by every joint-position stream, that touches neither end of the recording. 0 when there is none. Evidence carries it as `window_s`, and the number of such pauses as `n_pauses`. | report-only, no band |
+| `idle_tail_s` | EPISODE | `proprio.joint_position` | s | How long every joint-position stream sits still after the last motion, up to the end of the time they all cover. 0 when the recording moves up to its end. Evidence carries the stretch as `window_s`. | report-only, no band |
+| `suggested_inspection_range_s` | EPISODE | `proprio.joint_position` | s | The length of the range from the end of the idle lead-in to the start of the idle tail, where the task happens. Evidence carries the range as `window_s`. **Not applicable** when the lead-in and the tail meet. | report-only, no band |
+| `end_motion_ratio` | EPISODE | `proprio.joint_position` | ratio | For each joint-position stream, the median relative speed over the last 0.5 s divided by the median over its moving steps; the highest across streams. Near 1, the recording ends at its usual moving speed; near 0, it ends still. Evidence carries the end window as `window_s` and the stream as `stream`. **Not applicable** when the last 0.5 s holds no known step. | report-only, no band |
+| `robot_idle_s` | EPISODE | `proprio.joint_position` | s | Total time every joint-position stream sits still at once. Evidence lists each stretch as `stretches_s`. Joints that never move read the whole time they cover. | report-only, no band |
+| `arm_idle_s` | STREAM | `proprio.joint_position` | s | Total time one joint-position stream sits still. With one stream per arm, from a declared `device:` binding or a keyed adapter, it reads per arm; evidence carries the stream's `instance` and each stretch as `stretches_s`. | report-only, no band |
 
 ### Jerk metrics are report-only
 
@@ -169,6 +176,22 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 So both metrics ship `report_only`: measured and shown in every report, not graded. The candidate band stays in `default.yaml` so the numbers are not lost. They return to grading once the measure is made dimensionless (normalised by the motion's duration as well as its amplitude, as log dimensionless jerk is) and a band is set against real recordings. `log_dimensionless_jerk` is that dimensionless measure, shipped as its own metric so these two keep their meaning. It is report-only for the same reason.
 
 Any metric with a precondition should skip the way `still_drift` does, by detecting the condition itself instead of relying on the policy to exclude it.
+
+### Idle metrics are an inspection aid
+
+The seven idle metrics show where a recording's joints sit still. A still stretch can be an intentional hold, so none of them is a defect, and none grades, raises a finding or trims anything.
+
+Stillness is relative to each channel's own motion, so a channel without a declared unit reads the same as a calibrated one:
+
+- A step is still when every moving channel's speed is under 5% of that channel's 95th-percentile step speed. A channel whose 95th-percentile speed is 0 never moves and is left out.
+- A still stretch is a run of still steps lasting 0.5 s or more.
+- A step longer than twice the stream's median step, or missing a value at either end, is unknown: it breaks a stretch and counts as neither still nor moving.
+- Angle channels are unwrapped first, as for the other motion metrics; one without a known wrap period is left out.
+- The episode metrics intersect every joint-position stream's stretches over the time they all cover. Gripper streams are not read.
+
+The 5% and 0.5 s are uncalibrated candidates: no recordings have been measured against them yet. What counts as a high `end_motion_ratio`, one that would suggest a truncated recording, is not decided either; the value is shown and nothing grades it.
+
+A metric that can't run (no table payload, fewer than 3 samples, no channel to read, no known step, joints that never move, or, for the lead-in, tail and inspection range, a recording that starts or ends on an unknown step) is not applicable with its reason, never 0. `robot_idle_s` and `arm_idle_s` are the exception for joints that never move: still the whole time, they read the whole duration.
 
 ---
 
@@ -534,7 +557,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `dark_frame_pct` | default | — | — | reported, no band |
 | `bright_frame_pct` | default | — | — | reported, no band |
 
-Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
+Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
 
 An episode counts each metric once, at its worst channel, stream or camera. Its family scores are weighted means of those metrics, and its score is a weighted mean of its family scores, renormalised over the families that scored, minus a capped penalty per distinct failing metric. The dataset averages its episodes.
 
@@ -642,6 +665,7 @@ The report records, per metric, how many subjects it graded and how many it flag
 | motion | `limit_proximity_pct` | 1 | false |
 | motion | `p99_torque` | 1 | false |
 | motion | `max_torque`, `mean_torque`, `energy_proxy` | none, report-only | false |
+| motion | `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s` | none, report-only | false |
 | vision | `frozen_frame_pct` | 6 | true |
 | vision | `sharpness_score` | 5 | true |
 | vision | `blank_frame_pct` | 5 | false |

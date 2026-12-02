@@ -11,6 +11,7 @@
 from kalanos.analysis.metrics import (  # noqa: F401
     annotation,
     continuity,
+    idle,
     integrity,
     motion,
     schema,
