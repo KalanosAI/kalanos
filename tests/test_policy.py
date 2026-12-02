@@ -127,6 +127,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "schema.episode_file_mismatch":        0,
     "schema.episode_not_in_metadata":      0,
     "schema.episode_index_repeated":       0,
+    "schema.camera_not_indexed_count":     0,
     "schema.index_range_mismatch_count":   0,
     "schema.stats_mismatch_count":         None,
     "schema.element_count_mismatch_count": 0,

@@ -505,6 +505,16 @@ metrics:
         good: 0.5
         bad: 1
 
+  # A declared camera the episode index has no columns for has no video file a trainer
+  # can find, so it blocks through the contract route. Weight 0.
+  schema.camera_not_indexed_count:
+    weight: 0
+    route: contract
+    thresholds:
+      default:
+        good: 0.5
+        bad: 1
+
   # An episode index range that disagrees with the data's `index` column contradicts
   # the data with direct evidence, so it blocks through the contract route. Weight 0.
   schema.index_range_mismatch_count:

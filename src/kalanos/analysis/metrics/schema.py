@@ -209,6 +209,43 @@ def episode_index_repeated(ctx: EpisodeContext) -> MetricResult:
 @metric(
     level=Level.EPISODE,
     family=Family.SCHEMA,
+    label="declared cameras the episode index has no columns for",
+)
+def camera_not_indexed_count(ctx: EpisodeContext) -> MetricResult:
+    """Count the declared cameras the episode's index row names no video file for.
+
+    Parameters
+    ----------
+    ctx : EpisodeContext
+        The episode to check; only its `camera_index_check` is read.
+
+    Returns
+    -------
+    MetricResult
+        `not_applicable` when the source's episode index names no file per camera,
+        or the episode has no row in it.
+        `report_only` otherwise, with the number of such cameras as the value,
+        and as evidence those cameras and the ones the index names
+        that the source does not declare.
+    """
+
+    check = ctx.episode.camera_index_check
+    if check is None:
+        return not_applicable(
+            "the episode has no index row naming a video file per camera"
+        )
+
+    return MetricResult(
+        value=float(len(check.unindexed)),
+        unit="cameras",
+        status=MetricStatus.REPORT_ONLY,
+        evidence={"unindexed": check.unindexed, "undeclared": check.undeclared},
+    )
+
+
+@metric(
+    level=Level.EPISODE,
+    family=Family.SCHEMA,
     label="episode index range fields that disagree with the data",
 )
 def index_range_mismatch_count(ctx: EpisodeContext) -> MetricResult:

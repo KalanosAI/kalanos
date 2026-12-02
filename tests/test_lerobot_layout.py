@@ -24,6 +24,7 @@ from kalanos.analysis.adapters.lerobot.layout import (
     scan_episode_rows,
 )
 from kalanos.analysis.metrics.schema import (
+    camera_not_indexed_count,
     episode_file_mismatch,
     episode_index_repeated,
     episode_not_in_metadata,
@@ -578,3 +579,11 @@ def test_the_range_metric_counts_and_names_each_field():
             {"field": "dataset_to_index", "declared": 1224, "found": 336670},
         ],
     }
+
+
+def test_the_camera_metric_is_not_applicable_without_an_index_row():
+    """Verify an episode with no camera check reads as not applicable."""
+
+    result = camera_not_indexed_count(_context(None))
+
+    assert result.status == MetricStatus.NOT_APPLICABLE

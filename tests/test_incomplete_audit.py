@@ -5,6 +5,7 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -236,6 +237,35 @@ def test_exploratory_blocked_only_permits_a_partial_audit_but_says_so(tmp_path):
     assert result.exit_code == 0
     assert "audit incomplete and not gated" in (result.stderr or result.output)
     assert "1 source(s) refused" in (result.stderr or result.output)
+
+
+def test_exploratory_gate_names_episode_counts_that_disagree(tmp_path):
+    """Verify the exploratory gate's warning names disagreeing episode counts."""
+
+    folder = tmp_path / "lerobot_v3_tiny"
+    shutil.copytree(TINY_V3, folder)
+    index_path = folder / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    index = pl.read_parquet(index_path)
+    index.filter(pl.col("episode_index") != 1).write_parquet(index_path)
+    result = CliRunner().invoke(app, ["grade", str(folder), "--fail-on", "blocked"])
+    output = result.stderr or result.output
+    assert "audit incomplete and not gated: episode counts disagree (" in output
+
+
+def test_exploratory_gate_names_a_short_declared_count_once(tmp_path):
+    """Verify a declared count above what loaded is named once, as not loaded."""
+
+    folder = tmp_path / "lerobot_v3_tiny"
+    shutil.copytree(TINY_V3, folder)
+    info_path = folder / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["total_episodes"] = 3
+    info_path.write_text(json.dumps(info))
+    result = CliRunner().invoke(app, ["grade", str(folder), "--fail-on", "blocked"])
+    output = result.stderr or result.output
+    assert (
+        "audit incomplete and not gated: 1 declared episode(s) not loaded (" in output
+    )
 
 
 def test_a_complete_clean_audit_still_exits_zero():
