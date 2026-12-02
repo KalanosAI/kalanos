@@ -15,8 +15,10 @@ It never writes a file; its caller, such as the CLI, does that with
 
 # Built-in
 import logging
+import re
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
+from fractions import Fraction
 from time import perf_counter
 from typing import Literal, overload
 
@@ -42,13 +44,15 @@ from kalanos.analysis.models.discovery import (
     SourceCandidate,
     SourceInfo,
 )
-from kalanos.analysis.models.domain import Episode
+from kalanos.analysis.models.domain import CameraIndexCheck, Episode
 from kalanos.analysis.models.errors import MappingOverrideError
 from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
 from kalanos.analysis.models.policy import Policy
 from kalanos.analysis.models.provenance import (
+    INDEX_DATA_DISAGREE_NOTE,
     ExecutionTier,
+    FailedEpisode,
     Inventory,
     Producer,
     RunCompletion,
@@ -217,6 +221,211 @@ def _simulated(vision: VisionSpec | None, info: DatasetInfo) -> bool:
     return footage == "simulated"
 
 
+def _repeated_channel_labels(
+    episode: Episode,
+) -> list[tuple[str, str, tuple[int, ...]]]:
+    """Find the declared names a feature repeats across its members.
+
+    Parameters
+    ----------
+    episode : Episode
+        An episode as its adapter read it, before its bindings are resolved.
+
+    Returns
+    -------
+    list[tuple[str, str, tuple[int, ...]]]
+        For each feature and each name it declares for more than one member,
+        the feature, the name and its members' source indices in ascending order.
+    """
+
+    repeated: list[tuple[str, str, tuple[int, ...]]] = []
+    for stream in episode.streams:
+        if stream.source_field is None:
+            continue
+        indices: dict[str, list[int]] = {}
+        for channel in stream.channels:
+            if channel.declared_name is not None and channel.source_index is not None:
+                indices.setdefault(channel.declared_name, []).append(
+                    channel.source_index
+                )
+        for label, found in indices.items():
+            if len(found) > 1:
+                repeated.append((stream.source_field, label, tuple(sorted(found))))
+    return repeated
+
+
+def _duplicate_label_message(feature: str, label: str, indices: Sequence[int]) -> str:
+    """State a `duplicate_channel_label` warning for a reader.
+
+    Parameters
+    ----------
+    feature : str
+        The feature that repeats the name.
+    label : str
+        The repeated name.
+    indices : Sequence[int]
+        The source indices of the members that carry it, at least two.
+
+    Returns
+    -------
+    str
+        For example: `observation.state uses "gripper" at indices 6 and 7.
+        Both were checked separately; their meanings were not inferred.`
+    """
+
+    listed = ", ".join(str(i) for i in indices[:-1]) + f" and {indices[-1]}"
+    every = "Both" if len(indices) == 2 else "All"
+    return (
+        f'{feature} uses "{label}" at indices {listed}. '
+        f"{every} were checked separately; their meanings were not inferred."
+    )
+
+
+def _unsized_feature_message(path: UPath, feature: str) -> str:
+    """State a `channel_count_undeclared` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source that declares the feature.
+    feature : str
+        The feature, declared with no fixed width and no channel names.
+
+    Returns
+    -------
+    str
+        For example: `<path>: states declares no fixed width and no channel names;
+        it was not graded.`
+    """
+
+    return (
+        f"{path}: {feature} declares no fixed width and no channel names; "
+        "it was not graded."
+    )
+
+
+def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
+    """State a `camera_name_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source the cameras belong to.
+    check : CameraIndexCheck
+        Its declared cameras compared with its episode index or video folders,
+        `unindexed` non-empty.
+
+    Returns
+    -------
+    str
+        For example:
+        `<path>: info.json declares cameras the episode index has no columns for:
+        observation.images.top; the episode index names cameras info.json does not
+        declare: observation.images.camera1. Neither set was graded as video,
+        and no camera was matched to another.`
+        For video folders, the clauses read `info.json declares cameras videos/
+        has no folder for: …` and `videos/ has folders for cameras info.json
+        does not declare: …`.
+        When no undeclared camera is named, the first clause
+        is followed by `They were not graded as video.`
+    """
+
+    if check.source == "video_folders":
+        missing = "info.json declares cameras videos/ has no folder for"
+        extra = "videos/ has folders for cameras info.json does not declare"
+    else:
+        missing = "info.json declares cameras the episode index has no columns for"
+        extra = "the episode index names cameras info.json does not declare"
+    unindexed = f"{path}: {missing}: " + ", ".join(check.unindexed)
+    if not check.undeclared:
+        return f"{unindexed}. They were not graded as video."
+    return (
+        f"{unindexed}; {extra}: "
+        f"{', '.join(check.undeclared)}. Neither set was graded as video, "
+        "and no camera was matched to another."
+    )
+
+
+def _episode_number(episode_id: str) -> int | None:
+    """Read the episode number off the end of an episode id.
+
+    Parameters
+    ----------
+    episode_id : str
+        The episode's id, such as `data/episode_000001`.
+
+    Returns
+    -------
+    int or None
+        The id's trailing digits as a number, `None` when it has none.
+    """
+
+    match = re.search(r"(\d+)$", episode_id)
+    return int(match.group(1)) if match else None
+
+
+def _inventory_mismatch_message(
+    path: UPath,
+    declared: int | None,
+    indexed: int,
+    found: int,
+    data_only: Sequence[tuple[str, int | None]],
+) -> str:
+    """State an `episode_count_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source whose counts disagree.
+    declared : int or None
+        The episode count the source declares, `None` when it declares none.
+    indexed : int
+        The episodes its episode index lists.
+    found : int
+        The episodes found in its frame data.
+    data_only : Sequence[tuple[str, int | None]]
+        Each episode found in the data with no index entry: its id and its rows,
+        `None` when the rows were not counted.
+
+    Returns
+    -------
+    str
+        For example:
+        `<path>: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data.
+        Episode 1 has 823 rows but no index entry.`
+        The data-only episodes go by number, ids without one last and shown whole.
+        At most 3 are named, then `+K more`.
+    """
+
+    stated = "no count" if declared is None else str(declared)
+    message = (
+        f"{path}: Inventory mismatch: {stated} declared, {indexed} indexed, "
+        f"{found} found in frame data."
+    )
+    if not data_only:
+        return message
+
+    numbered = [(_episode_number(i), i, rows) for i, rows in data_only]
+    numbered.sort(key=lambda e: (e[0] is None, e[0] or 0, e[1]))
+    names = [str(i if n is None else n) for n, i, _ in numbered]
+    counts = [
+        None if rows is None else f"{rows} row" + ("" if rows == 1 else "s")
+        for _, _, rows in numbered
+    ]
+    if len(numbered) == 1:
+        held = "has" if counts[0] is None else f"has {counts[0]} but"
+        return f"{message} Episode {names[0]} {held} no index entry."
+    shown = [
+        name if count is None else f"{name} ({count})"
+        for name, count in zip(names[:3], counts[:3], strict=True)
+    ]
+    if len(numbered) > 3:
+        listed = ", ".join(shown) + f" +{len(numbered) - 3} more"
+    else:
+        listed = ", ".join(shown[:-1]) + f" and {shown[-1]}"
+    return f"{message} Episodes {listed} have no index entry."
+
+
 def _lies_under(path: UPath, claimed_root: UPath) -> bool:
     """Check whether `path` sits inside `claimed_root`, itself excluded."""
 
@@ -372,8 +581,14 @@ def run(
     matched_channels: set[tuple[str | None, str, int | None]] = set()
     unresolved_episodes = 0
     refused_sources: list[str] = []
+    # Set when a source's episode index and its data disagree on its episodes.
+    counts_disagree = False
+    graded_ids: set[str] = set()
+    failed: list[FailedEpisode] = []
     inventory_notes: list[str] = []
     dataset_warnings: list[DatasetWarning] = []
+    # One warning per repeat across the run, however many episodes carry it.
+    repeated_labels: dict[tuple[str, str, tuple[int, ...]], None] = {}
 
     for candidate in candidates:
         # Step 2: a candidate a directory adapter already claimed was
@@ -428,8 +643,15 @@ def run(
         # The source's episodes by where they were found, for an adapter that
         # locates each episode's rows: listed in its metadata, held in its data.
         located_any = False
-        in_metadata = 0
-        in_data = 0
+        in_metadata = Fraction(0)
+        in_data = Fraction(0)
+        # Each episode found in the data alone, with the rows the adapter counted.
+        data_only: list[tuple[str, int | None]] = []
+        # Every episode with an index row carries the same camera check,
+        # so the first one found is kept.
+        camera_check: CameraIndexCheck | None = None
+        # Kept as dict keys, so each feature is named once and in order.
+        unsized: dict[str, None] = {}
         reader: Iterator[Episode] | None = None
         with use_tier(tier):
             try:
@@ -453,6 +675,41 @@ def run(
                 # across the run.
                 [episode] = _qualify_ids([raw], path=candidate.path, base=base)
                 del raw
+                # The source did yield it, so it counts toward the layout check
+                # whether or not it is graded.
+                check = episode.layout_check
+                if check is not None:
+                    located_any = True
+                    # The k rows that repeat one episode index count 1/k each,
+                    # so the episode they share is counted once.
+                    share = Fraction(1, check.index_rows)
+                    in_metadata += share * (check.pointed_path is not None)
+                    in_data += share * bool(check.holding_paths)
+                    if check.pointed_path is None and check.holding_paths:
+                        data_only.append((episode.id, check.found_rows))
+                if camera_check is None:
+                    camera_check = episode.camera_index_check
+                unsized.update(dict.fromkeys(episode.unsized_features))
+                # Later stages key on the id, so a second episode with it is
+                # dropped and recorded.
+                if episode.id in graded_ids:
+                    failed.append(
+                        FailedEpisode(
+                            id=episode.id,
+                            reason=(
+                                f"yielded by {candidate.path}; its id repeats an "
+                                "earlier episode; dropped"
+                            ),
+                        )
+                    )
+                    logger.warning(
+                        "%s: episode id %r repeats an earlier episode; dropped",
+                        candidate.path,
+                        episode.id,
+                    )
+                    del episode, check
+                    continue
+                graded_ids.add(episode.id)
                 # A comprehension, so no loop variable keeps a stream of this episode.
                 fields = {
                     s.source_field
@@ -461,6 +718,7 @@ def run(
                 }
                 seen |= fields
                 matched |= fields & by_feature.keys()
+                repeated_labels.update(dict.fromkeys(_repeated_channel_labels(episode)))
                 [episode] = resolve_episodes(
                     [episode],
                     dictionary=dictionary,
@@ -479,11 +737,6 @@ def run(
                         simulated=simulated,
                     )
                 )
-                check = episode.layout_check
-                if check is not None:
-                    located_any = True
-                    in_metadata += check.pointed_path is not None
-                    in_data += bool(check.holding_paths)
                 del episode, check
         finally:
             # A failure while grading leaves the adapter's generator suspended,
@@ -506,7 +759,7 @@ def run(
                 loaded,
                 refusal.reason,
             )
-            unresolved.append(refusal.as_unresolved())
+            unresolved.extend(refusal.as_unresolved_all())
             # A refused source is not one failed episode: the episodes it did
             # not yield are a gap of unknown size unless it declared a count.
             refused_sources.append(str(candidate.path))
@@ -527,21 +780,46 @@ def run(
                     f"{candidate.path}: declared {info.episode_count} episodes, "
                     f"loaded {loaded} (more than declared)"
                 )
+        if camera_check is not None and camera_check.unindexed:
+            dataset_warnings.append(
+                DatasetWarning(
+                    code="camera_name_mismatch",
+                    message=_camera_mismatch_message(candidate.path, camera_check),
+                )
+            )
+        dataset_warnings.extend(
+            DatasetWarning(
+                code="channel_count_undeclared",
+                message=_unsized_feature_message(candidate.path, feature),
+            )
+            for feature in unsized
+        )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
+        # A declared total that disagrees alone is a stale count, worth a warning;
+        # an index and data that disagree leave unclear which episodes exist.
+        declared = info.episode_count
+        index_and_data_disagree = in_metadata != in_data or bool(data_only)
+        declared_disagrees = declared is not None and (
+            declared != in_metadata or declared != in_data
+        )
         if (
             refusal is None
             and located_any
-            and info.episode_count is not None
-            and (info.episode_count != in_metadata or info.episode_count != in_data)
+            and (index_and_data_disagree or declared_disagrees)
         ):
+            if index_and_data_disagree:
+                counts_disagree = True
+                inventory_notes.append(f"{candidate.path}: {INDEX_DATA_DISAGREE_NOTE}")
             dataset_warnings.append(
                 DatasetWarning(
                     code="episode_count_mismatch",
-                    message=(
-                        f"{candidate.path}: declares {info.episode_count} episodes;"
-                        f" its episode metadata lists {in_metadata}"
-                        f" and its data holds {in_data}"
+                    message=_inventory_mismatch_message(
+                        candidate.path,
+                        declared,
+                        int(in_metadata),
+                        int(in_data),
+                        data_only,
                     ),
                 )
             )
@@ -553,6 +831,13 @@ def run(
     if unmatched:
         raise _unmatched_override_error(unmatched, seen)
     check_matched(channel_assertions, matched_channels)
+    dataset_warnings.extend(
+        DatasetWarning(
+            code="duplicate_channel_label",
+            message=_duplicate_label_message(feature, label, indices),
+        )
+        for feature, label, indices in repeated_labels
+    )
 
     # Step 7: assemble the report from every episode graded.
     logger.info("graded %d episode(s); %d unresolved", len(builder), len(unresolved))
@@ -564,15 +849,17 @@ def run(
     inventory = Inventory(
         expected=expected,
         loaded=len(builder),
-        # `failed` is for episodes with identities. A refused source is not
-        # one episode; it is listed as a source, and whatever it declared but
-        # did not yield is in `unresolved`.
-        failed=[],
+        # Episodes a source yielded that were not graded, such as a repeated id.
+        failed=failed,
         unresolved=unresolved_episodes,
         refused_sources=refused_sources,
         # Finishing the walk proves nothing about episodes a source declared
         # but never yielded, and a refused source may hold any number of them.
-        complete=unresolved_episodes == 0 and not refused_sources,
+        # An index and data that disagree leave unclear which episodes exist.
+        complete=unresolved_episodes == 0
+        and not refused_sources
+        and not failed
+        and not counts_disagree,
         notes=inventory_notes,
     )
     if run_info is not None:

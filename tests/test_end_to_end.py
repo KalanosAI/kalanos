@@ -339,6 +339,16 @@ def test_a_copied_recording_is_flagged_as_an_exact_duplicate(tmp_path):
         if f.metric_id == "integrity.duplicate_episode"
     ]
     assert sorted(flagged) == ["run_a.csv", "run_b.csv", "run_c.csv"]
+    assert [
+        f.evidence
+        for f in report.findings
+        if f.metric_id == "integrity.duplicate_episode"
+    ] == [
+        {
+            "compared": "numeric payloads, task instructions and labels",
+            "footage": "not compared",
+        }
+    ] * 3
     assert {e.eligibility.status.value for e in report.episodes if e.eligibility} == {
         "review"
     }
@@ -563,6 +573,19 @@ def test_the_lerobot_v2_1_fixture_grades_end_to_end():
         for stream in episode.streams:
             reason = stream.metrics["effective_hz"].evidence.get("ungraded_reason", "")
             assert "declared under limits" not in reason
+
+
+def test_a_lerobot_dataset_with_tasks_warns_that_labels_were_not_assessed():
+    """Verify task labels raise the not-assessed warning, and none without them."""
+
+    labelled = _grade(LEROBOT_V2_1_FIXTURE)
+    unlabelled = _grade(CSV_FIXTURE)
+
+    codes = [w.code for w in labelled.dataset_warnings]
+    assert codes.count("task_label_not_assessed") == 1
+    assert not any(
+        w.code == "task_label_not_assessed" for w in unlabelled.dataset_warnings
+    )
 
 
 def test_repeated_timestamps_request_review_with_their_rows(tmp_path):

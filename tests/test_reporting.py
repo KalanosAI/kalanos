@@ -8,6 +8,7 @@
 import dataclasses
 import json
 import logging
+import re
 import shutil
 
 # External
@@ -15,6 +16,7 @@ import polars as pl
 import pytest
 import yaml
 from calibration_helpers import grade_with_test_calibration
+from test_lerobot_v3_adapter import _taco_like_dataset
 from upath import UPath
 
 # Internal
@@ -24,6 +26,7 @@ from kalanos.analysis.adapters.video import (
     DeclaredFormat,
     VideoPayload,
 )
+from kalanos.analysis.metrics.results import not_applicable
 from kalanos.analysis.models.discovery import SkippedSource, SkipReason
 from kalanos.analysis.models.domain import (
     Attribution,
@@ -74,10 +77,12 @@ from kalanos.analysis.reporting.assemble import (
     grade_episode,
     grade_stream,
 )
+from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.families import FAMILY_LABELS, family_scores
 from kalanos.analysis.reporting.omit import omit_empty_defaults
 from kalanos.analysis.reporting.registry import registered_reporters
 from kalanos.analysis.reporting.render import (
+    _metric_text,
     _stream_finding_counts,
     render_compact_json,
     render_html,
@@ -106,6 +111,7 @@ from helpers import (
     decided,
     scene_frames,
     score_attr,
+    with_unreadable_v3_parquets,
     write_arm,
 )
 
@@ -443,6 +449,20 @@ def test_a_report_maps_every_category_to_its_group():
     report = assemble_report(root=UPath("."), analysed=[], policy=_POLICY)
 
     assert report.categories == _DICTIONARY.category_groups
+
+
+def test_the_no_schema_tile_counts_files_and_coverage_counts_sources(tmp_path):
+    """Verify one source with two unreadable parquets reads 2 files, 1 source."""
+
+    root = with_unreadable_v3_parquets(tmp_path / "ds")
+
+    report = grade(UPath(root))
+    html = render_html(report)
+
+    assert re.search(
+        r'<p class="tile-count">2</p>\s*<p class="tile-label">NO SCHEMA</p>', html
+    )
+    assert "1 sources refused" in render_terminal(report)
 
 
 def test_skipped_and_unresolved_sources_land_on_the_report_verbatim():
@@ -1087,6 +1107,55 @@ def test_write_report_writes_an_html_file_containing_the_reports_own_data(tmp_pa
     assert 'data-status="critical"' in html
 
 
+def test_a_window_past_its_file_reads_in_the_html_finding(tmp_path):
+    """Verify the HTML finding row states the reason, window, file bounds and frames."""
+
+    report = grade(_taco_like_dataset(tmp_path / "taco", fixed_pointer=False))
+    reloaded = Report.model_validate_json(
+        write_report(report, tmp_path / "r.json").read_text()
+    )
+
+    for graded in (report, reloaded):
+        html = write_report(graded, tmp_path / "r.html").read_text()
+        assert "Video window outside referenced file" in html
+        assert "window 4.4-8.8 s; file 0-4.4 s; 0 of 66 frames" in html
+        assert "rgb_static/chunk-000/file-000.mp4" in html
+
+
+def test_an_unverified_window_reads_in_the_html_finding(tmp_path):
+    """Verify the HTML finding row says when the file's bounds could not be read."""
+
+    report = _sample_report()
+    absent = Finding(
+        metric_id="vision.camera_stream_present",
+        family="vision",
+        severity=Severity.CRITICAL,
+        value=0.0,
+        unit="flag",
+        points=0.0,
+        episode_id="arm_multi_device",
+        stream="video.rgb",
+        instance=None,
+        channel=None,
+        evidence={
+            "reason": "no frame could be decoded",
+            "declared_window_s": [370.0, 380.0],
+            "observed_frames": 0,
+            "expected_frames": 500,
+            "window_check": "unverified",
+        },
+    )
+    report = report.model_copy(update={"findings": [*report.findings, absent]})
+    reloaded = Report.model_validate_json(
+        write_report(report, tmp_path / "r.json").read_text()
+    )
+
+    for graded in (report, reloaded):
+        html = write_report(graded, tmp_path / "r.html").read_text()
+        assert "window 370-380 s; 0 of 500 frames; file bounds unverified" in html
+        assert "file 0-" not in html
+
+
 def test_write_report_raises_on_an_unknown_suffix(tmp_path):
     """Verify an unsupported extension fails loudly, naming what is supported."""
 
@@ -1488,6 +1557,24 @@ def test_html_shows_dataset_warnings():
         in column
     )
     assert "Dataset warnings" not in render_html(_sample_report())
+
+
+def test_the_html_shows_the_task_label_warning():
+    """The task-label warning renders once, under its own code."""
+
+    warning = DatasetWarning(
+        code="task_label_not_assessed",
+        message=(
+            "Task-label correctness not assessed: no check compares the task labels"
+            " of 2 of 2 episodes with what they record."
+        ),
+    )
+    report = _sample_report().model_copy(update={"dataset_warnings": [warning]})
+
+    html = render_html(report)
+
+    assert html.count('data-warning="task_label_not_assessed"') == 1
+    assert html.count("Task-label correctness not assessed") == 1
 
 
 def test_a_stream_less_finding_omits_the_stream_separator_in_the_html_table():
@@ -2007,3 +2094,26 @@ def test_corrupt_footage_warning_lists_blocked_episodes(tmp_path):
         if e.eligibility is not None and e.eligibility.status == "blocked"
     }
     assert blocked == {"episode_000002", "episode_000003"}
+
+
+def test_metric_text_shows_reason_and_window():
+    """An unavailable chip says why; a located value says where."""
+
+    unavailable = not_applicable("x")
+    located = MetricResult(
+        value=7.0,
+        unit="s",
+        status=MetricStatus.REPORT_ONLY,
+        evidence={"window_s": [2.0, 9.0]},
+    )
+    unexplained = MetricResult(
+        value=None, unit=None, status=MetricStatus.NOT_APPLICABLE
+    )
+
+    assert _metric_text(unavailable) == "— (x)"
+    assert _metric_text(located) == "7 s (2-9 s)"
+    assert _metric_text(unexplained) == "—"
+    epoch = located.model_copy(
+        update={"evidence": {"window_s": [1700000002.5, 1700000009.0]}}
+    )
+    assert _metric_text(epoch) == "7 s (1700000002.5-1700000009 s)"

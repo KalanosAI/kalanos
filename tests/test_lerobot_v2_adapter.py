@@ -19,13 +19,19 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters import prefetch, video
+from kalanos.analysis.adapters.lerobot import v2
 from kalanos.analysis.adapters.lerobot.common import split_of
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.video import RemoteReads, use_remote_reads
 from kalanos.analysis.execution import use_tier
 from kalanos.analysis.models.adapters import AdapterRefusal
-from kalanos.analysis.models.domain import Clock, Kind, TimestampDtype
-from kalanos.analysis.models.eligibility import Consequence
+from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
+    Clock,
+    Kind,
+    TimestampDtype,
+)
+from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.api import grade
 from kalanos.testing import check_adapter
@@ -37,7 +43,20 @@ from helpers import (
     LEROBOT_V2_1_FIXTURE,
     copy_to_memory,
     lerobot_stats,
+    with_repeated_gripper,
+    with_variable_length_velocity,
 )
+
+
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+
+_TIERS = [ExecutionTier.STANDARD, ExecutionTier.METADATA]
+_ORPHAN_FINDING = "schema.episode_not_in_metadata"
+_POINTER_FINDING = "schema.episode_file_mismatch"
+_CAMERA_FINDING = "schema.camera_not_indexed_count"
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -60,6 +79,181 @@ def _episodes(fixture):
     """
 
     return list(LeRobotV2Adapter().episodes(fixture))
+
+
+def _copy(fixture, root):
+    """Copy a v2 fixture to `root`, for a test to edit.
+
+    Parameters
+    ----------
+    fixture : UPath
+        The fixture to copy.
+    root : Path
+        Where to copy it.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(fixture, root)
+    return root
+
+
+def _edit_info(root, **changes):
+    """Rewrite `meta/info.json` under `root`, a value of `None` deleting its key.
+
+    Parameters
+    ----------
+    root : Path
+        The dataset root.
+    **changes
+        The keys to set, or to delete when the value is `None`.
+    """
+
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    for key, value in changes.items():
+        if value is None:
+            del info[key]
+        else:
+            info[key] = value
+    info_path.write_text(json.dumps(info))
+
+
+def _keep_index_lines(root, kept):
+    """Keep only the `meta/episodes.jsonl` lines of the episodes in `kept`.
+
+    Parameters
+    ----------
+    root : Path
+        The dataset root.
+    kept : set[int]
+        The episode indices whose lines stay.
+    """
+
+    episodes_path = root / "meta" / "episodes.jsonl"
+    lines = [
+        line
+        for line in episodes_path.read_text().splitlines()
+        if json.loads(line)["episode_index"] in kept
+    ]
+    episodes_path.write_text("".join(f"{line}\n" for line in lines))
+
+
+def _count_warnings(report):
+    """List the messages of a report's `episode_count_mismatch` warnings.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+
+    Returns
+    -------
+    list[str]
+        The warnings' messages.
+    """
+
+    return [
+        w.message for w in report.dataset_warnings if w.code == "episode_count_mismatch"
+    ]
+
+
+def _camera_warnings(report):
+    """List the messages of a report's `camera_name_mismatch` warnings.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+
+    Returns
+    -------
+    list[str]
+        The warnings' messages.
+    """
+
+    return [
+        w.message for w in report.dataset_warnings if w.code == "camera_name_mismatch"
+    ]
+
+
+def _episode_number(episode_id):
+    """Read the episode index back from an episode id.
+
+    Parameters
+    ----------
+    episode_id : str
+        An id ending in `episode_<index>`.
+
+    Returns
+    -------
+    int
+        The episode index.
+    """
+
+    return int(episode_id.rsplit("episode_", 1)[1])
+
+
+def _blocked_by(report, metric_id):
+    """List the episodes a metric's blocking findings name.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+    metric_id : str
+        The finding's metric id.
+
+    Returns
+    -------
+    list[int]
+        The episode indices, sorted, each once.
+    """
+
+    return sorted(
+        {
+            _episode_number(f.episode_id)
+            for f in report.findings
+            if f.metric_id == metric_id and f.consequence == Consequence.BLOCK
+        }
+    )
+
+
+def _blocked(report):
+    """List the episodes a report blocks.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+
+    Returns
+    -------
+    list[int]
+        The blocked episodes' indices, sorted.
+    """
+
+    return sorted(
+        _episode_number(e.id)
+        for e in report.episodes
+        if e.eligibility is not None
+        and e.eligibility.status == EligibilityStatus.BLOCKED
+    )
+
+
+def _break_parquet(parquet_path):
+    """Cut a parquet down to its first 100 bytes, so its footer can't be read.
+
+    Parameters
+    ----------
+    parquet_path : Path
+        The file to break.
+    """
+
+    parquet_path.write_bytes(parquet_path.read_bytes()[:100])
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -350,6 +544,27 @@ def test_language_features_are_skipped_and_the_rest_reads(tmp_path):
         }
 
 
+def test_a_constant_text_feature_is_read_as_a_label(tmp_path):
+    """Verify a string feature holding one value per episode becomes its label."""
+
+    root = tmp_path / "lerobot_v2_1_tiny"
+    shutil.copytree(str(LEROBOT_V2_1_FIXTURE), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["note"] = {"dtype": "string", "shape": [1], "names": None}
+    info_path.write_text(json.dumps(info))
+    for data_path in (root / "data").rglob("*.parquet"):
+        frame = pl.read_parquet(data_path)
+        frame.with_columns(
+            pl.Series("note", ["calm"] * frame.height, dtype=pl.String)
+        ).write_parquet(data_path)
+
+    episodes = _episodes(UPath(root))
+
+    assert episodes
+    assert all(episode.labels == {"note": "calm"} for episode in episodes)
+
+
 @pytest.mark.parametrize("fixture", [LEROBOT_V2_0_FIXTURE, LEROBOT_V2_1_FIXTURE])
 @pytest.mark.parametrize("tier", [ExecutionTier.STANDARD, ExecutionTier.METADATA])
 def test_every_fixture_episode_agrees_with_its_declared_features(fixture, tier):
@@ -465,6 +680,34 @@ def test_an_edited_v2_1_stored_mean_is_reported_on_its_episode_only(tmp_path):
     ]
 
 
+def test_a_short_v2_1_row_is_reported_on_its_episode_only(tmp_path):
+    """Verify a row holding fewer values than declared is a mismatch on its episode."""
+
+    root = tmp_path / "lerobot_v2_1_tiny"
+    shutil.copytree(str(LEROBOT_V2_1_FIXTURE), root)
+    data_path = root / "data" / "chunk-001" / "episode_000001.parquet"
+    frame = pl.read_parquet(data_path)
+    rows = [list(row) for row in frame["observation.state"].to_list()]
+    expected = len(rows[0])
+    rows[1] = rows[1][:-1]
+    frame.with_columns(
+        pl.Series("observation.state", rows, dtype=pl.List(pl.Float32))
+    ).write_parquet(data_path)
+
+    first, second = _episodes(UPath(root))
+
+    assert first.element_count_check is not None
+    assert first.element_count_check.mismatches == []
+    assert second.element_count_check is not None
+    [mismatch] = second.element_count_check.mismatches
+    assert (mismatch.field, mismatch.expected, mismatch.found, mismatch.frame) == (
+        "observation.state",
+        expected,
+        expected - 1,
+        frame["frame_index"][1],
+    )
+
+
 def test_v2_1_stats_are_not_read_at_the_metadata_tier(tmp_path):
     """Verify a metadata-tier read leaves `stats_check` unset."""
 
@@ -492,3 +735,399 @@ def test_a_malformed_v2_1_stats_line_is_refused(tmp_path):
 
     with pytest.raises(AdapterRefusal, match="episodes_stats.jsonl line 1"):
         _episodes(UPath(root))
+
+
+def test_a_repeated_channel_name_grades_each_member(tmp_path):
+    """Verify two members named `gripper` both load, each graded on its own."""
+
+    root = with_repeated_gripper(LEROBOT_V2_1_FIXTURE, tmp_path / "repeated")
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert not report.unresolved
+    for episode in report.episodes:
+        repeated = [
+            c
+            for s in episode.streams
+            if s.source_field == "observation.state"
+            for c in s.channels
+            if c.channel.declared_name == "gripper"
+        ]
+        assert [c.channel.name for c in repeated] == [
+            "observation.state[4]",
+            "observation.state[5]",
+        ]
+        assert all(c.metrics for c in repeated)
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "duplicate_channel_label"
+    ]
+    assert 'observation.state uses "gripper" at indices 4 and 5' in warning.message
+
+
+def test_a_variable_length_feature_with_names_grades_one_channel_per_name(tmp_path):
+    """Verify a `[-1]` feature stored as a List gets one channel per declared name."""
+
+    root = with_variable_length_velocity(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    info = json.loads((root / "meta" / "info.json").read_text())
+    names = info["features"]["observation.velocity"]["names"]
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert not report.unresolved
+    for episode in report.episodes:
+        [velocity] = [
+            s for s in episode.streams if s.source_field == "observation.velocity"
+        ]
+        assert [c.channel.name for c in velocity.channels] == names
+    assert not [
+        f
+        for f in report.findings
+        if f.metric_id
+        in {"schema.element_count_mismatch_count", "schema.feature_mismatch_count"}
+    ]
+
+
+def test_an_unnamed_variable_length_feature_is_skipped_with_a_warning(tmp_path):
+    """Verify an unnamed `[-1]` feature is left out and named in a warning."""
+
+    root = with_variable_length_velocity(
+        LEROBOT_V2_1_FIXTURE, tmp_path / "ds", named=False
+    )
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert not report.unresolved
+    for episode in report.episodes:
+        fields = {s.source_field for s in episode.streams}
+        assert "observation.velocity" not in fields
+        assert "observation.state" in fields
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "channel_count_undeclared"
+    ]
+    assert warning.message.endswith(
+        "observation.velocity declares no fixed width and no channel names; "
+        "it was not graded."
+    )
+    assert not [
+        f
+        for f in report.findings
+        if f.metric_id.startswith("schema.") and f.consequence == Consequence.BLOCK
+    ]
+
+
+@pytest.mark.parametrize("tier", _TIERS)
+def test_a_declared_total_of_zero_grades_every_file(tmp_path, tier):
+    """Verify a declared total of 0 grades both episodes and only warns."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _edit_info(root, total_episodes=0)
+
+    report = grade(UPath(root), tier=tier)
+
+    assert len(report.episodes) == 2
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 0 declared, 2 indexed, 2 found in frame data."
+    ]
+    assert report.inventory is not None and report.inventory.complete is True
+
+
+def test_a_declared_total_below_the_files_grades_both(tmp_path):
+    """Verify a declared total of 1 still grades both listed episodes."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _edit_info(root, total_episodes=1)
+
+    report = grade(UPath(root))
+
+    assert sorted(_episode_number(e.id) for e in report.episodes) == [0, 1]
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 1 declared, 2 indexed, 2 found in frame data."
+    ]
+    assert report.inventory is not None and report.inventory.complete is True
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_an_indexed_episode_past_the_declared_total_is_graded(tmp_path, remote):
+    """Verify a listed episode past `total_episodes` is read from its own file.
+
+    On `memory://`, the path built from `data_path` must equal the one found
+    by listing the data folder, or the pointer would read as a miss.
+    """
+
+    root = UPath(_copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds"))
+    _edit_info(root, total_episodes=1)
+    if remote:
+        root = copy_to_memory(root, f"v2/past-total-{tmp_path.name}")
+
+    try:
+        _, second = _episodes(root)
+    finally:
+        if remote:
+            root.fs.rm(root.path, recursive=True)
+
+    expected = root / "data" / "chunk-001" / "episode_000001.parquet"
+    state = next(s for s in second.streams if s.source_field == "observation.state")
+    assert state.kind == Kind.SERIES
+    assert state.source_path == expected
+    assert second.layout_check is not None
+    assert second.layout_check.pointed_path == expected
+    assert second.layout_check.pointer_matches
+
+
+@pytest.mark.parametrize("tier", _TIERS)
+def test_a_file_with_no_index_line_is_blocked(tmp_path, tier):
+    """Verify an episode file with no `episodes.jsonl` line is graded and blocked."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _keep_index_lines(root, {0})
+
+    with use_tier(tier):
+        _, orphan = _episodes(UPath(root))
+    report = grade(UPath(root), tier=tier)
+
+    assert orphan.tasks is None
+    assert orphan.streams
+    assert orphan.layout_check is not None
+    assert orphan.layout_check.pointed_path is None
+    assert orphan.layout_check.found_rows == 4
+    assert orphan.camera_index_check is None
+    assert _blocked_by(report, _ORPHAN_FINDING) == [1]
+    assert 1 in _blocked(report)
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 2 declared, 1 indexed, 2 found in frame data."
+        " Episode 1 has 4 rows but no index entry."
+    ]
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_a_missing_episode_list_indexes_nothing(tmp_path):
+    """Verify a dataset without `meta/episodes.jsonl` grades and blocks every episode.
+
+    LeRobot itself cannot load such a dataset, since it reads the file
+    unconditionally.
+    """
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    (root / "meta" / "episodes.jsonl").unlink()
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert _blocked_by(report, _ORPHAN_FINDING) == [0, 1]
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 2 declared, 0 indexed, 2 found in frame data."
+        " Episodes 0 (5 rows) and 1 (4 rows) have no index entry."
+    ]
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_an_indexed_episode_without_its_file_is_blocked_not_refused(tmp_path):
+    """Verify a listed episode whose data file is missing is blocked, not refused."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    (root / "data" / "chunk-001" / "episode_000001.parquet").unlink()
+
+    _, missing = _episodes(UPath(root))
+    report = grade(UPath(root))
+
+    assert missing.streams == []
+    assert missing.tasks == ["pick up the cube"]
+    assert missing.layout_check is not None
+    assert missing.layout_check.pointed_exists is False
+    assert missing.layout_check.holding_paths == []
+    assert not report.unresolved
+    assert _blocked_by(report, _POINTER_FINDING) == [1]
+    assert _count_warnings(report) == [
+        f"{root}: Inventory mismatch: 2 declared, 2 indexed, 1 found in frame data."
+    ]
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_renamed_camera_folders_raise_one_camera_name_warning(tmp_path):
+    """Verify a camera folder named apart from `info.json` is skipped and named."""
+
+    root = _copy(LEROBOT_V2_0_FIXTURE, tmp_path / "ds")
+    videos = root / "videos" / "chunk-000"
+    (videos / "observation.images.up").rename(videos / "observation.images.cam1")
+
+    episodes = _episodes(UPath(root))
+    report = grade(UPath(root))
+
+    assert len(episodes) == 2
+    for episode in episodes:
+        assert episode.camera_index_check == CameraIndexCheck(
+            unindexed=["observation.images.up"],
+            undeclared=["observation.images.cam1"],
+            source="video_folders",
+        )
+        assert all(s.kind != Kind.VIDEO for s in episode.streams)
+    assert _camera_warnings(report) == [
+        f"{root}: info.json declares cameras videos/ has no folder for: "
+        "observation.images.up; videos/ has folders for cameras info.json does not "
+        "declare: observation.images.cam1. Neither set was graded as video, "
+        "and no camera was matched to another."
+    ]
+    assert _blocked_by(report, _CAMERA_FINDING) == [0, 1]
+
+
+def test_a_video_path_naming_no_camera_reads_its_one_camera(tmp_path):
+    """Verify a `video_path` with the camera folder written out grades its video."""
+
+    root = _copy(LEROBOT_V2_0_FIXTURE, tmp_path / "ds")
+    _edit_info(
+        root,
+        video_path="videos/chunk-{episode_chunk:03d}/observation.images.up/"
+        "episode_{episode_index:06d}.mp4",
+    )
+
+    episodes = _episodes(UPath(root))
+    report = grade(UPath(root))
+
+    assert not report.unresolved
+    assert len(episodes) == 2
+    for episode in episodes:
+        assert episode.camera_index_check is None
+        assert [s.source_field for s in episode.streams if s.kind == Kind.VIDEO] == [
+            "observation.images.up"
+        ]
+    assert _camera_warnings(report) == []
+
+
+def test_a_dataset_without_a_declared_total_grades(tmp_path):
+    """Verify an `info.json` without `total_episodes` grades with no count warning."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _edit_info(root, total_episodes=None)
+
+    report = grade(UPath(root))
+
+    assert not report.unresolved
+    assert len(report.episodes) == 2
+    assert _count_warnings(report) == []
+    assert report.inventory is not None and report.inventory.complete is True
+
+
+def test_remote_episodes_with_an_index_gap_release_their_own_files(
+    tmp_path, monkeypatch
+):
+    """Verify prefetched files are released by read position, not episode index.
+
+    With episodes 0 and 2, releasing by index would ask for a third episode's
+    files and fail, or release another episode's.
+    """
+
+    root = _copy(LEROBOT_V2_0_FIXTURE, tmp_path / "ds")
+    data = root / "data" / "chunk-000"
+    frame = pl.read_parquet(data / "episode_000001.parquet")
+    frame.with_columns(
+        pl.lit(2, dtype=frame["episode_index"].dtype).alias("episode_index")
+    ).write_parquet(data / "episode_000002.parquet")
+    (data / "episode_000001.parquet").unlink()
+    videos = root / "videos" / "chunk-000" / "observation.images.up"
+    (videos / "episode_000001.mp4").rename(videos / "episode_000002.mp4")
+    episodes_path = root / "meta" / "episodes.jsonl"
+    episodes_path.write_text(
+        episodes_path.read_text().replace('"episode_index": 1', '"episode_index": 2')
+    )
+    remote = copy_to_memory(UPath(root), f"v2/index-gap-{tmp_path.name}")
+    released = []
+    release = prefetch.VideoPrefetcher.release
+
+    def record(self, paths):
+        paths = list(paths)
+        released.append([p.name for p in paths])
+        release(self, paths)
+
+    monkeypatch.setattr(prefetch.VideoPrefetcher, "release", record)
+
+    try:
+        with use_remote_reads(RemoteReads(prefetch_bytes=10**9)):
+            ids = [e.id for e in _episodes(remote)]
+    finally:
+        remote.fs.rm(remote.path, recursive=True)
+
+    assert ids == ["episode_000000", "episode_000002"]
+    assert released == [["episode_000000.mp4"], ["episode_000002.mp4"]]
+    assert prefetch._ACTIVE is None
+
+
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [
+        (
+            LEROBOT_V2_0_FIXTURE,
+            CameraIndexCheck(unindexed=[], undeclared=[], source="video_folders"),
+        ),
+        (LEROBOT_V2_1_FIXTURE, None),
+    ],
+)
+def test_matching_camera_folders_carry_an_empty_check(fixture, expected):
+    """Verify the unmodified fixtures raise neither the camera nor the count warning."""
+
+    episodes = _episodes(fixture)
+    report = grade(fixture)
+
+    assert [e.camera_index_check for e in episodes] == [expected, expected]
+    assert _camera_warnings(report) == []
+    assert _count_warnings(report) == []
+
+
+def test_an_unreadable_episode_parquet_is_named_and_the_rest_graded(tmp_path):
+    """Verify a broken episode parquet is refused by name and the other is graded."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    broken = root / "data" / "chunk-000" / "episode_000000.parquet"
+    _break_parquet(broken)
+
+    report = grade(UPath(root))
+
+    assert [_episode_number(e.id) for e in report.episodes] == [1]
+    [entry] = report.unresolved
+    assert str(entry.path) == str(broken)
+    assert entry.reason == "invalid Parquet footer"
+    assert report.inventory is not None
+    assert report.inventory.complete is False
+    assert report.inventory.refused_sources == [str(root)]
+
+
+def test_an_unreadable_episode_parquet_past_total_episodes_is_named(tmp_path):
+    """Verify a broken parquet past `total_episodes` is refused by name."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    _edit_info(root, total_episodes=1)
+    broken = root / "data" / "chunk-001" / "episode_000001.parquet"
+    _break_parquet(broken)
+
+    report = grade(UPath(root))
+
+    assert [_episode_number(e.id) for e in report.episodes] == [0]
+    [entry] = report.unresolved
+    assert str(entry.path) == str(broken)
+    assert entry.reason == "invalid Parquet footer"
+    assert report.inventory is not None and report.inventory.complete is False
+
+
+def test_a_later_refusal_still_names_the_unreadable_files(tmp_path, monkeypatch):
+    """Verify a failure after a skipped file keeps that file in the refusal."""
+
+    root = _copy(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+    broken = root / "data" / "chunk-000" / "episode_000000.parquet"
+    _break_parquet(broken)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("bad pages")
+
+    monkeypatch.setattr(v2, "check_scalar_index", fail)
+
+    with pytest.raises(AdapterRefusal) as caught:
+        list(LeRobotV2Adapter().episodes(UPath(root)))
+
+    entries = caught.value.as_unresolved_all()
+    assert [e.reason for e in entries] == [
+        "episode 1: bad pages",
+        "invalid Parquet footer",
+    ]
+    assert str(entries[1].path) == str(broken)

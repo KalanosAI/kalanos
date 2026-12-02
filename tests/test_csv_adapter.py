@@ -385,6 +385,18 @@ def test_a_non_numeric_column_ending_in_an_axis_letter_is_ignored(tmp_path):
     assert channel_names == {"tcp_pose_x_mm"}
 
 
+def test_a_constant_text_column_is_read_as_a_label(tmp_path):
+    """Verify a string column with one value becomes a label in a keyed file."""
+
+    rows = "".join(f"arm{'AB'[row % 2]},{row * 10},{row}.0,calm\n" for row in range(8))
+    path = _csv(tmp_path, "labelled.csv", f"robot_id,t_ms,x,note\n{rows}")
+
+    episode = next(CsvAdapter().episodes(path))
+
+    assert {stream.instance for stream in episode.streams} == {"armA", "armB"}
+    assert episode.labels == {"note": "calm"}
+
+
 def test_a_streams_payload_holds_only_its_own_channels(tmp_path):
     """Verify each stream's payload is narrowed to the columns it declares."""
 

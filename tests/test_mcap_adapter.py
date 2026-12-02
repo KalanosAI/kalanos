@@ -353,3 +353,54 @@ def test_field_dtypes_follow_the_flattened_column_names():
         "pose.x": "float64",
         "pose.offset.z": "int16",
     }
+
+
+def test_a_constant_string_field_is_a_label_and_a_changing_one_is_not(tmp_path):
+    """Verify a string field with one value on every message becomes a label."""
+
+    path = tmp_path / "labelled.mcap"
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(
+            "test_msgs/msg/Labelled", "float64 value\nstring target\nstring phase\n"
+        )
+        for i, phase in enumerate(("reach", "grasp", "lift")):
+            log_time = 2_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic="/command",
+                schema=schema,
+                message={"value": float(i), "target": "blue", "phase": phase},
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        writer.finish()
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert episode.labels == {"/command.target": "blue"}
+
+
+def test_a_topic_with_one_message_gives_no_label(tmp_path):
+    """Verify a one-message topic, such as a logged description, gives no label."""
+
+    path = tmp_path / "described.mcap"
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(
+            "test_msgs/msg/Labelled", "float64 value\nstring target\n"
+        )
+        for topic, count in (("/command", 3), ("/description", 1)):
+            for i in range(count):
+                log_time = 2_000_000_000 + i * 10_000_000
+                writer.write_message(
+                    topic=topic,
+                    schema=schema,
+                    message={"value": float(i), "target": "blue"},
+                    log_time=log_time,
+                    publish_time=log_time,
+                )
+        writer.finish()
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert episode.labels == {"/command.target": "blue"}

@@ -709,6 +709,89 @@ class StatsCheck(BaseModel):
     mismatches: list[StatsMismatch] = Field(default_factory=list)
 
 
+class ElementCountMismatch(BaseModel):
+    """One frame whose feature holds another number of values than its shape declares.
+
+    Attributes
+    ----------
+    field : str
+        The feature key.
+    expected : int
+        The number of values the declared shape holds.
+    found : int
+        The number of values the frame holds.
+    frame : int
+        The frame's `frame_index`, or its row position in the episode when the
+        data has no such column.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    field: str
+    expected: int
+    found: int
+    frame: int
+
+    @property
+    def message(self) -> str:
+        """Describe the mismatch in one line.
+
+        Returns
+        -------
+        str
+            `<field> frame <frame>: expected <expected>, found <found>`.
+        """
+
+        return (
+            f"{self.field} frame {self.frame}: "
+            f"expected {self.expected}, found {self.found}"
+        )
+
+
+class ElementCountCheck(BaseModel):
+    """An episode's rows compared with the number of values each feature declares.
+
+    Attributes
+    ----------
+    source_path : AnyPath
+        The data file the rows were read from.
+    checked : list[str]
+        The feature keys compared, in declaration order.
+    mismatches : list[ElementCountMismatch]
+        One entry per frame and feature whose row holds another number of values.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source_path: AnyPath
+    checked: list[str] = Field(default_factory=list)
+    mismatches: list[ElementCountMismatch] = Field(default_factory=list)
+
+
+class DoneFlagCheck(BaseModel):
+    """The flag an episode's last row carries to mark the end of the episode.
+
+    Attributes
+    ----------
+    source_path : AnyPath
+        The data file the rows were read from.
+    field : str
+        The column read.
+    last_done : bool or None
+        The last row's value, in source row order. `None` when it is null.
+    last_frame : int
+        The last row's `frame_index`, or its row position in the episode
+        when the data has no such column.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source_path: AnyPath
+    field: str
+    last_done: bool | None
+    last_frame: int
+
+
 class RangeMismatch(BaseModel):
     """One episode index range field that disagrees with the data's `index` column.
 
@@ -751,6 +834,14 @@ class LayoutCheck(BaseModel):
     pointer_effect : str or None
         What the format's own tooling does with the episode when `pointed_path`
         lacks its rows, as the adapter states it. `None` when it states nothing.
+    index_rows : int
+        How many rows of the episode metadata carry this episode's index.
+        Above 1, the rows describe different recordings under one index,
+        and none of them can be told apart by it.
+    found_rows : int or None
+        The episode's rows across `holding_paths`,
+        set for an episode with no metadata row.
+        `None` otherwise.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -760,6 +851,8 @@ class LayoutCheck(BaseModel):
     holding_paths: list[AnyPath] = Field(default_factory=list)
     range_mismatches: list[RangeMismatch] | None = None
     pointer_effect: str | None = None
+    index_rows: int = 1
+    found_rows: int | None = None
 
     @property
     def pointer_matches(self) -> bool:
@@ -774,6 +867,29 @@ class LayoutCheck(BaseModel):
         """
 
         return self.pointed_path in self.holding_paths
+
+
+class CameraIndexCheck(BaseModel):
+    """Declared cameras compared with those the episode index or video folders name.
+
+    Attributes
+    ----------
+    unindexed : list[str]
+        The declared video features the episode index or video folders do not name,
+        sorted. They are not read as video.
+    undeclared : list[str]
+        The camera keys the episode index or video folders name
+        that the source does not declare as video, sorted.
+    source : {"episode_index", "video_folders"}
+        Where the cameras were looked for: the episode index's columns,
+        or the folders of a per-episode video layout.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    unindexed: list[str]
+    undeclared: list[str]
+    source: Literal["episode_index", "video_folders"] = "episode_index"
 
 
 class Episode(BaseModel):
@@ -791,6 +907,11 @@ class Episode(BaseModel):
         as the source stores them, blank strings included. `None` when the dataset
         carries no instruction for any episode, so an absent one is not a defect;
         an empty list when the dataset carries them but this episode has none.
+    labels : dict[str, str]
+        Each string source field that holds one non-blank value across the episode,
+        such as the target a scripted motion was recorded for, by field name.
+        Grading reads it to tell episodes apart. The report has no field for it,
+        but the `identical_motion_across_labels` warning quotes shared values.
     split : str or None
         The dataset split the source assigns this episode, such as `train`,
         `None` when it assigns none.
@@ -802,19 +923,41 @@ class Episode(BaseModel):
         The data file the episode's metadata names compared with the files that hold
         its rows, set by an adapter whose format points each episode at a data file.
         `None` when the format has no such pointer.
+    camera_index_check : CameraIndexCheck or None
+        The cameras the source declares
+        compared with the cameras its episode index names,
+        set by an adapter whose index names a file per camera.
+        `None` otherwise.
     stats_check : StatsCheck or None
         The per-feature statistics the source stores for the episode compared with
         statistics recomputed from its data, set by an adapter whose format stores them.
         `None` when the source stores none for the episode, or its data was not read.
+    element_count_check : ElementCountCheck or None
+        Each frame's values compared with the number its feature's shape declares,
+        set by an adapter whose format declares a shape per feature.
+        `None` when nothing was declared, or the data was not read.
+    done_flag_check : DoneFlagCheck or None
+        The flag the episode's last row carries to mark its end, set by an adapter
+        whose format marks episode completion with `next.done`.
+        `None` when the column is missing, is not Boolean, or the data was not read.
+    unsized_features : list[str]
+        The series features the source declares with no fixed width and no channel
+        names, which were not read as streams.
+        Empty when every declared series feature was read.
     """
 
     id: str
     streams: list[Stream] = Field(default_factory=list)
     tasks: list[str] | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
     split: str | None = None
     schema_check: SchemaCheck | None = None
     layout_check: LayoutCheck | None = None
+    camera_index_check: CameraIndexCheck | None = None
     stats_check: StatsCheck | None = None
+    element_count_check: ElementCountCheck | None = None
+    done_flag_check: DoneFlagCheck | None = None
+    unsized_features: list[str] = Field(default_factory=list)
 
     @property
     def source_paths(self) -> list[UPath]:

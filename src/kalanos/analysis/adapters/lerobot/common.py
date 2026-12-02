@@ -9,8 +9,8 @@ import json
 import logging
 import math
 import string
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, Literal
 
@@ -21,6 +21,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters.video import DeclaredFormat
+from kalanos.analysis.inference.labels import frame_labels
 from kalanos.analysis.inference.regularity import regularity
 from kalanos.analysis.inference.roles import roles
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
@@ -31,6 +32,9 @@ from kalanos.analysis.models.domain import (
     Clock,
     ClockInfo,
     ClockOrigin,
+    DoneFlagCheck,
+    ElementCountCheck,
+    ElementCountMismatch,
     FramePayload,
     Kind,
     MappingSource,
@@ -57,6 +61,9 @@ logger = logging.getLogger(__name__)
 CONFIDENCE = 0.95
 
 TIME_COLUMN = "timestamp"
+
+# LeRobot marks the frame that ends an episode with this flag.
+DONE_COLUMN = "next.done"
 
 # A dataset card tag names a simulator when it starts with one of these,
 # lower-cased, so `Isaac-Sim` and `isaaclab` match `isaac`.
@@ -145,15 +152,114 @@ class FeaturePlan:
         and its channels.
     video : dict[str, tuple[str, MappingSource | None]]
         Each video feature key, mapped to its taxonomy type and how that was decided.
+    unsized : list[str]
+        The series feature keys whose shape declares no fixed width and that
+        declare no channel names, in declaration order. They are left out of `series`,
+        since their channel count is unknown.
     """
 
     series: dict[str, tuple[str, MappingSource | None, list[Channel]]]
     video: dict[str, tuple[str, MappingSource | None]]
+    unsized: list[str] = field(default_factory=list)
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
 # ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
+
+
+def parquet_files(root: UPath) -> list[UPath]:
+    """List every parquet under `root`, at any depth, sorted, leaving hidden ones out.
+
+    A file or directory below `root` whose name starts with `.` is left out,
+    such as the `._*` AppleDouble sidecars macOS writes beside each file it copies.
+
+    Parameters
+    ----------
+    root : UPath
+        The directory to search.
+
+    Returns
+    -------
+    list[UPath]
+        Every `*.parquet` under `root` with no dot-named part below `root`, sorted.
+    """
+
+    return sorted(
+        candidate
+        for candidate in root.rglob("*.parquet")
+        if not any(part.startswith(".") for part in candidate.relative_to(root).parts)
+    )
+
+
+def parquet_read_reason(exc: Exception) -> str:
+    """Shorten the error raised while reading a parquet to a reason for the report.
+
+    Parameters
+    ----------
+    exc : Exception
+        The error polars raised.
+
+    Returns
+    -------
+    str
+        `invalid Parquet footer` when the file does not end with the parquet magic
+        bytes, or is too short to hold them, as a truncated or non-parquet file is;
+        otherwise the first line of the error's message.
+    """
+
+    message = str(exc)
+    # polars says "must end with PAR1" in 1.x and "must end with PAR1 or PARE" in 2.x.
+    # A file under 12 bytes fails earlier, before the magic bytes are compared.
+    if (
+        "must end with PAR1" in message
+        or "must contain a header and footer with at least 12 bytes" in message
+    ):
+        return "invalid Parquet footer"
+    return message.split("\n", 1)[0]
+
+
+def unreadable_parquets(paths: Iterable[UPath]) -> list[AdapterRefusal]:
+    """Refuse each parquet in `paths` whose schema can't be read.
+
+    Parameters
+    ----------
+    paths : Iterable[UPath]
+        The parquet files to check.
+
+    Returns
+    -------
+    list[AdapterRefusal]
+        One refusal per file whose footer or schema fails to read, naming that file,
+        in the order of `paths`.
+    """
+
+    refusals = []
+    for parquet_path in paths:
+        try:
+            with parquet_path.open("rb") as handle:
+                pl.read_parquet_schema(handle)
+        except Exception as exc:
+            refusals.append(AdapterRefusal(parquet_path, parquet_read_reason(exc)))
+    return refusals
+
+
+def refuse_together(refusals: Sequence[AdapterRefusal]) -> AdapterRefusal:
+    """Combine the refusals of several files of one source into one refusal.
+
+    Parameters
+    ----------
+    refusals : Sequence[AdapterRefusal]
+        The files' refusals; must not be empty.
+
+    Returns
+    -------
+    AdapterRefusal
+        The first refusal's path and reason, with the rest in `also`.
+    """
+
+    first, *rest = refusals
+    return AdapterRefusal(first.path, first.reason, also=rest)
 
 
 def read_info(path: UPath) -> dict[str, Any]:
@@ -462,20 +568,30 @@ def channels_for(
     Returns
     -------
     list[Channel]
-        One Channel per member. Named from `names` when its length matches
-        the feature's width, indexed otherwise. A scalar feature yields
+        One Channel per value of the declared shape, in row-major order, so a
+        `[1, 3]` feature yields three. Named from `names` when its length matches
+        that count, indexed by flat position otherwise. A name that `names` repeats
+        is indexed as `feature[i]` on each member that carries it, and kept
+        as that member's declared name. A scalar feature yields
         exactly one channel, named after the feature itself.
         Each carries the feature's declared `dtype`, `None` when it declares none.
+        A shape whose values multiply to zero or less, such as `[-1]`, takes
+        its width from `names`, and yields no channels when it declares none.
     """
 
     names: list[str] = declared_names(spec)
-    shape = spec.get("shape") or [1]
-    width = shape[0] if shape else 1
+    shape = _declared_shape(spec)
+    width = math.prod(shape) if shape else 1
+    if width <= 0:
+        width = len(names)
 
     if width == 1:
         channel_names = [feature]
     elif len(names) == width:
-        channel_names = names
+        channel_names = [
+            f"{feature}[{i}]" if names.count(name) > 1 else name
+            for i, name in enumerate(names)
+        ]
     else:
         channel_names = [f"{feature}_{i}" for i in range(width)]
 
@@ -530,20 +646,26 @@ def feature_plan(info: dict[str, Any], dictionary: Dictionary) -> FeaturePlan:
     Returns
     -------
     FeaturePlan
-        The series and video feature plans.
+        The series and video feature plans, and the series features set aside
+        because they yield no channels.
     """
 
     features = info.get("features", {})
     videos = video_keys(info)
-    series_keys = [
-        key for key in features if key not in INDEX_COLUMNS and key not in videos
-    ]
+    series: dict[str, tuple[str, MappingSource | None, list[Channel]]] = {}
+    unsized: list[str] = []
+    for key in features:
+        if key in INDEX_COLUMNS or key in videos:
+            continue
+        resolved = taxonomy_and_channels(key, features[key], dictionary)
+        if resolved[2]:
+            series[key] = resolved
+        else:
+            unsized.append(key)
     return FeaturePlan(
-        series={
-            key: taxonomy_and_channels(key, features[key], dictionary)
-            for key in series_keys
-        },
+        series=series,
         video={key: resolve_taxonomy(key, features[key], dictionary) for key in videos},
+        unsized=unsized,
     )
 
 
@@ -1063,6 +1185,129 @@ def check_stats(
     return StatsCheck(source_path=source_path, checked=checked, mismatches=mismatches)
 
 
+def _flat_values(feature: str, dtype: pl.List | pl.Array) -> pl.Expr:
+    """Express each row of a List or Array column as one flat list, row-major.
+
+    Parameters
+    ----------
+    feature : str
+        The column name.
+    dtype : pl.List or pl.Array
+        The column's type, past `storage_columns`.
+
+    Returns
+    -------
+    pl.Expr
+        A `pl.List` of the innermost values per row. A null row stays null.
+    """
+
+    expr = pl.col(feature)
+    if isinstance(dtype, pl.Array):
+        expr = expr.arr.to_list()
+    inner = dtype.inner
+    while isinstance(inner, (pl.List, pl.Array)):
+        element = (
+            pl.element().arr.to_list() if isinstance(inner, pl.Array) else pl.element()
+        )
+        expr = expr.list.eval(element.explode())
+        inner = inner.inner
+    return expr
+
+
+def check_element_counts(
+    plan: FeaturePlan, frame: pl.DataFrame, source_path: UPath
+) -> ElementCountCheck:
+    """Find the frames whose feature holds another number of values than declared.
+
+    Only List and Array columns holding numbers are compared, each against the
+    channel count its declared shape gives. A null row is a missing value,
+    left to the metrics that count those, and is not compared.
+
+    Parameters
+    ----------
+    plan : FeaturePlan
+        The dataset's resolved feature plan.
+    frame : pl.DataFrame
+        The episode's rows, with numeric payloads read.
+    source_path : UPath
+        The data file the rows were read from.
+
+    Returns
+    -------
+    ElementCountCheck
+        The features compared and one mismatch per malformed frame and feature.
+        A frame is named by its `frame_index`, or by its row position when the
+        data has no such column.
+    """
+
+    frames = (
+        frame["frame_index"]
+        if "frame_index" in frame.columns
+        else pl.Series(range(frame.height))
+    )
+    checked = []
+    mismatches = []
+    for feature, (_, _, channels) in plan.series.items():
+        if feature not in frame.columns:
+            continue
+        dtype = frame.schema[feature]
+        if not isinstance(dtype, (pl.List, pl.Array)) or not holds_numbers(dtype):
+            continue
+        checked.append(feature)
+        expected = len(channels)
+        counts = frame.select(_flat_values(feature, dtype).list.len())[feature]
+        for frame_number, found in zip(frames, counts, strict=True):
+            if found is not None and found != expected:
+                mismatches.append(
+                    ElementCountMismatch(
+                        field=feature,
+                        expected=expected,
+                        found=found,
+                        frame=frame_number,
+                    )
+                )
+    return ElementCountCheck(
+        source_path=source_path, checked=checked, mismatches=mismatches
+    )
+
+
+def check_done_flag(frame: pl.DataFrame, source_path: UPath) -> DoneFlagCheck | None:
+    """Read the flag the episode's last row carries to mark the end of the episode.
+
+    Only a Boolean column is read: what 0/1 integers or strings mean is not guessed.
+
+    Parameters
+    ----------
+    frame : pl.DataFrame
+        The episode's rows, in source order.
+    source_path : UPath
+        The data file the rows were read from.
+
+    Returns
+    -------
+    DoneFlagCheck or None
+        The last row's flag and its `frame_index`, or its row position when the
+        data has no such column. `None` when the episode has no rows, or no
+        Boolean `next.done` column.
+    """
+
+    if (
+        DONE_COLUMN not in frame.columns
+        or frame.height == 0
+        or frame.schema[DONE_COLUMN] != pl.Boolean
+    ):
+        return None
+    last_frame = (
+        frame["frame_index"][-1] if "frame_index" in frame.columns else frame.height - 1
+    )
+    return DoneFlagCheck(
+        source_path=source_path,
+        field=DONE_COLUMN,
+        last_done=frame[DONE_COLUMN][-1],
+        last_frame=int(last_frame),
+    )
+
+
 def check_scalar_index(path: UPath, schema: Mapping[str, pl.DataType]) -> None:
     """Refuse a data parquet whose index columns hold lists instead of scalars.
 
@@ -1126,17 +1371,23 @@ def series_stream(
     Returns
     -------
     Stream
-        One series stream, its List or Array column unnested into one channel each,
-        or its single scalar column carried through unchanged.
+        One series stream, its List or Array column flattened row-major into one
+        channel per value, or its single scalar column carried through unchanged.
+        A frame whose row holds another number of values than `channels` is null
+        in every channel.
     """
 
     dtype = frame.schema[feature]
     if isinstance(dtype, (pl.List, pl.Array)):
-        members = (
-            pl.col(feature).arr if isinstance(dtype, pl.Array) else pl.col(feature).list
-        )
+        values = _flat_values(feature, dtype)
+        # A row with another number of values than declared can't be split into
+        # channels, so every channel of the feature is null on that frame.
+        ok = values.list.len() == len(channels)
         payload_frame = frame.select(
-            [members.get(i).alias(c.name) for i, c in enumerate(channels)]
+            [
+                pl.when(ok).then(values.list.get(i, null_on_oob=True)).alias(c.name)
+                for i, c in enumerate(channels)
+            ]
         )
     else:
         [channel] = channels
@@ -1288,6 +1539,26 @@ def series_streams(
             )
         )
     return streams
+
+
+def episode_labels(episode_frame: pl.DataFrame, plan: FeaturePlan) -> dict[str, str]:
+    """Read the episode's labels from its series features that hold text.
+
+    Parameters
+    ----------
+    episode_frame : pl.DataFrame
+        The episode's own rows, every column read.
+    plan : FeaturePlan
+        The dataset's resolved feature plan.
+
+    Returns
+    -------
+    dict[str, str]
+        Each `plan.series` feature holding one non-blank string on every row,
+        by feature key.
+    """
+
+    return frame_labels(episode_frame, plan.series)
 
 
 def with_episode_clock(

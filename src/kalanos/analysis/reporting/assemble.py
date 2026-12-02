@@ -15,7 +15,7 @@ import logging
 import re
 import zlib
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, cast, overload
 
 # External
@@ -113,6 +113,7 @@ from kalanos.analysis.scoring.duplicates import (
     PayloadFingerprint,
     StreamKey,
     find_duplicate_episodes,
+    identical_motion_warning,
     near_duplicate_warning,
     payload_fingerprint,
 )
@@ -123,6 +124,10 @@ from kalanos.analysis.scoring.eligibility import (
     readiness_of,
     requirement_reasons,
     sufficiency_of,
+)
+from kalanos.analysis.scoring.episode_end import (
+    episode_end,
+    find_unfinished_episodes,
 )
 from kalanos.analysis.scoring.gate import apply_gate, gate_counts
 from kalanos.analysis.scoring.score import (
@@ -570,7 +575,9 @@ def with_coverage(
 
 
 def summarize(
-    episode: GradedEpisode, requirements: RequirementsSection
+    episode: GradedEpisode,
+    requirements: RequirementsSection,
+    labels: Mapping[str, str] | None = None,
 ) -> EpisodeSummary:
     """Take what every dataset-level step reads of one graded episode.
 
@@ -580,6 +587,8 @@ def summarize(
         A graded episode carrying its coverage ledger.
     requirements : RequirementsSection
         What a pass needs under this scope.
+    labels : Mapping[str, str] or None
+        The labels its source episode carried, which a graded episode does not keep.
 
     Returns
     -------
@@ -593,6 +602,7 @@ def summarize(
         if instruction is not None and instruction.status is MetricStatus.REPORT_ONLY
         else None
     )
+    ends_done, end_frame, end_field = episode_end(episode) or (None, None, None)
     errors = [
         {
             "episode_id": episode.id,
@@ -606,6 +616,8 @@ def summarize(
         id=episode.id,
         source_paths=episode.source_paths,
         first_task=next((t for t in (episode.tasks or []) if t.strip()), None),
+        tasks=tuple(episode.tasks or ()),
+        labels=dict(labels or {}),
         score=episode.score,
         requirement_reasons=requirement_reasons(episode, requirements),
         camera_samples=camera_samples(episode),
@@ -619,6 +631,9 @@ def summarize(
             if stream.taxonomy_type.startswith(f"{UNMAPPED_TAXONOMY_PREFIX}.")
         ),
         ungraded_instruction_missing=ungraded_instruction_missing,
+        ends_done=ends_done,
+        end_frame=end_frame,
+        end_field=end_field,
     )
 
 
@@ -653,6 +668,34 @@ def _task_instruction_warning(
         message=(
             f"{len(missing)} of {len(checked)} episodes checked carry no task"
             f" instruction, and the policy does not grade it: {named}"
+        ),
+    )
+
+
+def _task_label_warning(summaries: Sequence[EpisodeSummary]) -> DatasetWarning | None:
+    """The warning that no check compares the task labels with what episodes record.
+
+    Parameters
+    ----------
+    summaries : Sequence[EpisodeSummary]
+        Every graded episode's summary.
+
+    Returns
+    -------
+    DatasetWarning or None
+        The warning, counting the episodes with a non-blank instruction
+        against every graded episode.
+        `None` when no episode has one.
+    """
+
+    labelled = sum(1 for s in summaries if any(t.strip() for t in s.tasks))
+    if not labelled:
+        return None
+    return DatasetWarning(
+        code="task_label_not_assessed",
+        message=(
+            "Task-label correctness not assessed: no check compares the task labels"
+            f" of {labelled} of {len(summaries)} episodes with what they record."
         ),
     )
 
@@ -1068,7 +1111,9 @@ class ReportBuilder:
                         stored_cohort_input(item.episode, spec)
                     )
         graded_episode = with_coverage(graded_episode, self._requirements, results)
-        self._summaries.append(summarize(graded_episode, self._requirements))
+        self._summaries.append(
+            summarize(graded_episode, self._requirements, item.episode.labels)
+        )
         self._ledgers.append(graded_episode.coverage)
         if len(self._ledgers) >= _LEDGERS_HELD:
             self._ledgers = _merged(self._ledgers)
@@ -1205,15 +1250,27 @@ class ReportBuilder:
         )
         findings.extend(swap_findings)
         viewpoint_changes = find_viewpoint_changes(footage, [s.id for s in summaries])
-        duplicates, duplicate_findings, near_duplicates, motion_variation = (
-            find_duplicate_episodes([s.id for s in summaries], fingerprints)
+        (
+            duplicates,
+            duplicate_findings,
+            near_duplicates,
+            motion_variation,
+            motion_groups,
+        ) = find_duplicate_episodes(
+            [s.id for s in summaries],
+            fingerprints,
+            labels={s.id: s.labels for s in summaries},
+            tasks={s.id: s.tasks for s in summaries},
         )
         findings.extend(duplicate_findings)
+        findings.extend(find_unfinished_episodes(summaries))
         dataset_warnings = [
             w
             for w in (
                 near_duplicate_warning(near_duplicates, n_episodes),
+                identical_motion_warning(motion_groups),
                 _task_instruction_warning(summaries),
+                _task_label_warning(summaries),
                 _corrupt_footage_warning(findings, n_episodes),
                 *_camera_swap_warnings(swaps, n_episodes),
                 *_viewpoint_change_warnings(viewpoint_changes),

@@ -5,6 +5,7 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -77,6 +78,22 @@ class _PartialAdapter:
             yield next(real)
         if self.yield_n < 2:
             raise AdapterRefusal(path, "simulated refusal")
+
+
+class _Repeating:
+    """Declares 2 episodes and yields the tiny fixture's first episode twice."""
+
+    name = "repeating"
+
+    def detect(self, path: UPath) -> float:
+        return 1.0
+
+    def describe(self, path: UPath) -> DatasetInfo:
+        return DatasetInfo(adapter=self.name, path=path, episode_count=2)
+
+    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
+        for _ in range(2):
+            yield next(LeRobotV3Adapter().episodes(path))
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -222,6 +239,35 @@ def test_exploratory_blocked_only_permits_a_partial_audit_but_says_so(tmp_path):
     assert "1 source(s) refused" in (result.stderr or result.output)
 
 
+def test_exploratory_gate_names_episode_counts_that_disagree(tmp_path):
+    """Verify the exploratory gate's warning names disagreeing episode counts."""
+
+    folder = tmp_path / "lerobot_v3_tiny"
+    shutil.copytree(TINY_V3, folder)
+    index_path = folder / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    index = pl.read_parquet(index_path)
+    index.filter(pl.col("episode_index") != 1).write_parquet(index_path)
+    result = CliRunner().invoke(app, ["grade", str(folder), "--fail-on", "blocked"])
+    output = result.stderr or result.output
+    assert "audit incomplete and not gated: episode counts disagree (" in output
+
+
+def test_exploratory_gate_names_a_short_declared_count_once(tmp_path):
+    """Verify a declared count above what loaded is named once, as not loaded."""
+
+    folder = tmp_path / "lerobot_v3_tiny"
+    shutil.copytree(TINY_V3, folder)
+    info_path = folder / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["total_episodes"] = 3
+    info_path.write_text(json.dumps(info))
+    result = CliRunner().invoke(app, ["grade", str(folder), "--fail-on", "blocked"])
+    output = result.stderr or result.output
+    assert (
+        "audit incomplete and not gated: 1 declared episode(s) not loaded (" in output
+    )
+
+
 def test_a_complete_clean_audit_still_exits_zero():
     assert CliRunner().invoke(app, ["grade", str(TINY_V3)]).exit_code == 0
 
@@ -353,3 +399,61 @@ def test_a_directory_with_an_empty_index_is_one_source_not_two(tmp_path):
     assert (
         report.eligibility_counts is not None and report.eligibility_counts.unknown == 2
     )
+
+
+# An episode whose id repeats an earlier one is dropped and recorded
+
+
+def test_a_repeated_episode_id_is_graded_once_and_recorded():
+    report = _run_with(_Repeating(), TINY_V3)
+    assert len(report.episodes) == 1
+    inv = report.inventory
+    assert inv is not None
+    [failed] = inv.failed
+    assert failed.id == report.episodes[0].id
+    assert "its id repeats an earlier episode" in failed.reason
+    assert str(TINY_V3) in failed.reason
+    assert (inv.loaded, inv.unresolved) == (1, 0)
+
+
+def test_a_repeated_episode_id_makes_the_inventory_incomplete():
+    report = _run_with(_Repeating(), TINY_V3)
+    assert report.inventory is not None and report.inventory.complete is False
+    assert report.run is None or report.run.completion.value == "partial"
+    counts = report.eligibility_counts
+    assert counts is not None
+    assert (counts.total, counts.unknown) == (2, 1)
+    assert not any(w.code == "episode_count_mismatch" for w in report.dataset_warnings)
+
+
+def test_the_first_episode_with_a_repeated_id_grades_as_usual():
+    [kept] = _run_with(_Repeating(), TINY_V3).episodes
+    [usual] = [e for e in grade(TINY_V3).episodes if e.id == kept.id]
+    assert kept.eligibility is not None and usual.eligibility is not None
+    assert kept.eligibility.status == usual.eligibility.status
+    assert kept.score == usual.score
+
+
+def test_a_repeated_episode_id_fails_the_default_gate_and_warns_when_not_gated():
+    adapter = _Repeating()
+
+    def select(candidate, adapters):
+        return Selection(
+            path=candidate, name=adapter.name, adapter=adapter, confidence=1.0
+        )
+
+    runner = CliRunner()
+    with patch.object(pipeline, "select_adapter", side_effect=select):
+        gated = runner.invoke(app, ["grade", str(TINY_V3)])
+        result = runner.invoke(app, ["grade", str(TINY_V3), "--fail-on", "blocked"])
+    # CliRunner also exits 1 on a crash, so the gate is only proven without one.
+    assert gated.exception is None or isinstance(gated.exception, SystemExit)
+    assert gated.exit_code == 1
+    assert result.exit_code == 0
+    assert "1 episode(s) not graded" in (result.stderr or result.output)
+
+
+def test_distinct_ids_record_no_failed_episode():
+    inv = grade(TINY_V3).inventory
+    assert inv is not None
+    assert inv.failed == [] and inv.complete is True

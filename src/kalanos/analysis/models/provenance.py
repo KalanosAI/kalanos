@@ -23,6 +23,17 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+# The inventory note for a source whose episode index and data disagree,
+# after the source's path and `: `. `Inventory.index_and_data_disagree` reads it.
+INDEX_DATA_DISAGREE_NOTE = (
+    "its episode index and data disagree on which episodes it holds"
+)
+
+
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
@@ -194,7 +205,8 @@ class Inventory(BaseModel):
     loaded : int
         Episodes that reached grading.
     failed : list[FailedEpisode]
-        Episodes that did not, with reasons.
+        Episodes the run enumerated but did not grade, with reasons,
+        for instance an episode whose id repeats an earlier one.
     unresolved : int
         Episodes the source declared but the run never enumerated: the gap
         between a declared count and what was loaded or failed. They have no
@@ -205,12 +217,13 @@ class Inventory(BaseModel):
         number of episodes it holds is unknown, so the inventory is
         incomplete rather than short by one.
     complete : bool
-        Whether `loaded + failed` covers everything the source declared.
-        `False` whenever `unresolved > 0`. A run that finished its walk has
-        not thereby proved the inventory complete.
+        Whether every episode the sources declared was enumerated and graded.
+        `False` whenever `unresolved > 0`, a source was refused, an episode failed,
+        or a source's episode index and data disagree on which episodes it holds.
+        A run that finished its walk has not thereby proved the inventory complete.
     notes : list[str]
         Anything odd about the accounting, e.g. more episodes loaded than
-        declared.
+        declared, or a source whose episode index and data disagree.
     """
 
     expected: int | None = None
@@ -230,6 +243,18 @@ class Inventory(BaseModel):
                 "inventory with unresolved episodes or refused sources is not complete"
             )
         return self
+
+    @property
+    def index_and_data_disagree(self) -> bool:
+        """Whether a source's episode index and data disagree on its episodes.
+
+        Returns
+        -------
+        bool
+            `True` when a note ends with `INDEX_DATA_DISAGREE_NOTE`.
+        """
+
+        return any(note.endswith(INDEX_DATA_DISAGREE_NOTE) for note in self.notes)
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀

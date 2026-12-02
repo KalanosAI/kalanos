@@ -8,6 +8,12 @@ An episode whose rows are in the data with no row in `meta/episodes` is yielded
 after the others, with no streams, so the report can block it.
 The per-episode stats in the `stats/*` columns of `meta/episodes` are compared
 with each episode's data when numeric payloads are read.
+Each row whose `episode_index` repeats in `meta/episodes` is yielded under an id
+naming its row, `row<k>_episode_<index>`, so the report can block it.
+A camera `info.json` declares is not read as video
+when none of its `videos/<key>/*` columns are in `meta/episodes`.
+Each episode's `camera_index_check` names such cameras,
+and the cameras the index names that `info.json` does not declare.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -16,7 +22,7 @@ with each episode's data when numeric payloads are read.
 
 # Built-in
 import itertools
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -28,6 +34,8 @@ from kalanos.analysis.adapters.lerobot.common import (
     CONFIDENCE,
     TIME_COLUMN,
     LeRobotAdapter,
+    check_done_flag,
+    check_element_counts,
     check_path_template,
     check_scalar_index,
     check_schema,
@@ -36,13 +44,17 @@ from kalanos.analysis.adapters.lerobot.common import (
     declared_series_streams,
     describe_from_info,
     episode_clock,
+    episode_labels,
     feature_plan,
+    parquet_files,
     read_info,
+    refuse_together,
     sampling_is_regular,
     series_streams,
     split_of,
     storage_columns,
     timestamp_dtype_of,
+    unreadable_parquets,
     with_episode_clock,
 )
 from kalanos.analysis.adapters.lerobot.layout import (
@@ -58,6 +70,7 @@ from kalanos.analysis.execution import reads_numeric_payloads
 from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Clock,
     Episode,
     Kind,
@@ -74,11 +87,101 @@ from kalanos.analysis.models.domain import (
 # ░▀▀▀░▀▀▀░▀░▀░▀░░░▀▀▀░▀▀▀░▀▀▀░▀░▀░▀░▀░░▀░░▀▀▀░▀▀▀░▀░▀
 
 _SUPPORTED_CODEBASE_VERSION = "v3.0"
+# Each episode index row's 0-based position across `meta/episodes` in path order.
+_INDEX_ROW = "__kalanos_index_row"
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
 # ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
+
+
+def _check_same_columns(
+    path: UPath,
+    first: UPath,
+    first_schema: pl.Schema,
+    other: UPath,
+    other_schema: pl.Schema,
+) -> None:
+    """Refuse an episode index file whose columns or types differ from the first file's.
+
+    Parameters
+    ----------
+    path : UPath
+        The dataset root, named in the refusal.
+    first : UPath
+        The first episode index file, relative to `path`.
+    first_schema : pl.Schema
+        The columns read from `first`.
+    other : UPath
+        A later episode index file, relative to `path`.
+    other_schema : pl.Schema
+        The columns read from `other`.
+
+    Raises
+    ------
+    AdapterRefusal
+        At the first disagreement, checked in this order:
+        `other` lacks columns `first` holds,
+        `other` holds columns `first` lacks,
+        or a column's type differs.
+    """
+
+    lacking = ", ".join(sorted(set(first_schema) - set(other_schema)))
+    if lacking:
+        raise AdapterRefusal(
+            path, f"episode index file {other} lacks {lacking}, which {first} has"
+        )
+    extra = ", ".join(sorted(set(other_schema) - set(first_schema)))
+    if extra:
+        raise AdapterRefusal(
+            path, f"episode index file {other} has {extra}, which {first} lacks"
+        )
+    for column in sorted(first_schema):
+        if first_schema[column] != other_schema[column]:
+            raise AdapterRefusal(
+                path,
+                f"episode index file {other} stores {column} as "
+                f"{other_schema[column]} where {first} stores {first_schema[column]}",
+            )
+
+
+def _camera_index_check(
+    video_keys: Iterable[str], columns: Iterable[str]
+) -> CameraIndexCheck:
+    """Compare the declared cameras with the ones the episode index has columns for.
+
+    Parameters
+    ----------
+    video_keys : Iterable[str]
+        The video features `info.json` declares.
+    columns : Iterable[str]
+        The episode index's columns.
+
+    Returns
+    -------
+    CameraIndexCheck
+        `unindexed`: the declared keys with none of their four columns,
+        `videos/<key>/{chunk_index,file_index,from_timestamp,to_timestamp}`.
+        `undeclared`: the keys named by one of those columns that are not declared.
+    """
+
+    fields = ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+    declared = set(video_keys)
+    present = set(columns)
+    indexed = set()
+    for column in present:
+        key, _, field = column.removeprefix("videos/").rpartition("/")
+        if column.startswith("videos/") and key and field in fields:
+            indexed.add(key)
+    unindexed = [
+        key
+        for key in declared
+        if not any(f"videos/{key}/{field}" in present for field in fields)
+    ]
+    return CameraIndexCheck(
+        unindexed=sorted(unindexed), undeclared=sorted(indexed - declared)
+    )
 
 
 def _read_episode_index(path: UPath) -> pl.DataFrame:
@@ -94,21 +197,26 @@ def _read_episode_index(path: UPath) -> pl.DataFrame:
     pl.DataFrame
         Every episode's row, one per episode, sorted by `episode_index`
         when the index has that column; the caller checks that it does.
+        Rows that share an `episode_index` keep their file-path order.
+        The `_INDEX_ROW` column holds each row's 0-based position before sorting.
         Only `episode_index`, `tasks`, `dataset_from_index`, `dataset_to_index`,
         `length` and the `data/*` and `videos/*` columns are read; any other
         column has to be added here before a caller reads it.
+        Columns are matched across files by name, whatever their order in each file.
 
     Raises
     ------
     AdapterRefusal
         If `meta/episodes/` holds no parquet, or any of them fail to read.
+        Files that disagree with the first file on which of those columns they hold,
+        or on a column's type, are refused, naming both files and the column.
         A v2.x tree has no such directory, so this is the seam it falls
         through on.
     """
 
     episodes_dir = path / "meta" / "episodes"
     try:
-        parquet_paths = sorted(episodes_dir.rglob("*.parquet"))
+        parquet_paths = parquet_files(episodes_dir)
         if not parquet_paths:
             raise AdapterRefusal(path, f"no episode index parquet under {episodes_dir}")
         frames = []
@@ -117,7 +225,9 @@ def _read_episode_index(path: UPath) -> pl.DataFrame:
                 names = list(pl.read_parquet_schema(handle))
             # Every other column, `stats/*` among them, is left unread: its type can
             # differ from one file to the next, which would fail the concat below.
-            columns = [
+            # The order is sorted so files that list the same columns in different
+            # orders stack by name.
+            columns = sorted(
                 name
                 for name in names
                 if name
@@ -129,20 +239,29 @@ def _read_episode_index(path: UPath) -> pl.DataFrame:
                     "length",
                 )
                 or name.startswith(("data/", "videos/"))
-            ]
+            )
             with parquet_path.open("rb") as handle:
-                frames.append(pl.read_parquet(handle, columns=columns))
+                frame = pl.read_parquet(handle, columns=columns)
+            if frames:
+                _check_same_columns(
+                    path,
+                    parquet_paths[0].relative_to(path),
+                    frames[0].schema,
+                    parquet_path.relative_to(path),
+                    frame.schema,
+                )
+            frames.append(frame)
+        index = pl.concat(frames).with_row_index(_INDEX_ROW)
     except AdapterRefusal:
         raise
     except Exception as exc:
         raise AdapterRefusal(
             path, f"could not read episode index under {episodes_dir}: {exc}"
         ) from exc
-    index = pl.concat(frames)
     # A missing `episode_index` is refused by name in `episodes`.
     if "episode_index" not in index.columns:
         return index
-    return index.sort("episode_index")
+    return index.sort("episode_index", maintain_order=True)
 
 
 def _read_episode_stats(
@@ -167,7 +286,7 @@ def _read_episode_stats(
     """
 
     per_episode: dict[int, tuple[UPath, dict[str, dict[str, Any]]]] = {}
-    for parquet_path in sorted((path / "meta" / "episodes").rglob("*.parquet")):
+    for parquet_path in parquet_files(path / "meta" / "episodes"):
         with parquet_path.open("rb") as handle:
             names = list(pl.read_parquet_schema(handle))
         stats_columns = [name for name in names if name.startswith("stats/")]
@@ -199,11 +318,12 @@ def _data_files(path: UPath, info: dict[str, Any]) -> list[UPath]:
     Returns
     -------
     list[UPath]
-        Every `*.parquet` under the data root, at any depth, sorted.
+        Every `*.parquet` under the data root, at any depth, sorted,
+        with hidden files and directories left out.
     """
 
     data_root = path / PurePosixPath(info["data_path"]).parts[0]
-    return sorted(data_root.rglob("*.parquet"))
+    return parquet_files(data_root)
 
 
 def _video_stream(
@@ -355,15 +475,25 @@ class LeRobotV3Adapter(LeRobotAdapter):
             When `sample` is `None`, then one Episode per `episode_index`
             found in the data and absent from the episode index, in index order:
             no streams, `tasks` `None`, and a `layout_check` whose `pointed_path`
-            is `None` and whose `holding_paths` are the data files holding its rows.
+            is `None`, whose `holding_paths` are the data files holding its rows
+            and whose `found_rows` counts those rows.
+            Every episode with a row in the episode index
+            carries a `camera_index_check`;
+            a declared camera it lists as `unindexed` has no video stream.
             An episode whose row names a data file that does not exist has no
             streams, no `schema_check`, and a `layout_check` with `pointed_exists`
             `False`.
+            A row whose `episode_index` repeats in the episode index is yielded
+            with id `row<k>_episode_<index>`, k its `_INDEX_ROW`, no `stats_check`,
+            and a `layout_check` whose `index_rows` is the number of such rows.
 
         Raises
         ------
         AdapterRefusal
             If anything about the input could not be read.
+            When an episode index parquet's schema can't be read, the refusal names
+            that file, and carries in `also` one refusal per other index or data
+            parquet whose schema can't be read.
         """
 
         if sample is not None and sample <= 0:
@@ -380,11 +510,22 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 "video_path",
                 frozenset({"video_key", "chunk_index", "file_index"}),
             )
+            unreadable = unreadable_parquets(parquet_files(path / "meta" / "episodes"))
+            if unreadable:
+                # Nothing grades without the index, but each broken file is named.
+                unreadable += unreadable_parquets(_data_files(path, info))
+                raise refuse_together(unreadable)
             episode_index = _read_episode_index(path)
             stats_map = _read_episode_stats(path) if reads_numeric_payloads() else {}
             plan = feature_plan(info, self._resolve_dictionary())
+            camera_check = _camera_index_check(plan.video, episode_index.columns)
+            # A camera with none of its columns is skipped and reported;
+            # one with only some of them is still refused below.
+            video_keys = {
+                k: v for k, v in plan.video.items() if k not in camera_check.unindexed
+            }
             required = {"episode_index", "data/chunk_index", "data/file_index"}
-            for video_key in plan.video:
+            for video_key in video_keys:
                 required |= {
                     f"videos/{video_key}/chunk_index",
                     f"videos/{video_key}/file_index",
@@ -396,6 +537,12 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 raise AdapterRefusal(
                     path, f"the episode index lacks the LeRobot v3 columns {missing}"
                 )
+            repeated: dict[int, int] = dict(
+                episode_index.group_by("episode_index")
+                .len()
+                .filter(pl.col("len") > 1)
+                .iter_rows()
+            )
             fps = float(info["fps"]) if "fps" in info else None
             # Each row of the episode index lists its task instructions, when the
             # dataset records any; read for every episode, not just the sampled ones,
@@ -403,10 +550,10 @@ class LeRobotV3Adapter(LeRobotAdapter):
             task_map = (
                 dataset_tasks(
                     {
-                        row["episode_index"]: as_task_list(row["tasks"])
-                        for row in episode_index.select(
-                            "episode_index", "tasks"
-                        ).iter_rows(named=True)
+                        row[_INDEX_ROW]: as_task_list(row["tasks"])
+                        for row in episode_index.select(_INDEX_ROW, "tasks").iter_rows(
+                            named=True
+                        )
                     }
                 )
                 if "tasks" in episode_index.columns
@@ -433,6 +580,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
         # the files no metadata row names.
         read_paths: set[UPath] = set()
         held: dict[int, list[UPath]] = {}
+        held_rows: dict[int, int] = {}
         # Each named data file is checked for existence once, since on a remote
         # host every check is a request and many episodes can name the same file.
         missing_paths: set[UPath] = set()
@@ -461,6 +609,25 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 )
             return located
 
+        def episode_id(row: dict[str, Any]) -> str:
+            """Name the episode a row of the episode index describes.
+
+            Parameters
+            ----------
+            row : dict
+                The row, with its `_INDEX_ROW` position.
+
+            Returns
+            -------
+            str
+                `episode_<index>`, or `row<k>_episode_<index>` when the row's
+                `episode_index` repeats, since the index alone names several rows.
+            """
+
+            if row["episode_index"] in repeated:
+                return f"row{row[_INDEX_ROW]:06d}_episode_{row['episode_index']:06d}"
+            return f"episode_{row['episode_index']:06d}"
+
         row_iter = episode_index.iter_rows(named=True)
         if sample is not None:
             row_iter = itertools.islice(row_iter, sample)
@@ -482,7 +649,12 @@ class LeRobotV3Adapter(LeRobotAdapter):
                         pl.col("episode_index") == row["episode_index"]
                     )
                     missing_layout = layout_check(
-                        row, data_path, holding, source_paths, pointed_exists=False
+                        row,
+                        data_path,
+                        holding,
+                        source_paths,
+                        pointed_exists=False,
+                        index_rows=repeated.get(row["episode_index"], 1),
                     )
                 else:
                     missing_layout = None
@@ -498,14 +670,16 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 # blocks the episode anyway. The cache is left alone, so a later
                 # episode naming the cached file does not read it again.
                 yield Episode(
-                    id=f"episode_{row['episode_index']:06d}",
+                    id=episode_id(row),
                     streams=[],
                     tasks=None
                     if task_map is None
-                    else task_map.get(row["episode_index"], []),
+                    else task_map.get(row[_INDEX_ROW], []),
                     split=split_of(info, row["episode_index"]),
                     schema_check=None,
                     layout_check=missing_layout,
+                    camera_index_check=camera_check,
+                    unsized_features=plan.unsized,
                 )
                 continue
 
@@ -541,8 +715,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     cached_path = data_path
                     if sample is None and data_path not in read_paths:
                         read_paths.add(data_path)
-                        for idx in cached_frame["episode_index"].unique().to_list():
+                        for idx, rows in (
+                            cached_frame.group_by("episode_index").len().iter_rows()
+                        ):
                             held.setdefault(idx, []).append(data_path)
+                            held_rows[idx] = held_rows.get(idx, 0) + rows
                 assert cached_frame is not None
                 frame = cached_frame
 
@@ -560,13 +737,34 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     holding = all_rows.filter(
                         pl.col("episode_index") == row["episode_index"]
                     )
-                episode_layout = layout_check(row, data_path, holding, source_paths)
-                stored_stats = stats_map.get(row["episode_index"])
+                episode_layout = layout_check(
+                    row,
+                    data_path,
+                    holding,
+                    source_paths,
+                    index_rows=repeated.get(row["episode_index"], 1),
+                )
+                # Stats are keyed by `episode_index`, so a repeated index's rows
+                # can't be told apart and none of them is compared.
+                stored_stats = (
+                    None
+                    if row["episode_index"] in repeated
+                    else stats_map.get(row["episode_index"])
+                )
                 stats_check = (
                     check_stats(info, stored_stats[1], episode_frame, stored_stats[0])
                     if materialise and stored_stats is not None
                     else None
                 )
+                element_count_check = (
+                    check_element_counts(plan, episode_frame, data_path)
+                    if materialise
+                    else None
+                )
+                done_flag_check = (
+                    check_done_flag(episode_frame, data_path) if materialise else None
+                )
+                labels = episode_labels(episode_frame, plan) if materialise else {}
                 timestamp_dtype = timestamp_dtype_of(episode_frame[TIME_COLUMN])
                 clock = episode_clock(episode_frame, fps, timestamp_dtype)
                 timestamps = episode_frame[TIME_COLUMN].cast(pl.Float64)
@@ -608,7 +806,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                         timestamp_dtype=timestamp_dtype,
                         is_regular=is_regular,
                     )
-                    for video_key, (taxonomy_type, mapping_source) in plan.video.items()
+                    for video_key, (taxonomy_type, mapping_source) in video_keys.items()
                 )
             except AdapterRefusal:
                 raise
@@ -624,15 +822,18 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 domain=f"{path}#episode:{row['episode_index']}",
             )
             yield Episode(
-                id=f"episode_{row['episode_index']:06d}",
+                id=episode_id(row),
                 streams=streams,
-                tasks=None
-                if task_map is None
-                else task_map.get(row["episode_index"], []),
+                tasks=None if task_map is None else task_map.get(row[_INDEX_ROW], []),
+                labels=labels,
                 split=split_of(info, row["episode_index"]),
                 schema_check=cached_check,
                 layout_check=episode_layout,
+                camera_index_check=camera_check,
                 stats_check=stats_check,
+                element_count_check=element_count_check,
+                done_flag_check=done_flag_check,
+                unsized_features=plan.unsized,
             )
 
         if sample is not None:
@@ -642,18 +843,21 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 # The miss scan already read every data file.
                 located_paths, located_rows = located
                 held = {}
-                for source, idx in located_rows.select(
-                    "source", "episode_index"
+                held_rows = {}
+                for source, idx, rows in located_rows.select(
+                    "source", "episode_index", "rows"
                 ).iter_rows():
                     held.setdefault(idx, []).append(located_paths[source])
+                    held_rows[idx] = held_rows.get(idx, 0) + rows
             else:
                 orphans = [p for p in _data_files(path, info) if p not in read_paths]
                 if orphans:
                     orphan_rows = read_episode_rows(orphans, with_index=False)
-                    for source, idx in orphan_rows.select(
-                        "source", "episode_index"
+                    for source, idx, rows in orphan_rows.select(
+                        "source", "episode_index", "rows"
                     ).iter_rows():
                         held.setdefault(idx, []).append(orphans[source])
+                        held_rows[idx] = held_rows.get(idx, 0) + rows
             metadata = set(episode_index["episode_index"].to_list())
         except AdapterRefusal:
             raise
@@ -673,5 +877,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 layout_check=LayoutCheck(
                     pointed_path=None,
                     holding_paths=sorted(set(held[idx]), key=str),
+                    found_rows=held_rows.get(idx),
                 ),
+                unsized_features=plan.unsized,
             )

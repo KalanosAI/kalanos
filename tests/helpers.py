@@ -5,8 +5,10 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import math
 import random
+import shutil
 import struct
 from collections.abc import Container, Sequence
 from html.parser import HTMLParser
@@ -63,6 +65,12 @@ MCAP_FIXTURE = FIXTURES_DIR / "mcap_tiny.mcap"
 NO_TIMESERIES_FIXTURE = FIXTURES_DIR / "video_meta.json"
 
 _CHANNEL_SOURCE_PATH = UPath("test_integrity.csv")
+
+# The two parquet files `with_unreadable_v3_parquets` breaks, relative to the root.
+UNREADABLE_V3_PARQUETS = (
+    "meta/episodes/chunk-000/file-000.parquet",
+    "data/chunk-000/file-000.parquet",
+)
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -166,6 +174,86 @@ def copy_to_memory(source: UPath, name: str) -> UPath:
     for file in source.rglob("*"):
         if file.is_file():
             (root / file.relative_to(source).as_posix()).write_bytes(file.read_bytes())
+    return root
+
+
+def with_repeated_gripper(source: UPath, root: Path) -> Path:
+    """Copy a LeRobot fixture whose `observation.state` names indices 4 and 5 `gripper`.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot fixture to copy; its `observation.state` has 6 members.
+    root : Path
+        Where to put the copy. It must not exist yet.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    names = info["features"]["observation.state"]["names"]
+    info["features"]["observation.state"]["names"] = [*names[:4], "gripper", "gripper"]
+    info_path.write_text(json.dumps(info))
+    return root
+
+
+def with_variable_length_velocity(
+    source: UPath, root: Path, *, named: bool = True
+) -> Path:
+    """Copy a LeRobot fixture whose `observation.velocity` declares shape `[-1]`.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot fixture to copy; its `observation.velocity` is stored as a List.
+    root : Path
+        Where to put the copy. It must not exist yet.
+    named : bool
+        Whether the feature keeps its 6 declared names. Without them, the copy's
+        `observation.velocity` declares no channel count at all.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["observation.velocity"]["shape"] = [-1]
+    if not named:
+        del info["features"]["observation.velocity"]["names"]
+    info_path.write_text(json.dumps(info))
+    return root
+
+
+def with_unreadable_v3_parquets(root: Path) -> Path:
+    """Copy the LeRobot v3 fixture with its index and data parquet cut short.
+
+    Each file in `UNREADABLE_V3_PARQUETS` keeps only its first 100 bytes,
+    so its footer can't be read.
+
+    Parameters
+    ----------
+    root : Path
+        Where to put the copy. It must not exist yet.
+
+    Returns
+    -------
+    Path
+        The copy's root.
+    """
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    for relative in UNREADABLE_V3_PARQUETS:
+        parquet_path = root / relative
+        parquet_path.write_bytes(parquet_path.read_bytes()[:100])
     return root
 
 

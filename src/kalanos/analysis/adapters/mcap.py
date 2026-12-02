@@ -24,6 +24,7 @@ from upath import UPath
 # Internal
 from kalanos.analysis.adapters.registry import adapter
 from kalanos.analysis.entry_points import MissingDependency
+from kalanos.analysis.inference.labels import constant_label
 from kalanos.analysis.inference.regularity import entity_split_gaps, regularity
 from kalanos.analysis.inference.roles import roles
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
@@ -199,6 +200,40 @@ def _flatten(decoded: Any, prefix: str = "") -> dict[str, float] | None:
                 row.update(nested)
 
     return row or None
+
+
+def _strings(decoded: Any, prefix: str = "") -> dict[str, str]:
+    """Collect a decoded ROS 2 message's string fields by dotted path.
+
+    Recurses into a nested field as `_flatten` does, and skips a `header` field,
+    whose frame id names a sensor.
+
+    Parameters
+    ----------
+    decoded : Any
+        A decoded ROS 2 message, or one of its nested fields.
+    prefix : str
+        The dotted path from the message root to `decoded`.
+
+    Returns
+    -------
+    dict[str, str]
+        Every string field found, in declaration order.
+    """
+
+    found: dict[str, str] = {}
+    for name in decoded.__slots__:
+        value = getattr(decoded, name)
+        path = f"{prefix}{name}"
+        nested_slots = getattr(value, "__slots__", None)
+
+        if name == "header" and tuple(nested_slots or ()) == _HEADER_SLOTS:
+            continue
+        if isinstance(value, str):
+            found[path] = value
+        elif nested_slots is not None:
+            found.update(_strings(value, prefix=f"{path}."))
+    return found
 
 
 def _type_key(type_name: str) -> str:
@@ -562,6 +597,9 @@ class McapAdapter:
                 rows_by_topic: dict[str, list[dict[str, float] | None]] = defaultdict(
                     list
                 )
+                # Each topic's string fields as its first message holds them,
+                # set to `None` once a later message differs or lacks the field.
+                strings_by_topic: dict[str, dict[str, str | None]] = {}
 
                 for _, channel, message, decoded in reader.iter_decoded_messages(
                     topics=list(readable), log_time_order=False
@@ -572,6 +610,14 @@ class McapAdapter:
                     publish_time_by_topic[topic].append(message.publish_time)
                     if readable[topic][0] not in _BLOB_KINDS:
                         rows_by_topic[topic].append(_flatten(decoded))
+                        held = strings_by_topic.get(topic)
+                        if held is None:
+                            strings_by_topic[topic] = dict(_strings(decoded))
+                        elif any(value is not None for value in held.values()):
+                            strings = _strings(decoded)
+                            for field, value in held.items():
+                                if value is not None and strings.get(field) != value:
+                                    held[field] = None
 
                 streams = []
                 for topic in sorted(header_ns_by_topic):
@@ -662,7 +708,16 @@ class McapAdapter:
 
                 if not streams:
                     raise AdapterRefusal(path, "no topic yielded a stream")
-                yield Episode(id=path.stem, streams=streams)
+                # A topic published once, such as a robot description or a log line,
+                # is constant whatever it holds.
+                labels = {
+                    f"{topic}.{field}": label
+                    for topic, held in strings_by_topic.items()
+                    if len(log_time_by_topic[topic]) > 1
+                    for field, value in held.items()
+                    if (label := constant_label([value])) is not None
+                }
+                yield Episode(id=path.stem, streams=streams, labels=labels)
         except AdapterRefusal:
             raise
         except Exception as exc:

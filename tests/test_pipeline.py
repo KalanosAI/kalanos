@@ -34,6 +34,7 @@ from kalanos.analysis.adapters.discover import (
 from kalanos.analysis.models.adapters import DatasetInfo
 from kalanos.analysis.models.diagnostics import VisionSpec
 from kalanos.analysis.models.domain import (
+    CameraIndexCheck,
     Channel,
     Clock,
     Episode,
@@ -43,11 +44,33 @@ from kalanos.analysis.models.domain import (
     TimestampDtype,
 )
 from kalanos.analysis.models.policy import MetricPolicy, Policy, ScoreMode
+from kalanos.analysis.models.schema import RefusalCode
 from kalanos.analysis.pipeline import with_declared_limits
 from kalanos.assets.policy import load_default_policy
 
 # Local
-from helpers import CSV_FIXTURE, LEROBOT_FIXTURE
+from helpers import (
+    CSV_FIXTURE,
+    LEROBOT_FIXTURE,
+    LEROBOT_V2_1_FIXTURE,
+    UNREADABLE_V3_PARQUETS,
+    with_repeated_gripper,
+    with_unreadable_v3_parquets,
+)
+
+
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+
+_DATA_ONLY = [
+    ("ds/episode_000004", 810),
+    ("ds/episode_000001", 823),
+    ("ds/episode_000007", 1),
+    ("ds/episode_000003", 790),
+    ("ds/episode_000010", 5),
+]
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -147,6 +170,22 @@ def test_a_deliberate_refusal_becomes_an_unresolved_source_and_the_run_completes
     [unresolved] = report.unresolved
     assert unresolved.path == no_time
     assert "time axis" in unresolved.reason
+
+
+def test_a_refusal_with_several_files_gives_one_unresolved_entry_each(tmp_path):
+    """Verify each file of one refused source gets its own entry, the source one."""
+
+    root = with_unreadable_v3_parquets(tmp_path / "ds")
+
+    report = pipeline.run(UPath(root), policy=load_default_policy())
+
+    assert [str(u.path) for u in report.unresolved] == [
+        str(root / relative) for relative in UNREADABLE_V3_PARQUETS
+    ]
+    assert {u.code for u in report.unresolved} == {RefusalCode.UNSPECIFIED}
+    assert report.inventory is not None
+    assert report.inventory.refused_sources == [str(root)]
+    assert report.inventory.loaded == 0
 
 
 def test_a_validation_error_from_a_model_bug_propagates_rather_than_reads_unresolved(
@@ -357,3 +396,100 @@ def test_a_card_tagged_dataset_reports_its_simulator(tmp_path):
     [info] = kalanos.grade(root).datasets
 
     assert info.simulator == "robosuite"
+
+
+def test_a_repeated_label_warns_once_per_feature(tmp_path):
+    """Verify two datasets repeating the same name in the same feature warn once."""
+
+    for name in ("first", "second"):
+        with_repeated_gripper(LEROBOT_V2_1_FIXTURE, tmp_path / name)
+
+    report = kalanos.grade(UPath(tmp_path))
+
+    assert len(report.datasets) == 2
+    assert [
+        w.message
+        for w in report.dataset_warnings
+        if w.code == "duplicate_channel_label"
+    ] == [
+        'observation.state uses "gripper" at indices 4 and 5. '
+        "Both were checked separately; their meanings were not inferred."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("data_only", "tail"),
+    [
+        ([], ""),
+        (_DATA_ONLY[1:2], " Episode 1 has 823 rows but no index entry."),
+        (
+            _DATA_ONLY[:2],
+            " Episodes 1 (823 rows) and 4 (810 rows) have no index entry.",
+        ),
+        (
+            _DATA_ONLY[:3],
+            " Episodes 1 (823 rows), 4 (810 rows) and 7 (1 row) have no index entry.",
+        ),
+        (
+            _DATA_ONLY,
+            " Episodes 1 (823 rows), 3 (790 rows), 4 (810 rows) +2 more"
+            " have no index entry.",
+        ),
+        ([("ds/episode_000001", None)], " Episode 1 has no index entry."),
+        (
+            [("ds/tail", 3), ("ds/episode_000002", None)],
+            " Episodes 2 and ds/tail (3 rows) have no index entry.",
+        ),
+    ],
+)
+def test_the_inventory_mismatch_message_names_up_to_three_data_only_episodes(
+    data_only, tail
+):
+    """Verify the message's counts, then its data-only episodes in number order."""
+
+    message = pipeline._inventory_mismatch_message(UPath("ds"), 0, 1, 2, data_only)
+
+    counts = "0 declared, 1 indexed, 2 found in frame data."
+    assert message == f"ds: Inventory mismatch: {counts}{tail}"
+
+
+def test_a_camera_message_without_undeclared_cameras_names_one_set():
+    """Verify the camera message names one set when the index names no other."""
+
+    check = CameraIndexCheck(unindexed=["observation.images.up"], undeclared=[])
+
+    message = pipeline._camera_mismatch_message(UPath("ds"), check)
+
+    assert message == (
+        "ds: info.json declares cameras the episode index has no columns for: "
+        "observation.images.up. They were not graded as video."
+    )
+
+
+@pytest.mark.parametrize(
+    ("undeclared", "tail"),
+    [
+        ([], ". They were not graded as video."),
+        (
+            ["observation.images.cam1"],
+            "; videos/ has folders for cameras info.json does not declare: "
+            "observation.images.cam1. Neither set was graded as video, "
+            "and no camera was matched to another.",
+        ),
+    ],
+)
+def test_a_camera_message_for_video_folders_names_the_folders(undeclared, tail):
+    """Verify the camera message names videos/ when folders were compared."""
+
+    check = CameraIndexCheck(
+        unindexed=["observation.images.up"],
+        undeclared=undeclared,
+        source="video_folders",
+    )
+
+    message = pipeline._camera_mismatch_message(UPath("ds"), check)
+
+    assert message == (
+        "ds: info.json declares cameras videos/ has no folder for: "
+        f"observation.images.up{tail}"
+    )

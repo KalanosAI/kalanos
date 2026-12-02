@@ -19,7 +19,11 @@ from calibration_helpers import grade_with_test_calibration
 from upath import UPath
 
 # Internal
-from kalanos.analysis.adapters.lerobot.common import channels_for, declared_names
+from kalanos.analysis.adapters.lerobot.common import (
+    channels_for,
+    declared_names,
+    feature_plan,
+)
 from kalanos.analysis.bindings import resolve_stream
 from kalanos.analysis.models.domain import Channel, Kind, Stream, TimestampDtype
 from kalanos.api import grade
@@ -61,6 +65,19 @@ def channel_taxonomy(stream_type: str, name: str, *, feature: str | None = None)
     return binding.taxonomy_type
 
 
+def _state_stream(channels: list[Channel]) -> Stream:
+    """An unmapped `observation.state` stream holding the given channels."""
+    return Stream(
+        taxonomy_type="unmapped.observation.state",
+        source_field="observation.state",
+        kind=Kind.SERIES,
+        timestamps=pl.Series("t", [0.0, 0.1]),
+        source_path=UPath("fixture.csv"),
+        timestamp_dtype=TimestampDtype.FLOAT64,
+        channels=channels,
+    )
+
+
 def test_names_declared_as_a_list_are_read():
     assert declared_names({"names": ["x", "y", "z"]}) == ["x", "y", "z"]
 
@@ -93,6 +110,129 @@ def test_nested_names_name_the_channels():
     channels = channels_for("observation.state", spec, load_default_dictionary())
 
     assert [channel.name for channel in channels] == ALOHA_MOTORS
+
+
+def test_a_multi_dimensional_feature_has_one_channel_per_value():
+    """A `[1, 3]` end-effector position reads as three channels, in flat order."""
+
+    spec = {"dtype": "float32", "shape": [1, 3], "names": None}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["f_0", "f_1", "f_2"]
+    assert [channel.source_index for channel in channels] == [0, 1, 2]
+
+
+def test_a_multi_dimensional_feature_takes_its_nested_names():
+    """Names nested as one list per row name the channels of a `[1, 3]` feature."""
+
+    spec = {"dtype": "float32", "shape": [1, 3], "names": [["x", "y", "z"]]}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["x", "y", "z"]
+
+
+@pytest.mark.parametrize("shape", [[-1], [0], [-1, 3]])
+def test_a_variable_length_feature_takes_its_width_from_its_names(shape):
+    """A shape of no fixed width, such as `[-1]`, gets one channel per name."""
+
+    spec = {"dtype": "float32", "shape": shape, "names": ["a", "b", "c"]}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["a", "b", "c"]
+    assert [channel.source_index for channel in channels] == [0, 1, 2]
+
+
+def test_a_variable_length_feature_takes_its_nested_names():
+    """Names nested under a label size a `[-1]` feature too."""
+
+    spec = {"shape": [-1], "names": {"motors": ["a", "b"]}}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["a", "b"]
+
+
+def test_an_unnamed_variable_length_feature_has_no_channels():
+    """A `[-1]` feature without names declares no channel count, so it gets none."""
+
+    spec = {"shape": [-1], "names": None}
+
+    assert channels_for("f", spec, load_default_dictionary()) == []
+
+
+def test_feature_plan_sets_aside_an_unsized_feature():
+    """An unnamed `[-1]` feature is listed as unsized and left out of the series."""
+
+    info = {
+        "features": {
+            "sized": {"dtype": "float32", "shape": [3], "names": None},
+            "unsized": {"dtype": "float32", "shape": [-1], "names": None},
+        }
+    }
+
+    plan = feature_plan(info, load_default_dictionary())
+
+    assert list(plan.series) == ["sized"]
+    assert plan.unsized == ["unsized"]
+
+
+def test_a_square_grid_has_one_channel_per_cell():
+    """A `[2, 2]` grid yields four channels, not one per row."""
+
+    spec = {"dtype": "int16", "shape": [2, 2], "names": None}
+
+    channels = channels_for("f", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == ["f_0", "f_1", "f_2", "f_3"]
+
+
+def test_repeated_names_are_indexed():
+    """LIBERO's state names indices 6 and 7 `gripper`; each gets its own name."""
+
+    names = ["x", "y", "z", "roll", "pitch", "yaw", "gripper", "gripper"]
+    spec = {"dtype": "float32", "shape": [8], "names": names}
+
+    channels = channels_for("observation.state", spec, load_default_dictionary())
+
+    assert [channel.name for channel in channels] == [
+        *names[:6],
+        "observation.state[6]",
+        "observation.state[7]",
+    ]
+    assert [channel.declared_name for channel in channels] == names
+    assert [channel.source_index for channel in channels[6:]] == [6, 7]
+
+
+def test_a_repeated_gripper_name_types_no_gripper():
+    """A name two channels share can't tell them apart, so it types neither."""
+
+    dictionary = load_default_dictionary()
+    repeated = _state_stream(
+        [
+            Channel(
+                name=f"observation.state[{i}]", declared_name="gripper", source_index=i
+            )
+            for i in (6, 7)
+        ]
+    )
+    unique = _state_stream(
+        [Channel(name="gripper", declared_name="gripper", source_index=0)]
+    )
+
+    resolved = resolve_stream(repeated, dictionary=dictionary)
+    bindings = [channel.binding for channel in resolved.channels]
+    [alone] = resolve_stream(unique, dictionary=dictionary).channels
+
+    assert [b.taxonomy_type for b in bindings if b] == [
+        "unmapped.observation.state",
+        "unmapped.observation.state",
+    ]
+    assert [b.name for b in bindings if b] == ["gripper", "gripper"]
+    assert alone.binding is not None
+    assert alone.binding.taxonomy_type == "proprio.gripper_width"
 
 
 def test_a_channel_named_as_a_gripper_grades_as_one():

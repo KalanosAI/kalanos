@@ -84,7 +84,7 @@ from kalanos.analysis.models.scoring import Finding, Grade, ScoreResult
 
 # Bumped whenever the graded tree's shape changes: two shapes can carry the same
 # field names, so a reader cannot tell them apart by content alone.
-CURRENT_SCHEMA_VERSION = "8.2.0"
+CURRENT_SCHEMA_VERSION = "8.3.0"
 
 # Significant digits a stored near-duplicate distance keeps.
 # The near limit, 0.02, is exact at 4 digits,
@@ -294,6 +294,8 @@ class VideoFormat(BaseModel):
         How many frames the video file holds. Container only.
     duration_s : float or None
         The video file's duration in seconds. Container only.
+    start_s : float or None
+        Where the video file's first frame sits, in seconds. Container only.
     color_range : str or None
         The colour range, as FFmpeg names it (`tv`). Container only.
     color_primaries : str or None
@@ -330,6 +332,7 @@ class VideoFormat(BaseModel):
     bit_rate: int | None = None
     frame_count: int | None = None
     duration_s: float | None = None
+    start_s: float | None = None
     color_range: str | None = None
     color_primaries: str | None = None
     color_transfer: str | None = None
@@ -725,8 +728,8 @@ class NearDuplicateSummary(BaseModel):
     episodes_compared : int
         The representatives the near search compared.
     pairs_compared : int
-        The pairs among them, summed over the groups of episodes
-        that hold the same streams and channels.
+        The pairs among them recorded under the same task instructions and labels,
+        summed over the groups of episodes that hold the same streams and channels.
     pairs_near : int
         Of those, the pairs within `limit` whose row counts also agree.
     pairs_listed : int
@@ -734,6 +737,10 @@ class NearDuplicateSummary(BaseModel):
         every one of `pairs_near`,
         or, when there are too many to list, those among the nearest
         `max_partners` of either episode.
+    pairs_across_labels : int or None
+        The near pairs left out because their episodes differ in task instructions
+        or labels, counted like `pairs_near`.
+        `None` in a report written before it was counted.
     episodes_with_partner : int
         The episodes, copies included, with at least one near partner.
     median_nearest_nrmse : float or None
@@ -742,7 +749,8 @@ class NearDuplicateSummary(BaseModel):
         `None` when `pairs_near` is 0.
     saturated : bool
         Whether more than half the compared pairs are near,
-        and there are more near pairs than compared episodes.
+        and there are more near pairs than compared episodes
+        that share task instructions and labels with another.
         The limit then does not separate copies from re-runs in this dataset,
         so no near-duplicate finding is emitted;
         the exact tier still applies, and `Report.duplicates` keeps the nearest pairs.
@@ -754,6 +762,7 @@ class NearDuplicateSummary(BaseModel):
     pairs_compared: int
     pairs_near: int
     pairs_listed: int
+    pairs_across_labels: int | None = None
     episodes_with_partner: int
     median_nearest_nrmse: float | None
     saturated: bool
@@ -786,7 +795,14 @@ class DatasetWarning(BaseModel):
         follows, and the episodes on each side as runs of consecutive numbers.
         `episode_count_mismatch`: a source declares an episode count
         that disagrees with its episode metadata or its data;
-        the message gives the counts.
+        the message gives the declared, indexed and found counts
+        and up to 3 episodes found in the data with no index entry.
+        It makes the inventory incomplete when the index and the data disagree.
+        `camera_name_mismatch`: the source declares video cameras
+        its episode index has no columns for or, for a per-episode video layout,
+        has no video folder for; they were not graded as video,
+        and the message names them, and the cameras the index or folders name
+        that the source does not declare.
         `low_bitrate`, `high_bitrate`: video files whose bitrate is far below
         or far above the median of the same camera's other files;
         the message names each camera, file and bitrate, up to 10 files.
@@ -796,6 +812,21 @@ class DatasetWarning(BaseModel):
         the message names each camera, file and transfer, up to 10 files.
         `interlaced`: video files whose first frame is interlaced;
         the message names each camera and file, up to 10 files.
+        `duplicate_channel_label`: a feature declares the same name for several
+        of its members; each was graded separately under `feature[index]`
+        and no meaning was inferred from the name;
+        the message names the feature, the name and the indices.
+        `identical_motion_across_labels`: episodes recorded under different labels
+        or task instructions hold identical numeric payloads, so none of them
+        is a duplicate of another;
+        the message names the streams and counts the largest group's episodes
+        per label, up to 10 labels, and says camera footage was not compared.
+        `task_label_not_assessed`: some episodes carry a task instruction
+        and no check compares it with what the episode records;
+        the message counts those episodes.
+        `channel_count_undeclared`: a series feature declares a shape with no fixed
+        width, such as `[-1]`, and no channel names, so its channel count is unknown;
+        it was not graded, and the message names the source and the feature.
     message : str
         The warning, stated for a reader.
     """
@@ -807,11 +838,16 @@ class DatasetWarning(BaseModel):
         "camera_swap",
         "camera_viewpoint_change",
         "episode_count_mismatch",
+        "camera_name_mismatch",
         "low_bitrate",
         "high_bitrate",
         "rotation",
         "hdr_transfer",
         "interlaced",
+        "duplicate_channel_label",
+        "identical_motion_across_labels",
+        "task_label_not_assessed",
+        "channel_count_undeclared",
     ]
     message: str
 

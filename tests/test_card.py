@@ -5,7 +5,8 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import cast
 
 # External
 import pytest
@@ -14,6 +15,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.models.coverage import Coverage, CoverageRow
+from kalanos.analysis.models.discovery import SkippedSource, SkipReason
 from kalanos.analysis.models.eligibility import (
     Consequence,
     EligibilityCounts,
@@ -26,7 +28,9 @@ from kalanos.analysis.models.eligibility import (
     SufficiencyStatus,
 )
 from kalanos.analysis.models.metrics import Level
+from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
+from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
 from kalanos.analysis.models.scoring import MetricRollup
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.card.sections import _under_root
@@ -38,7 +42,12 @@ from kalanos.analysis.reporting.families import (
 from kalanos.api import grade
 
 # Local
-from helpers import CSV_FIXTURE, FIXTURES_DIR, LEROBOT_FIXTURE
+from helpers import (
+    CSV_FIXTURE,
+    FIXTURES_DIR,
+    LEROBOT_FIXTURE,
+    UNREADABLE_V3_PARQUETS,
+)
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -89,6 +98,27 @@ def _row(text: str, label: str) -> str:
         if parts and parts[0] == label:
             return parts[1] if len(parts) > 1 else ""
     raise AssertionError(f"no {label!r} row")
+
+
+def _with_refused_files(report: Report) -> Report:
+    """A copy of `report` with two unreadable parquets and four hidden entries."""
+
+    root = UPath("/datasets/eval_act-trajectory-pickplace_v1_00")
+    unresolved = [
+        UnresolvedSource(
+            path=root / relative,
+            schema_so_far=SourceSchema(),
+            reason="invalid Parquet footer",
+        )
+        for relative in UNREADABLE_V3_PARQUETS
+    ]
+    hidden = [
+        SkippedSource(path=root / f".cache-{n}", reason=SkipReason.HIDDEN)
+        for n in range(4)
+    ]
+    return report.model_copy(
+        update={"root": root, "unresolved": unresolved, "skipped": hidden}
+    )
 
 
 def _without_tails(report: Report) -> Report:
@@ -364,6 +394,13 @@ def test_a_path_is_shown_under_the_root(path, root, shown):
     assert _under_root(UPath(path), UPath(root)) == shown
 
 
+def test_under_root_uses_forward_slashes():
+    path = cast(UPath, PureWindowsPath("C:/d/meta/episodes/x.parquet"))
+    root = cast(UPath, PureWindowsPath("C:/d"))
+
+    assert _under_root(path, root) == "meta/episodes/x.parquet"
+
+
 @pytest.mark.parametrize(
     ("counts", "errors", "verdict"),
     [
@@ -606,9 +643,42 @@ def test_no_line_exceeds_the_width(corpus_report, width):
 
 def test_not_analysed_names_skipped_and_unresolved_files(corpus_report):
     rows = _section(render_terminal(corpus_report), "Not analysed")
+    # A row's reason sits beside its path, or on the line after it when stacked.
+    pairs = [
+        row if len(row.split()) > 1 else " ".join(rows[i : i + 2])
+        for i, row in enumerate(rows)
+    ]
 
-    assert any("README.md" in row and "no adapter" in row for row in rows)
-    assert any("video_meta.json" in row and "no schema: " in row for row in rows)
+    assert any(p.split()[0] == "README.md" and "no adapter" in p for p in pairs)
+    assert any(p.split()[0] == "video_meta.json" and "no schema: " in p for p in pairs)
+
+
+def test_not_analysed_shows_long_paths_in_full_at_80_columns(csv_report):
+    rows = _section(
+        render_terminal(_with_refused_files(csv_report), width=80), "Not analysed"
+    )
+
+    for relative in UNREADABLE_V3_PARQUETS:
+        assert any(
+            relative in row and "no schema: invalid Parquet footer" in row
+            for row in rows
+        )
+    assert "hidden" in rows[2]
+    assert rows[3].strip() == "+ 3 more in report"
+
+
+def test_not_analysed_stacks_the_reason_when_a_row_does_not_fit(csv_report):
+    rows = _section(
+        render_terminal(_with_refused_files(csv_report), width=60), "Not analysed"
+    )
+
+    assert [row.strip() for row in rows[:4]] == [
+        UNREADABLE_V3_PARQUETS[0],
+        "no schema: invalid Parquet footer",
+        UNREADABLE_V3_PARQUETS[1],
+        "no schema: invalid Parquet footer",
+    ]
+    assert rows[1].startswith("    no schema")
 
 
 def test_the_footer_points_at_the_report_only_when_one_was_written(csv_report):
@@ -654,7 +724,8 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
     """Verify a declared count that disagrees renders as its own coverage row."""
 
     message = (
-        "ds: declares 0 episodes; its episode metadata lists 8 and its data holds 8"
+        "ds: Inventory mismatch: 0 declared, 1 indexed, 2 found in frame data."
+        " Episode 1 has 823 rows but no index entry."
     )
     warned = csv_report.model_copy(
         update={
@@ -673,6 +744,139 @@ def test_an_episode_count_warning_gets_an_episode_count_row(csv_report):
         if row.strip().startswith("episode count")
     ] == [message]
     assert not any(row.strip().startswith("episode count") for row in unwarned)
+
+
+def test_a_camera_name_warning_gets_a_camera_names_row(csv_report):
+    """Verify declared cameras the index does not name render as their own row."""
+
+    message = (
+        "ds: info.json declares cameras the episode index has no columns for:"
+        " observation.images.top; the episode index names cameras info.json does"
+        " not declare: observation.images.camera1. Neither set was graded as"
+        " video, and no camera was matched to another."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="camera_name_mismatch", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=300), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=300), "Coverage")
+
+    assert [
+        row.strip().removeprefix("camera names").strip()
+        for row in rows
+        if row.strip().startswith("camera names")
+    ] == [message]
+    assert not any(row.strip().startswith("camera names") for row in unwarned)
+
+
+def test_an_inventory_whose_index_and_data_disagree_says_counts_disagree(csv_report):
+    """Verify the inventory row names the cause only when the inventory notes it."""
+
+    incomplete = csv_report.model_copy(
+        update={
+            "coverage": Coverage(inventory_complete=False),
+            "dataset_warnings": [
+                DatasetWarning(code="episode_count_mismatch", message="ds: counts")
+            ],
+        }
+    )
+    noted = incomplete.model_copy(
+        update={
+            "inventory": Inventory(
+                complete=False, notes=[f"ds: {INDEX_DATA_DISAGREE_NOTE}"]
+            )
+        }
+    )
+
+    plain = _row(render_terminal(incomplete, width=200), "inventory")
+    flagged = _row(render_terminal(noted, width=200), "inventory")
+
+    assert not plain.endswith("episode counts disagree")
+    assert flagged.startswith(plain)
+    assert flagged.endswith("episode counts disagree")
+
+
+def test_a_duplicate_label_warning_gets_a_channel_labels_row(csv_report):
+    """Verify a name a feature repeats renders as its own coverage row."""
+
+    message = (
+        'observation.state uses "gripper" at indices 6 and 7. '
+        "Both were checked separately; their meanings were not inferred."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="duplicate_channel_label", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("channel labels").strip()
+        for row in rows
+        if row.strip().startswith("channel labels")
+    ] == [message]
+    assert not any(row.strip().startswith("channel labels") for row in unwarned)
+
+
+def test_an_undeclared_channel_count_warning_gets_a_channel_count_row(csv_report):
+    """Verify a feature of unknown width renders as its own coverage row."""
+
+    message = (
+        "/data/ds: states declares no fixed width and no channel names; "
+        "it was not graded."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="channel_count_undeclared", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("channel count").strip()
+        for row in rows
+        if row.strip().startswith("channel count")
+    ] == [message]
+    assert not any(row.strip().startswith("channel count") for row in unwarned)
+
+
+def test_an_identical_motion_warning_gets_an_identical_motion_row(csv_report):
+    """Verify identical motion across labels renders as its own coverage row."""
+
+    message = (
+        "6 episodes share identical observation.state sequences:"
+        " 3 blue, 2 green, 1 red. Camera footage was not compared."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="identical_motion_across_labels", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("identical motion").strip()
+        for row in rows
+        if row.strip().startswith("identical motion")
+    ] == [message]
+    assert not any(row.strip().startswith("identical motion") for row in unwarned)
 
 
 def test_a_camera_swap_warning_gets_a_camera_swap_row(csv_report):
@@ -736,3 +940,27 @@ def test_a_container_hint_warning_gets_a_row_of_its_kind(csv_report):
         if row.strip().startswith("rotation")
     ] == [message]
     assert not any(row.strip().startswith("rotation") for row in unwarned)
+
+
+def test_a_task_label_warning_gets_a_task_labels_row(csv_report):
+    message = (
+        "Task-label correctness not assessed: no check compares the task labels"
+        " of 2 of 4 episodes with what they record."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="task_label_not_assessed", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("task labels").strip()
+        for row in rows
+        if row.strip().startswith("task labels")
+    ] == [message]
+    assert not any(row.strip().startswith("task labels") for row in unwarned)

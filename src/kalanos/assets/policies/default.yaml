@@ -440,6 +440,46 @@ metrics:
   motion.energy_proxy:
     report_only: true
 
+  # Report-only by design: an idle stretch can be an intentional hold,
+  # so it is shown for inspection and never graded.
+  motion.idle_lead_s:
+    report_only: true
+
+  motion.longest_mid_pause_s:
+    report_only: true
+
+  motion.idle_tail_s:
+    report_only: true
+
+  motion.suggested_inspection_range_s:
+    report_only: true
+
+  motion.end_motion_ratio:
+    report_only: true
+
+  motion.robot_idle_s:
+    report_only: true
+
+  motion.arm_idle_s:
+    report_only: true
+
+  # Report-only by design: a retry or an empty close is something to inspect, not a defect,
+  # and the thresholds are uncalibrated candidates.
+  motion.gripper_transitions:
+    report_only: true
+
+  motion.gripper_transitions_per_s:
+    report_only: true
+
+  motion.grasp_attempts:
+    report_only: true
+
+  motion.regrasp_candidates:
+    report_only: true
+
+  motion.suspected_empty_grasps:
+    report_only: true
+
   # A data file that lacks a declared feature, or stores it as another kind of value,
   # breaks a declared invariant with direct evidence, so it blocks through the contract route.
   # The count is a whole number, so any good bound below 1 grades it the same.
@@ -472,9 +512,40 @@ metrics:
         good: 0.5
         bad: 1
 
+  # Metadata rows that share an episode index leave a trainer unable to tell their
+  # recordings apart, so they block through the contract route. Weight 0.
+  schema.episode_index_repeated:
+    weight: 0
+    route: contract
+    thresholds:
+      default:
+        good: 0.5
+        bad: 1
+
+  # A declared camera the episode index has no columns for, or that has no folder under
+  # videos/, has no video file a trainer can find, so it blocks through the contract
+  # route. Weight 0.
+  schema.camera_not_indexed_count:
+    weight: 0
+    route: contract
+    thresholds:
+      default:
+        good: 0.5
+        bad: 1
+
   # An episode index range that disagrees with the data's `index` column contradicts
   # the data with direct evidence, so it blocks through the contract route. Weight 0.
   schema.index_range_mismatch_count:
+    weight: 0
+    route: contract
+    thresholds:
+      default:
+        good: 0.5
+        bad: 1
+
+  # A frame whose feature holds another number of values than its declared shape
+  # can't be read as channels, so it blocks through the contract route. Weight 0.
+  schema.element_count_mismatch_count:
     weight: 0
     route: contract
     thresholds:
@@ -493,6 +564,10 @@ metrics:
   annotation.task_instruction_missing:
     weight: 5
     core: true
+    report_only: true
+
+  # A dataset step sends an episode to review when its last row has next.done=false and another episode ends with next.done=true; the metric itself only reports.
+  annotation.episode_end_not_done:
     report_only: true
 
 # Weights are relative and renormalise over what graded: 1 is supporting evidence, 3 a standard core check, 5 or 6 a defect that directly corrupts training.
