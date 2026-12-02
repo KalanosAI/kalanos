@@ -824,6 +824,9 @@ class DatasetWarning(BaseModel):
         `task_label_not_assessed`: some episodes carry a task instruction
         and no check compares it with what the episode records;
         the message counts those episodes.
+        `channel_count_undeclared`: a series feature declares a shape with no fixed
+        width, such as `[-1]`, and no channel names, so its channel count is unknown;
+        it was not graded, and the message names the source and the feature.
     message : str
         The warning, stated for a reader.
     """
@@ -844,6 +847,7 @@ class DatasetWarning(BaseModel):
         "duplicate_channel_label",
         "identical_motion_across_labels",
         "task_label_not_assessed",
+        "channel_count_undeclared",
     ]
     message: str
 

@@ -10,7 +10,7 @@ import logging
 import math
 import string
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, Literal
 
@@ -152,10 +152,15 @@ class FeaturePlan:
         and its channels.
     video : dict[str, tuple[str, MappingSource | None]]
         Each video feature key, mapped to its taxonomy type and how that was decided.
+    unsized : list[str]
+        The series feature keys whose shape declares no fixed width and that
+        declare no channel names, in declaration order. They are left out of `series`,
+        since their channel count is unknown.
     """
 
     series: dict[str, tuple[str, MappingSource | None, list[Channel]]]
     video: dict[str, tuple[str, MappingSource | None]]
+    unsized: list[str] = field(default_factory=list)
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -570,11 +575,15 @@ def channels_for(
         as that member's declared name. A scalar feature yields
         exactly one channel, named after the feature itself.
         Each carries the feature's declared `dtype`, `None` when it declares none.
+        A shape whose values multiply to zero or less, such as `[-1]`, takes
+        its width from `names`, and yields no channels when it declares none.
     """
 
     names: list[str] = declared_names(spec)
     shape = _declared_shape(spec)
     width = math.prod(shape) if shape else 1
+    if width <= 0:
+        width = len(names)
 
     if width == 1:
         channel_names = [feature]
@@ -637,20 +646,26 @@ def feature_plan(info: dict[str, Any], dictionary: Dictionary) -> FeaturePlan:
     Returns
     -------
     FeaturePlan
-        The series and video feature plans.
+        The series and video feature plans, and the series features set aside
+        because they yield no channels.
     """
 
     features = info.get("features", {})
     videos = video_keys(info)
-    series_keys = [
-        key for key in features if key not in INDEX_COLUMNS and key not in videos
-    ]
+    series: dict[str, tuple[str, MappingSource | None, list[Channel]]] = {}
+    unsized: list[str] = []
+    for key in features:
+        if key in INDEX_COLUMNS or key in videos:
+            continue
+        resolved = taxonomy_and_channels(key, features[key], dictionary)
+        if resolved[2]:
+            series[key] = resolved
+        else:
+            unsized.append(key)
     return FeaturePlan(
-        series={
-            key: taxonomy_and_channels(key, features[key], dictionary)
-            for key in series_keys
-        },
+        series=series,
         video={key: resolve_taxonomy(key, features[key], dictionary) for key in videos},
+        unsized=unsized,
     )
 
 

@@ -679,6 +679,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     schema_check=None,
                     layout_check=missing_layout,
                     camera_index_check=camera_check,
+                    unsized_features=plan.unsized,
                 )
                 continue
 
@@ -832,6 +833,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 stats_check=stats_check,
                 element_count_check=element_count_check,
                 done_flag_check=done_flag_check,
+                unsized_features=plan.unsized,
             )
 
         if sample is not None:
@@ -877,4 +879,5 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     holding_paths=sorted(set(held[idx]), key=str),
                     found_rows=held_rows.get(idx),
                 ),
+                unsized_features=plan.unsized,
             )

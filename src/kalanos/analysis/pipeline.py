@@ -281,6 +281,29 @@ def _duplicate_label_message(feature: str, label: str, indices: Sequence[int]) -
     )
 
 
+def _unsized_feature_message(path: UPath, feature: str) -> str:
+    """State a `channel_count_undeclared` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source that declares the feature.
+    feature : str
+        The feature, declared with no fixed width and no channel names.
+
+    Returns
+    -------
+    str
+        For example: `<path>: states declares no fixed width and no channel names;
+        it was not graded.`
+    """
+
+    return (
+        f"{path}: {feature} declares no fixed width and no channel names; "
+        "it was not graded."
+    )
+
+
 def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     """State a `camera_name_mismatch` warning for a reader.
 
@@ -627,6 +650,8 @@ def run(
         # Every episode with an index row carries the same camera check,
         # so the first one found is kept.
         camera_check: CameraIndexCheck | None = None
+        # Kept as dict keys, so each feature is named once and in order.
+        unsized: dict[str, None] = {}
         reader: Iterator[Episode] | None = None
         with use_tier(tier):
             try:
@@ -664,6 +689,7 @@ def run(
                         data_only.append((episode.id, check.found_rows))
                 if camera_check is None:
                     camera_check = episode.camera_index_check
+                unsized.update(dict.fromkeys(episode.unsized_features))
                 # Later stages key on the id, so a second episode with it is
                 # dropped and recorded.
                 if episode.id in graded_ids:
@@ -761,6 +787,13 @@ def run(
                     message=_camera_mismatch_message(candidate.path, camera_check),
                 )
             )
+        dataset_warnings.extend(
+            DatasetWarning(
+                code="channel_count_undeclared",
+                message=_unsized_feature_message(candidate.path, feature),
+            )
+            for feature in unsized
+        )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
         # A declared total that disagrees alone is a stale count, worth a warning;

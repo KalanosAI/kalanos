@@ -321,7 +321,8 @@ def _camera_folders(path: UPath, info: dict[str, Any]) -> set[str] | None:
     set[str] or None
         The `video_key` of every non-hidden mp4 whose path matches `video_path`.
         `None` when `info.json` names no `video_path`, when its folder does not exist,
-        or when the template's first segment is a field, so it names no video folder.
+        when the template's first segment is a field, so it names no video folder,
+        or when the template has no `video_key`, so no folder names a camera.
     """
 
     template = info.get("video_path")
@@ -331,6 +332,8 @@ def _camera_folders(path: UPath, info: dict[str, Any]) -> set[str] | None:
     if root == path or not root.is_dir():
         return None
     pattern = _template_pattern(template)
+    if "video_key" not in pattern.groupindex:
+        return None
     folders = set()
     for file in root.rglob("*.mp4"):
         if any(part.startswith(".") for part in file.relative_to(root).parts):
@@ -626,6 +629,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                             holding_paths=[],
                         ),
                         camera_index_check=camera_check,
+                        unsized_features=plan.unsized,
                     )
                     if prefetcher is not None:
                         prefetcher.release(video_paths[position])
@@ -778,6 +782,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     ),
                     # An episode found only in the data has no index row to compare.
                     camera_index_check=None if pointed is None else camera_check,
+                    unsized_features=plan.unsized,
                 )
                 if prefetcher is not None:
                     # The pipeline grades an episode before asking for the next,
