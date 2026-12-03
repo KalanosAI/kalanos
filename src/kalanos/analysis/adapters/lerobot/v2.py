@@ -79,6 +79,7 @@ from kalanos.analysis.models.domain import (
     Stream,
     TimestampDtype,
 )
+from kalanos.analysis.models.selection import EpisodeSelection
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀▀░█░█░█▀▄░█▀█░▀█▀░▀█▀░█▀█░█▀█
@@ -481,7 +482,12 @@ class LeRobotV2Adapter(LeRobotAdapter):
 
         return describe_from_info(self.name, path, read_info(path))
 
-    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
+    def episodes(
+        self,
+        path: UPath,
+        sample: int | None = None,
+        select: EpisodeSelection | None = None,
+    ) -> Iterator[Episode]:
         """Yield one Episode per episode `meta/episodes.jsonl` lists or the data holds.
 
         The episodes read are the union of the `episode_index` values listed in
@@ -494,6 +500,9 @@ class LeRobotV2Adapter(LeRobotAdapter):
             The dataset root.
         sample : int or None
             When given, stop after this many episodes.
+        select : EpisodeSelection or None
+            When given, only the episodes whose index it holds are read,
+            before `sample` applies; no other episode's files are opened.
 
         Yields
         ------
@@ -564,6 +573,9 @@ class LeRobotV2Adapter(LeRobotAdapter):
         }
 
         order = sorted(indexed | found.keys())
+        # Before `video_paths` is built from `order`, so no unselected mp4 is fetched.
+        if select is not None:
+            order = [index for index in order if index in select]
         if sample is not None:
             order = order[:sample]
 

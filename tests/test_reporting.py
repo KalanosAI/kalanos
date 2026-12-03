@@ -64,6 +64,7 @@ from kalanos.analysis.models.scoring import (
     ScoreResult,
     Severity,
 )
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting import assemble
 from kalanos.analysis.reporting.assemble import (
     _CORRUPT_RUNS_SHOWN,
@@ -98,13 +99,14 @@ from kalanos.analysis.scoring.score import (
     score_episode,
     score_metrics,
 )
-from kalanos.api import grade
+from kalanos.api import _grade, grade
 from kalanos.assets.dictionary import load_default_dictionary
 from kalanos.assets.policy import load_default_policy
 
 # Local
 from helpers import (
     FIXTURES_DIR,
+    LEROBOT_FIXTURE,
     DisclosureStateCollector,
     ScoreAttributeCollector,
     all_noise,
@@ -2117,3 +2119,16 @@ def test_metric_text_shows_reason_and_window():
         update={"evidence": {"window_s": [1700000002.5, 1700000009.0]}}
     )
     assert _metric_text(epoch) == "7 s (1700000002.5-1700000009 s)"
+
+
+def test_the_html_report_says_which_episodes_a_selected_run_graded():
+    """Verify the HTML coverage lines carry the selection, graded out of declared."""
+
+    report = _grade(
+        LEROBOT_FIXTURE, episodes=EpisodeSelection.parse("1:3"), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    html = render_html(report)
+
+    assert "Graded a selection, 1:3: 1 of 2 episodes. Not found: 2:3." in html

@@ -80,6 +80,7 @@ from kalanos.analysis.models.domain import (
     Stream,
     TimestampDtype,
 )
+from kalanos.analysis.models.selection import EpisodeSelection
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀▀░█░█░█▀▄░█▀█░▀█▀░▀█▀░█▀█░█▀█
@@ -455,7 +456,12 @@ class LeRobotV3Adapter(LeRobotAdapter):
 
         return describe_from_info(self.name, path, read_info(path))
 
-    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
+    def episodes(
+        self,
+        path: UPath,
+        sample: int | None = None,
+        select: EpisodeSelection | None = None,
+    ) -> Iterator[Episode]:
         """Yield one Episode per row of the episode index, then the data-only ones.
 
         Parameters
@@ -466,6 +472,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
             When given, stop after this many episodes.
             A sampled read yields no data-only episode,
             since it cannot see the whole inventory.
+        select : EpisodeSelection or None
+            When given, only the rows whose `episode_index` it holds are read,
+            before `sample` applies. Like a sampled read, a selected one yields
+            no data-only episode, and reads no data file that no selected row names
+            unless a selected episode's rows are missing from the file its row names.
 
         Yields
         ------
@@ -628,7 +639,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 return f"row{row[_INDEX_ROW]:06d}_episode_{row['episode_index']:06d}"
             return f"episode_{row['episode_index']:06d}"
 
+        # Only a read of every row sees the whole inventory.
+        full_read = sample is None and select is None
         row_iter = episode_index.iter_rows(named=True)
+        if select is not None:
+            row_iter = (row for row in row_iter if row["episode_index"] in select)
         if sample is not None:
             row_iter = itertools.islice(row_iter, sample)
 
@@ -713,7 +728,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                             )
                         )
                     cached_path = data_path
-                    if sample is None and data_path not in read_paths:
+                    if full_read and data_path not in read_paths:
                         read_paths.add(data_path)
                         for idx, rows in (
                             cached_frame.group_by("episode_index").len().iter_rows()
@@ -836,7 +851,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 unsized_features=plan.unsized,
             )
 
-        if sample is not None:
+        if not full_read:
             return
         try:
             if located is not None:

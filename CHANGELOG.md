@@ -4,6 +4,12 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [Unreleased]
+
+### Added
+
+- `kalanos grade --episodes` grades only the LeRobot v2 or v3 episodes whose `episode_index` it lists, as ids and inclusive ranges: `0,5:10`, `100:` to the last episode, `:20` from the first. The card shows a `selection` row with the episodes graded out of those declared, and the report records it as `inventory.selection` and, per source, `datasets[].selection` (report schema 8.4.0). A listed id the dataset lacks is named, counts as unknown and leaves the inventory incomplete, so the default `--fail-on` exits 1. A selection raises no `episode_count_mismatch`. Unselected episodes are not downloaded: their files for LeRobot v2, their parts of each video for v3. `--max-remote-gb` and `--max-remote-files` are not applied to a selection on either version, since what a LeRobot v3 selection downloads can't be told from its episode index. Read-ahead is off for a selection other than one range of two or more episodes, unless `KALANOS_REMOTE_READAHEAD_BLOCKS` is set. `--episodes` can't be combined with `--publish`, and on any other format it exits 2.
+
 ## [0.10.4] - 2026-12-02
 
 Report schema 8.3.0.

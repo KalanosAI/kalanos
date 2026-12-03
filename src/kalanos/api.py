@@ -38,10 +38,11 @@ from kalanos.analysis.models.provenance import (
     SourceEvidence,
 )
 from kalanos.analysis.models.report import Report
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.stream import StreamedReport
 from kalanos.analysis.source_identity import hash_local_source
 from kalanos.assets.bundle import prepare_configuration
-from kalanos.core.settings import get_settings
+from kalanos.core.settings import Settings, get_settings
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀▀░█░█░█▀▄░█▀█░▀█▀░▀█▀░█▀█░█▀█
@@ -203,6 +204,36 @@ def grade(
     return report
 
 
+def _readahead_blocks(settings: Settings, episodes: EpisodeSelection | None) -> int:
+    """Choose how many blocks each remote video reads ahead.
+
+    Read-ahead fetches the bytes after each read, which pays off when the next
+    episode follows in the same file and is wasted when it is far away.
+
+    Parameters
+    ----------
+    settings : Settings
+        The process settings.
+    episodes : EpisodeSelection or None
+        The episodes graded, `None` for all.
+
+    Returns
+    -------
+    int
+        `settings.remote_readahead_blocks` for a full run, for a selection of one
+        range of two or more episodes, or when `KALANOS_REMOTE_READAHEAD_BLOCKS`
+        is set; 0 for any other selection.
+    """
+
+    if (
+        episodes is None
+        or episodes.contiguous
+        or "remote_readahead_blocks" in settings.model_fields_set
+    ):
+        return settings.remote_readahead_blocks
+    return 0
+
+
 def _grade(
     path: str | os.PathLike[str] | UPath,
     *,
@@ -218,6 +249,7 @@ def _grade(
     bundle: str | os.PathLike[str] | UPath | Bundle | None = None,
     tier: ExecutionTier | None = None,
     hash_source: bool = False,
+    episodes: EpisodeSelection | None = None,
     keep_episodes: bool,
 ) -> Report | StreamedReport:
     """Grade a recording or a folder, as `grade` does, choosing how episodes are held.
@@ -230,6 +262,10 @@ def _grade(
         As `grade` takes them.
     mapping_file, sidecar, bundle, tier, hash_source
         As `grade` takes them.
+    episodes : EpisodeSelection or None
+        Grade only the episodes whose `episode_index` it holds.
+        The remote size limits are then not applied,
+        and read-ahead follows `_readahead_blocks`.
     keep_episodes : bool
         Return a `Report` holding every graded episode.
         Unset, a `StreamedReport` holds them as compressed JSON.
@@ -243,6 +279,8 @@ def _grade(
     ------
     SourceUnavailable, SourceTooLarge, NothingToGrade, AdapterTie
         As `grade` raises them.
+    SelectionUnsupported
+        If `episodes` is given and a source's adapter can't select episodes.
     ValueError, MappingOverrideError, ConfigurationError, MixedWeights
         As `grade` raises them.
     """
@@ -263,7 +301,17 @@ def _grade(
         limits = SourceLimits(
             max_bytes=settings.remote_max_bytes, max_files=settings.remote_max_files
         )
-    enforce_limits(source, limits)
+    # What a LeRobot v3 selection downloads can't be told from its episode index,
+    # and the whole dataset's size would refuse the large datasets a selection
+    # is for. The limits are skipped for every format, so they mean one thing.
+    if episodes is None:
+        enforce_limits(source, limits)
+    elif source.is_remote:
+        logger.info(
+            "grading episodes %s: the remote size limits are not applied "
+            "to a selection",
+            episodes,
+        )
 
     # Grade and benchmark share policy/bundle loading and every mapping input.
     policy, dictionary, config = prepare_configuration(
@@ -280,7 +328,8 @@ def _grade(
         full_frame_scan=full_frame_scan,
         vision_summary_ratio=vision_summary_ratio,
     )
-    enforce_limits(source, config.limits)
+    if episodes is None:
+        enforce_limits(source, config.limits)
     for conflict in config.conflicts:
         logger.info(
             "mapping %s: %s from %s displaced %s",
@@ -320,7 +369,7 @@ def _grade(
     vision = config.vision
     reads = RemoteReads(
         block_bytes=settings.remote_block_bytes,
-        readahead_blocks=settings.remote_readahead_blocks,
+        readahead_blocks=_readahead_blocks(settings, episodes),
         prefetch_bytes=settings.remote_prefetch_bytes,
     )
     try:
@@ -336,6 +385,7 @@ def _grade(
                 vision_samples=vision.sample_frames,
                 full_frame_scan=vision.full_frame_scan,
                 vision=vision,
+                select=episodes,
                 keep_episodes=keep_episodes,
             )
     finally:
@@ -344,7 +394,10 @@ def _grade(
         close_video_files()
     report = result.header if isinstance(result, StreamedReport) else result
     graded = result.blobs if isinstance(result, StreamedReport) else report.episodes
-    if not (graded or report.skipped or report.unresolved):
+    # A source read under a selection that matched nothing still reports
+    # which ids it lacks.
+    selected = any(d.selection is not None for d in report.datasets)
+    if not (graded or report.skipped or report.unresolved or selected):
         raise NothingToGrade(f"{root} contains nothing to grade")
     if hash_source:
         source_after = hash_local_source(root)

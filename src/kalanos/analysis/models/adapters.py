@@ -13,7 +13,7 @@ from collections.abc import Iterator, Sequence
 from typing import Protocol, runtime_checkable
 
 # External
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from upath import UPath
 
 # Internal
@@ -21,11 +21,28 @@ from kalanos.analysis.models.domain import Episode
 from kalanos.analysis.models.errors import KalanosError
 from kalanos.analysis.models.paths import AnyPath
 from kalanos.analysis.models.schema import RefusalCode, SourceSchema, UnresolvedSource
+from kalanos.analysis.models.selection import EpisodeSelection
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
+
+
+class SourceSelection(BaseModel):
+    """What a run limited to some episodes graded from one source.
+
+    Attributes
+    ----------
+    graded : int
+        Episodes the source yielded from the selection.
+    missing : list[str]
+        Selected ids the source does not hold, each as `N` or `A:B`,
+        or an open range `A:` none of whose ids it holds.
+    """
+
+    graded: int
+    missing: list[str] = Field(default_factory=list)
 
 
 class DatasetInfo(BaseModel):
@@ -46,6 +63,9 @@ class DatasetInfo(BaseModel):
     simulator : str or None
         The simulator the dataset card names among its tags, lower-cased;
         `None` when it names none or the dataset has no card.
+    selection : SourceSelection or None
+        What a run limited to some episodes graded from this path;
+        `None` for a run that read every episode.
     """
 
     adapter: str
@@ -54,6 +74,7 @@ class DatasetInfo(BaseModel):
     nominal_rate_hz: float | None = None
     robot_type: str | None = None
     simulator: str | None = None
+    selection: SourceSelection | None = None
 
 
 class AdapterRefusal(Exception):
@@ -206,6 +227,46 @@ class Adapter(Protocol):
         Iterator[Episode]
             The path's episodes. Must be re-iterable: calling `episodes`
             twice yields the same episodes in the same order.
+
+        Notes
+        -----
+        An adapter whose format numbers its episodes may also take a keyword
+        `select: EpisodeSelection | None = None`, which `kalanos grade --episodes`
+        needs. It stays out of this signature so an adapter without it still
+        conforms; the pipeline refuses `--episodes` for such an adapter.
+        Under `select`, yield only the episodes whose `episode_index` it holds,
+        and end each one's id in that index, as `episode_000005` does:
+        the pipeline reads the trailing digits to name the selected ids not found.
+        """
+
+        ...
+
+
+class SelectingAdapter(Adapter, Protocol):
+    """An adapter whose `episodes` takes the optional `select` keyword."""
+
+    def episodes(
+        self,
+        path: UPath,
+        sample: int | None = None,
+        select: EpisodeSelection | None = None,
+    ) -> Iterator[Episode]:
+        """Yield the path's episodes, lazily, only the selected ones under `select`.
+
+        Parameters
+        ----------
+        path : UPath
+            The path to read.
+        sample : int or None
+            When given, stop after this many episodes.
+        select : EpisodeSelection or None
+            When given, yield only the episodes whose `episode_index` it holds,
+            each with an id ending in that index.
+
+        Returns
+        -------
+        Iterator[Episode]
+            The path's selected episodes.
         """
 
         ...
