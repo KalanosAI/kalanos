@@ -13,7 +13,7 @@ This table describes implemented and tested scope, not a promise of detector acc
 | Dimensionless motion | Validated continuous/angle position | Finite contiguous regular segments; explicit angle period; limit evidence | Time/amplitude scaling, quiet hold, invalid samples, local limit support |
 | Visual audit | LeRobot `VideoPayload`, including shared file segments; compatible custom bounded payloads | Optional PyAV; sample and decoder budgets distinct; no eager fallback | Real encoded shared-file segment, budget/pixel limits, missing decoder, partial failure, static scene |
 | Training windows | Eager numeric/Boolean modalities; bounded decoded video evidence | Declared grid, pairing, no interpolation/padding; missing media evidence unknown | Boundaries, null context, budgets, required decoded frames, sufficiency |
-| Cohort analysis | Explicit compatible task/robot cohorts on one source grid | Fixed normalization/binning, finite-row disclosure, comparison budgets | Duplicates, dimensionality, raw/pass split, corruption, reviewed phases, session uncertainty |
+| Cohort analysis | Explicit compatible task/robot cohorts on one source grid | Fixed normalization/binning, finite-row disclosure, comparison budgets | Duplicates, dimensionality, raw/pass split, corruption, reviewed phases, session uncertainty, peer outlier rank, bound extension, action divergence |
 | Validation summary | Externally labelled episode/session outcomes | Draft only, no accepted manifest or independence inference | Duplicate/split leakage, review versus blocking counts |
 
 All new diagnostics are optional. Default measurements are report-only. Explicit policy thresholds may request review; these diagnostics cannot automatically block. Existing calibrated core metrics keep their established behavior.
@@ -174,6 +174,47 @@ Measurements include fixed-bin occupancy/entropy, constant features, effective d
 Raw finite and passing-only summaries remain separate. Nonfinite rows are excluded and counted; affected trajectories are excluded from interpolation-based similarity. Phase fractions require reviewed, nonoverlapping source-row labels; unlabelled samples remain counted. Low velocity does not imply contact.
 
 At least three explicitly declared independent sessions enable a reproducible session-mean percentile bootstrap with recorded seed/resamples. Otherwise uncertainty is unavailable. These approximate descriptive intervals do not prove independence or validate detector false-positive rates. Pair-comparison budgets record the unexamined pair count and partial result status.
+
+`peer_comparison` compares each episode with the rest of its cohort, in three measures:
+
+- `outlier_rank`, out of `cohort_size`: 1 is the largest `robust_mean_distance`, in `MAD` (median absolute deviations of the episode means from the cohort median), with ties ordered by episode id. When no feature varies across the cohort, no episode is ranked and the distance gives the reason.
+- `normalization_dimensions_affected`, in `dimensions`: the features and actions whose cohort-wide minimum or maximum, in native units, this episode alone sets. Each listed dimension names the channel, the side, the episode's value and the bound the other episodes reach. A tie with another episode extends nothing.
+- `action_divergence`, in `range fraction` (fractions of each declared `lower`/`upper` range): for each of an episode's rows, the root mean square difference between its actions and the mean action of the `divergence_neighbors` nearest rows of other episodes by normalized features, averaged over the episode. Among equally near rows, the lower episode id and source row come first, so the order of `episode_ids` changes no value. Its `window` is the longest run of the episode's rows above the 95th percentile of every row's divergence in the cohort, as `start_s`, `end_s` and `source_rows`.
+
+Four `CohortSpec` fields drive it:
+
+| Field | Default | What it sets |
+|---|---|---|
+| `actions` | none | Action channels, as `CohortFeature` entries. They may sit in another stream than `features`, but must share its source rows and relative times, or the cohort is unavailable. Without them, `action_divergence` is unavailable: `cohort declares no action features`. |
+| `min_peer_episodes` | 5 | The fewest episodes with a finite feature row for peer comparison and `cohort_outliers` distances. Below it, `peer_comparison` is unavailable with the count in its reason. A value set above the listed episodes is rejected. |
+| `divergence_rows` | 256 | The most rows, evenly strided, each episode contributes to action divergence. |
+| `divergence_neighbors` | 5 | The nearest peer rows each row's action is compared with. |
+
+`divergence_neighbors` and the 95th-percentile window are uncalibrated candidates. A cohort whose episodes declare no task cannot be checked for a task mismatch. A measure that cannot run gives a reason in place of its value, never 0. The results are report-only: an unusual episode, such as one that reaches an alternate goal, is something to inspect, not a defect, and its decision, the score and readiness do not change.
+
+The cohort below covers five episodes of `lerobot/svla_so101_pickplace` (revision `f641879e`), graded from a folder named `svla_so101_pickplace`. Its adapter puts joints 0-4 and the gripper in separate streams, so it compares the joints alone. Each `lower`/`upper` is the channel's minimum and maximum in the dataset's `meta/stats.json`, and each `unit` must equal the unit the channel's binding validates for `cohort`, since the dataset declares none.
+
+```yaml
+diagnostics:
+  cohorts:
+    - id: pickplace
+      episode_ids:
+        - svla_so101_pickplace::episode_000000
+        - svla_so101_pickplace::episode_000001
+        - svla_so101_pickplace::episode_000002
+        - svla_so101_pickplace::episode_000003
+        - svla_so101_pickplace::episode_000004
+      robot_configuration: SO-101 follower
+      task: pink lego brick into the transparent box
+      evidence: one dataset revision, one task
+      similarity_rmse: 0.02
+      features:
+        - {channel: {feature: observation.state, index: 0}, unit: percent, lower: -92.65, upper: 88.10}
+        # ... indices 1-4
+      actions:
+        - {channel: {feature: action, index: 0}, unit: percent, lower: -93.46, upper: 88.01}
+        # ... indices 1-4
+```
 
 This is a purpose-built cohort runner; general third-party dataset-metric plugin execution is not introduced. The legacy `behavioral_diversity` requirement is not silently interpreted as satisfied by descriptive cohort statistics. There is no universal sufficient-diversity threshold.
 

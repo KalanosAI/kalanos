@@ -1,8 +1,20 @@
 # Report schema
 
-This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition and the 8.3.0 additions below.
+This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions and the 8.4.0 additions below.
 
 Report loading rejects duplicate episode IDs and reconciles each status count against episode decisions, adding identified failures and unresolved inventory to unknown. A published eligible share must match those counts; an omitted share remains readable. Diagnostic window counts also reconcile with the recorded window statuses and explicit unexamined-budget unknowns. Valid report shapes are unchanged; contradictory summaries are rejected rather than silently repaired.
+
+## Added in 8.4.0
+
+| Field | Type | What it is |
+|---|---|---|
+| `CohortSpec.actions` | `list[CohortFeature]` | Action channels compared between peers. They share the features' source rows and relative times. Defaults to none. |
+| `CohortSpec.min_peer_episodes` | `int` | The fewest episodes with a finite row for peer comparison and for `cohort_outliers` distances, which used a fixed 5. Defaults to 5, at least 3. |
+| `CohortSpec.divergence_rows` | `int` | The most evenly strided rows per episode in action divergence. Defaults to 256, from 8 to 4096. |
+| `CohortSpec.divergence_neighbors` | `int` | The nearest peer rows each row's action is compared with. Defaults to 5, from 1 to 50. |
+| `DiagnosticResult.measurements["peer_comparison"]` on a `cohort` result | object | `availability` (`computed` or `unavailable`), `reason`, `cohort_size`, and `episodes`, most unusual first, each with `episode_id`, `outlier_rank`, `robust_mean_distance` (`MAD`), `normalization_dimensions_affected` (`dimensions`, listing each extended `channel`, `side`, `value`, `peers_bound` and `unit`) and `action_divergence` (`range fraction`, with its `window`). Each value is `null` with a `reason` when it cannot be computed. Report-only. |
+
+An 8.3.0 report loads unchanged: its cohort specifications take the defaults, and its cohort results have no `peer_comparison`. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 

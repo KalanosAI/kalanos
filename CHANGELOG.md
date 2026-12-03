@@ -4,6 +4,12 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [Unreleased]
+
+### Added
+
+- A cohort declared under `diagnostics.cohorts` now compares each episode with its same-task peers in `peer_comparison`: an `outlier_rank` out of the cohort size by `robust_mean_distance` in `MAD`, `normalization_dimensions_affected` in `dimensions`, counting the feature and action bounds the episode alone extends, and `action_divergence` in `range fraction`, how far its actions differ from those of the nearest peer rows at similar states, with the time window to inspect. Actions are declared in the new `actions` field and must share the features' source rows and times. A cohort below `min_peer_episodes` (5) episodes with finite rows gets `peer_comparison` unavailable with the count, and a cohort with no actions gets `action_divergence` unavailable with `cohort declares no action features`, never 0. The neighbour count (`divergence_neighbors`, 5) and the 95th-percentile window are uncalibrated candidates. The HTML diagnostics section shows a peer table per cohort. None of it changes a score, readiness or an episode decision, or trims anything. The new fields change the plan identity, so `kalanos compare` rejects an earlier cohort report against a new one as a changed plan (report schema 8.4.0).
+
 ## [0.10.4] - 2026-12-02
 
 Report schema 8.3.0.
