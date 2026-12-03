@@ -65,6 +65,12 @@ class Adapter(Protocol):
 
 `episodes` yields rather than returns, because a dataset can be larger than memory and `--sample` has to be able to stop early.
 
+### Grading a selection of episodes
+
+`kalanos grade --episodes` needs an optional `select` keyword on `episodes`: `episodes(path, sample=None, select=None)`. It is not part of the protocol, so an adapter without it still conforms, and `--episodes` on a path it reads exits 2 naming the adapter.
+
+Under `select`, an `EpisodeSelection`, yield only the episodes whose `episode_index` it holds, and skip reading the others' files. Each yielded id ends in its `episode_index` (`episode_000005`), since the run names the selected ids it never saw from those trailing digits.
+
 ## Confidence
 
 Every adapter bids on a path and the highest bid wins. A tie is an error naming the tied adapters and the path, because reading a dataset with the wrong reader produces a report that is wrong in a way nothing downstream can detect.

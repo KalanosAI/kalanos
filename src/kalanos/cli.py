@@ -44,6 +44,7 @@ from kalanos.analysis.models.legacy import LegacyReport, load_any
 from kalanos.analysis.models.metrics import Family
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.analysis.models.report import Report
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.families import (
     family_scores,
@@ -196,7 +197,8 @@ def grade(
             "--max-remote-gb",
             help=(
                 "Refuse a remote dataset larger than this. "
-                "Defaults to KALANOS_REMOTE_MAX_BYTES (20 GB)."
+                "Defaults to KALANOS_REMOTE_MAX_BYTES (20 GB). "
+                "Not applied with --episodes."
             ),
         ),
     ] = None,
@@ -206,7 +208,8 @@ def grade(
             "--max-remote-files",
             help=(
                 "Refuse a remote dataset with more files than this. "
-                "Defaults to KALANOS_REMOTE_MAX_FILES (10,000)."
+                "Defaults to KALANOS_REMOTE_MAX_FILES (10,000). "
+                "Not applied with --episodes."
             ),
         ),
     ] = None,
@@ -307,6 +310,16 @@ def grade(
             help="Hash local source bytes before and after analysis for comparison.",
         ),
     ] = False,
+    episodes: Annotated[
+        str | None,
+        typer.Option(
+            "--episodes",
+            help=(
+                "Grade only these episode_index values: ids and inclusive ranges, "
+                "e.g. 0,5:10, 100: or :20. LeRobot v2 and v3 only."
+            ),
+        ),
+    ] = None,
     fail_on: Annotated[
         str,
         typer.Option(
@@ -386,9 +399,11 @@ def grade(
     max_remote_gb : float or None
         Refuse a remote dataset whose listed size is over this many gigabytes.
         `None` falls back to `Settings.remote_max_bytes`.
+        Not applied with `episodes`.
     max_remote_files : int or None
         Refuse a remote dataset listing more files than this.
         `None` falls back to `Settings.remote_max_files`.
+        Not applied with `episodes`.
     vision_samples : int or None
         Frames sharpness and exposure sample per camera,
         and 1 s windows the frozen-frame metric reads.
@@ -417,6 +432,9 @@ def grade(
     hash_source : bool
         Hash local source bytes before and after analysis,
         and withhold the report if they changed.
+    episodes : str or None
+        The `episode_index` values to grade, as ids and inclusive ranges
+        (`0,5:10`, `100:`, `:20`). `None` grades every episode.
     fail_on : str
         Comma-separated eligibility statuses that fail the audit.
     publish : bool
@@ -440,12 +458,19 @@ def grade(
         or when writing `report` failed: an unsupported suffix, a missing directory,
         an unwritable path.
         The reason goes to stderr and nothing is written to stdout.
-        Code 2 also when `name` is passed without `publish`,
+        Code 2 also when `episodes` is malformed, combined with `publish`,
+        or names episodes of a source whose adapter can't select them,
+        when `name` is passed without `publish`,
         when `publish` is set and the key, the hub URL or `name` is refused
         before grading, or when publishing the graded report failed.
         Code 1 when the gate in `fail_on` trips.
     """
 
+    # Before anything is read, so a malformed selection never reaches the network.
+    try:
+        selection = EpisodeSelection.parse(episodes) if episodes is not None else None
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="'--episodes'") from exc
     # typer's range is closed; `VisionSpec.summary_ratio` must be above 0.
     if vision_summary_ratio == 0:
         raise typer.BadParameter(
@@ -475,6 +500,9 @@ def grade(
 
     if not publish and name is not None:
         print("kalanos: --name needs --publish", file=sys.stderr)
+        raise typer.Exit(code=2)
+    if publish and selection is not None:
+        print("kalanos: --episodes can't be combined with --publish", file=sys.stderr)
         raise typer.Exit(code=2)
     if compact and report is None and not as_json and not publish:
         print(
@@ -534,6 +562,7 @@ def grade(
                 full_frame_scan=True if full_frame_scan else None,
                 vision_summary_ratio=vision_summary_ratio,
                 hash_source=hash_source,
+                episodes=selection,
                 keep_episodes=report is not None and report.suffix.lower() != ".json",
             )
     except KalanosError as exc:

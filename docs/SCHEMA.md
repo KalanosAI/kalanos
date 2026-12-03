@@ -1,8 +1,21 @@
 # Report schema
 
-This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition and the 8.3.0 additions below.
+This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions and the 8.4.0 additions below.
 
 Report loading rejects duplicate episode IDs and reconciles each status count against episode decisions, adding identified failures and unresolved inventory to unknown. A published eligible share must match those counts; an omitted share remains readable. Diagnostic window counts also reconcile with the recorded window statuses and explicit unexamined-budget unknowns. Valid report shapes are unchanged; contradictory summaries are rejected rather than silently repaired.
+
+## Added in 8.4.0
+
+| Field | Type | What it is |
+|---|---|---|
+| `inventory.selection` | `str` or `null` | The `kalanos grade --episodes` value the run graded, normalised: items sorted and merged, `:10` written `0:10`. `null` for a run over every episode. Under a selection, `inventory.expected` counts the selected episodes graded plus the selected ids not found, and selected ids not found count toward `inventory.unresolved`. |
+| `datasets[].selection` | `SourceSelection` or `null` | What a selected run graded from that source. `null` for a run over every episode. |
+| `SourceSelection.graded` | `int` | Episodes the source yielded from the selection. |
+| `SourceSelection.missing` | `list[str]` | Selected ids the source does not hold, as `N` or `A:B`. An open range `A:` with no episode found in it is listed as `A:`; it adds nothing to `inventory.unresolved` but leaves `inventory.complete` `false`. |
+
+A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
+
+An 8.3.0 report loads unchanged: both fields are `null`.
 
 ## Added in 8.3.0
 

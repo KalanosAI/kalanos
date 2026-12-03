@@ -15,6 +15,7 @@ from pathlib import Path
 # External
 import polars as pl
 import pytest
+from fsspec.implementations.memory import MemoryFileSystem
 from upath import UPath
 
 # Internal
@@ -33,7 +34,9 @@ from kalanos.analysis.models.domain import (
 )
 from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.provenance import ExecutionTier
-from kalanos.api import grade
+from kalanos.analysis.models.report import Report
+from kalanos.analysis.models.selection import EpisodeSelection
+from kalanos.api import _grade, grade
 from kalanos.testing import check_adapter
 
 # Local
@@ -1131,3 +1134,37 @@ def test_a_later_refusal_still_names_the_unreadable_files(tmp_path, monkeypatch)
         "invalid Parquet footer",
     ]
     assert str(entries[1].path) == str(broken)
+
+
+def test_a_selection_yields_only_its_episodes():
+    """Verify `select` reads the selected episode and no other."""
+
+    episodes = list(
+        LeRobotV2Adapter().episodes(
+            LEROBOT_V2_1_FIXTURE, select=EpisodeSelection.parse("1")
+        )
+    )
+
+    assert [e.id for e in episodes] == ["episode_000001"]
+
+
+def test_a_remote_selection_opens_no_file_of_another_episode(monkeypatch, remote_v2_0):
+    """Verify grading episode 1 remotely never opens episode 0's parquet or mp4."""
+
+    opened: list[str] = []
+    original = MemoryFileSystem._open
+
+    def recording(self, path, *args, **kwargs):
+        opened.append(path)
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryFileSystem, "_open", recording)
+
+    report = _grade(
+        remote_v2_0, episodes=EpisodeSelection.parse("1"), keep_episodes=True
+    )
+
+    assert isinstance(report, Report)
+    assert len(report.episodes) == 1
+    assert any("episode_000001" in path for path in opened)
+    assert not any("episode_000000" in path for path in opened)

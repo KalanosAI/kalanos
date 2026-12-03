@@ -224,6 +224,10 @@ class Inventory(BaseModel):
     notes : list[str]
         Anything odd about the accounting, e.g. more episodes loaded than
         declared, or a source whose episode index and data disagree.
+    selection : str or None
+        The `--episodes` text the run graded, normalised (`:10` reads `0:10`);
+        `None` for a run over every episode. Under a selection, `expected` counts
+        the selected episodes graded plus the selected ids not found.
     """
 
     expected: int | None = None
@@ -233,6 +237,7 @@ class Inventory(BaseModel):
     refused_sources: list[str] = Field(default_factory=list)
     complete: bool = True
     notes: list[str] = Field(default_factory=list)
+    selection: str | None = None
 
     @model_validator(mode="after")
     def _gap_means_incomplete(self) -> "Inventory":
