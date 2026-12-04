@@ -31,6 +31,7 @@ from kalanos.analysis.coverage import (
     stream_rows,
 )
 from kalanos.analysis.diagnostics.dataset import CohortInput
+from kalanos.analysis.diagnostics.paired import PairedRollup
 from kalanos.analysis.identities import adapter_versions, detector_versions
 from kalanos.analysis.metrics.registry import (
     run_channel_metrics,
@@ -53,7 +54,12 @@ from kalanos.analysis.models.binding import (
     RequirementsSection,
 )
 from kalanos.analysis.models.coverage import Coverage
-from kalanos.analysis.models.diagnostics import DiagnosticResult, VisionSpec
+from kalanos.analysis.models.diagnostics import (
+    DiagnosticPlan,
+    DiagnosticResult,
+    DiagnosticsReport,
+    VisionSpec,
+)
 from kalanos.analysis.models.dictionary import Dictionary
 from kalanos.analysis.models.discovery import SkippedSource, SourceInfo
 from kalanos.analysis.models.domain import UNMAPPED_TAXONOMY_PREFIX, Episode, Stream
@@ -1010,6 +1016,7 @@ class ReportBuilder:
         diagnostics_plan : DiagnosticPlan or None
             The diagnostics to run. Each episode's run as it is added;
             a cohort keeps only the values it compares of each episode it lists.
+            Paired command tracking runs with or without a plan.
         keep_episodes : bool
             Make `finish` return a `Report` holding every graded episode.
             Unset, each graded episode is held only as compressed JSON,
@@ -1023,7 +1030,9 @@ class ReportBuilder:
         self._vision_samples = vision_samples
         self._full_frame_scan = full_frame_scan
         self._vision = vision
-        self._diagnostics_plan = diagnostics_plan
+        self._planned = diagnostics_plan is not None
+        self._diagnostics_plan = diagnostics_plan or DiagnosticPlan()
+        self._paired_rollup = PairedRollup(policy.diagnostic_reviews)
         self._keep_episodes = keep_episodes
         self._policies: dict[str, Policy] = {}
         # A dict keeps the order each adapter was first seen in.
@@ -1084,32 +1093,29 @@ class ReportBuilder:
             simulated=item.simulated,
         )
         self._findings.extend(episode_findings)
-        results: list[DiagnosticResult] = []
-        if plan is not None:
-            from kalanos.analysis.diagnostics.dataset import stored_cohort_input
-            from kalanos.analysis.diagnostics.runner import diagnose_episode
+        from kalanos.analysis.diagnostics.dataset import stored_cohort_input
+        from kalanos.analysis.diagnostics.runner import diagnose_episode
 
-            # Calibration fixes every id and every consequence but those of findings
-            # a manifest may still promote, which the windows leave pending.
-            own = apply_calibration(episode_findings, self._policies, None, None, None)
-            results = diagnose_episode(
-                item.episode,
-                plan,
-                self._tier,
-                own,
-                item.policy,
-                graded_episode,
-                {f.id for f in own if f.id and may_promote(f, item.policy)},
-            )
-            self._diagnostic_results[item.episode.id] = results
-            # The metadata tier skips every cohort, so it reads no payload for one.
-            for spec in (
-                plan.cohorts if self._tier is not ExecutionTier.METADATA else ()
-            ):
-                if item.episode.id in spec.episode_ids:
-                    self._cohort_inputs.setdefault(spec.id, {})[item.episode.id] = (
-                        stored_cohort_input(item.episode, spec)
-                    )
+        # Calibration fixes every id and every consequence but those of findings
+        # a manifest may still promote, which the windows leave pending.
+        own = apply_calibration(episode_findings, self._policies, None, None, None)
+        results = diagnose_episode(
+            item.episode,
+            plan,
+            self._tier,
+            own,
+            item.policy,
+            graded_episode,
+            {f.id for f in own if f.id and may_promote(f, item.policy)},
+            rollup=self._paired_rollup,
+        )
+        self._diagnostic_results[item.episode.id] = results
+        # The metadata tier skips every cohort, so it reads no payload for one.
+        for spec in plan.cohorts if self._tier is not ExecutionTier.METADATA else ():
+            if item.episode.id in spec.episode_ids:
+                self._cohort_inputs.setdefault(spec.id, {})[item.episode.id] = (
+                    stored_cohort_input(item.episode, spec)
+                )
         graded_episode = with_coverage(graded_episode, self._requirements, results)
         self._summaries.append(
             summarize(graded_episode, self._requirements, item.episode.labels)
@@ -1213,22 +1219,19 @@ class ReportBuilder:
             ),
         )
         findings = apply_calibration(findings, policies, run, scope, producer)
-        diagnostic_results = self._diagnostic_results
-        diagnostics = None
-        if diagnostics_plan is not None:
-            from kalanos.analysis.diagnostics.runner import review_findings
-            from kalanos.analysis.diagnostics.windows import resolve_windows
+        from kalanos.analysis.diagnostics.runner import review_findings
+        from kalanos.analysis.diagnostics.windows import resolve_windows
 
-            diagnostic_results = {
-                episode_id: [
-                    resolve_windows(r, findings) if r.kind == "windows" else r
-                    for r in results
-                ]
-                for episode_id, results in diagnostic_results.items()
-            }
-            findings.extend(
-                review_findings([r for rs in diagnostic_results.values() for r in rs])
-            )
+        diagnostic_results = {
+            episode_id: [
+                resolve_windows(r, findings) if r.kind == "windows" else r
+                for r in results
+            ]
+            for episode_id, results in self._diagnostic_results.items()
+        }
+        findings.extend(
+            review_findings([r for rs in diagnostic_results.values() for r in rs])
+        )
         camera_sample_list = [
             sample for summary in summaries for sample in summary.camera_samples
         ]
@@ -1304,16 +1307,20 @@ class ReportBuilder:
         counts = counts_of(decisions.values(), inventory)
         readiness = readiness_of(summaries, decisions, counts)
         sufficiency = sufficiency_of(requirements, counts)
-        if diagnostics_plan is not None:
-            from kalanos.analysis.diagnostics.runner import finish_diagnostics
+        from kalanos.analysis.diagnostics.runner import finish_diagnostics
 
-            diagnostics = finish_diagnostics(
-                self._cohort_inputs,
-                diagnostics_plan,
-                diagnostic_results,
-                decisions,
-                tier,
-            )
+        diagnostics: DiagnosticsReport | None = finish_diagnostics(
+            self._cohort_inputs,
+            diagnostics_plan,
+            diagnostic_results,
+            decisions,
+            tier,
+            rollup=self._paired_rollup,
+        )
+        # Without a plan, a run whose episodes produced no diagnostic result
+        # has no diagnostics section.
+        if not self._planned and not diagnostics.results:
+            diagnostics = None
         if requirements.min_pass_windows:
             from kalanos.analysis.diagnostics.validation import window_sufficiency
 

@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 # Internal
 from kalanos.analysis.diagnostics.common import DiagnosticSpec, Unavailable
 from kalanos.analysis.diagnostics.dataset import CohortInput, run_dataset_diagnostics
+from kalanos.analysis.diagnostics.paired import PairedRollup, paired_tracking
 from kalanos.analysis.diagnostics.signals import motion, timing, tracking
 from kalanos.analysis.diagnostics.vision import vision
 from kalanos.analysis.diagnostics.windows import windows
@@ -155,6 +156,8 @@ def diagnose_episode(
     policy: Policy,
     graded: GradedEpisode | None,
     pending: Collection[str] = (),
+    *,
+    rollup: PairedRollup | None = None,
 ) -> list[DiagnosticResult]:
     """Run signal and visual work before windows, without changing source arrays.
 
@@ -175,6 +178,9 @@ def diagnose_episode(
     pending : Collection[str]
         Ids of findings whose consequence calibration may still change,
         which the window diagnostics record without applying.
+    rollup : PairedRollup or None
+        Pools the episode's paired tracking results for the dataset
+        and drops the samples of those that request no review.
 
     Returns
     -------
@@ -245,6 +251,20 @@ def diagnose_episode(
                     subject=subject,
                 )
             )
+    if not skip:
+        try:
+            paired = paired_tracking(episode, review)
+        except Exception as exc:
+            paired = [
+                DiagnosticResult(
+                    id="paired",
+                    kind="tracking",
+                    episode_id=episode.id,
+                    availability=Availability.ERROR,
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+            ]
+        items.extend(rollup.add(r) if rollup else r for r in paired)
     extra = review_findings(items)
     for spec in plan.windows:
         items.append(
@@ -272,8 +292,31 @@ def finish_diagnostics(
     results: Mapping[str, list[DiagnosticResult]],
     decisions: Mapping[str, EpisodeEligibility],
     tier: ExecutionTier,
+    *,
+    rollup: PairedRollup | None = None,
 ) -> DiagnosticsReport:
-    """Run dataset-level diagnostics after eligibility, preserving both populations."""
+    """Run dataset-level diagnostics after eligibility, preserving both populations.
+
+    Parameters
+    ----------
+    cohort_inputs : Mapping[str, Mapping[str, CohortInput or BaseException]]
+        What each cohort keeps of each episode it lists, by cohort id, then episode id.
+    plan : DiagnosticPlan
+        The diagnostics requested.
+    results : Mapping[str, list[DiagnosticResult]]
+        Each episode's diagnostic results, by episode id.
+    decisions : Mapping[str, EpisodeEligibility]
+        Each episode's eligibility decision, by episode id.
+    tier : ExecutionTier
+        The run's execution tier; the metadata tier skips every cohort.
+    rollup : PairedRollup or None
+        The paired tracking pooled over the episodes, appended as dataset results.
+
+    Returns
+    -------
+    DiagnosticsReport
+        Every episode and dataset result, under the plan's identity.
+    """
 
     def execute_dataset(
         kind: str,
@@ -301,7 +344,9 @@ def finish_diagnostics(
         plan_digest=content_digest(plan.model_dump(mode="json")),
         implementation_digest=analysis_digest(),
         plan=plan,
-        results=[r for rs in results.values() for r in rs] + dataset,
+        results=[r for rs in results.values() for r in rs]
+        + dataset
+        + (rollup.results() if rollup else []),
     )
 
 

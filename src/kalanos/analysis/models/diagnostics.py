@@ -34,7 +34,16 @@ class StrictModel(BaseModel):
 
 
 class DiagnosticReviewPolicy(StrictModel):
-    """Review thresholds belong to decision policy, separate from execution facts."""
+    """Review thresholds belong to decision policy, separate from execution facts.
+
+    Attributes
+    ----------
+    paired_tracking_max_mean_abs_error : float or None
+        Compared with each paired command/state channel's per-episode
+        mean absolute error, in the channels' native units.
+        Above it, the episode goes to review.
+        `None` keeps paired tracking report-only.
+    """
 
     timing_max_unmatched_fraction: dict[str, Annotated[float, Field(ge=0, le=1)]] = (
         Field(default_factory=dict)
@@ -46,6 +55,7 @@ class DiagnosticReviewPolicy(StrictModel):
     vision_min_blur_score: float | None = Field(default=None, ge=0)
     review_video_integrity: bool = False
     review_motion_limits: bool = False
+    paired_tracking_max_mean_abs_error: float | None = Field(default=None, gt=0)
 
 
 class Selector(StrictModel):
