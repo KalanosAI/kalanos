@@ -56,6 +56,7 @@ from kalanos.analysis.models.diagnostics import (
 from kalanos.analysis.models.domain import (
     ClockInfo,
     ClockOrigin,
+    FramePayload,
     Kind,
     MappingSource,
     OriginEvidence,
@@ -765,18 +766,274 @@ def test_dataset_comparison_budget_is_explicit():
     assert r.measurements["unexamined_pairs"] == 2
 
 
+def peer_cohort(n=5, *, actions=True, **updates):
+    """Declare a same-task cohort over `n` episodes, with `action` as its action."""
+    return CohortSpec(
+        id="peers",
+        episode_ids=list("abcdefgh"[:n]),
+        robot_configuration="fixture robot",
+        task="fixture task",
+        evidence="fixture scope",
+        features=[
+            CohortFeature(
+                channel=Selector(feature="state", index=0), unit="rad", lower=0, upper=1
+            )
+        ],
+        actions=[
+            CohortFeature(
+                channel=Selector(feature="action", index=0),
+                unit="rad",
+                lower=0,
+                upper=1,
+            )
+        ]
+        if actions
+        else [],
+        similarity_rmse=0.01,
+        **updates,
+    )
+
+
+def peers(spec, state=None, action=None):
+    """Build the cohort's episodes: a shared 0-1 state ramp, action equal to state.
+
+    `state` and `action` map an episode id to its own values.
+    """
+    ramp = np.linspace(0, 1, 101)
+    state, action = state or {}, action or {}
+    return [
+        episode(
+            signal(values=state.get(x, ramp)),
+            signal("action", values=action.get(x, state.get(x, ramp))),
+            identifier=x,
+        )
+        for x in spec.episode_ids
+    ]
+
+
+def peer_entry(r, identifier):
+    """Return one episode's peer comparison entry."""
+    return next(
+        e
+        for e in r.measurements["peer_comparison"]["episodes"]
+        if e["episode_id"] == identifier
+    )
+
+
+def test_changing_an_action_raises_its_divergence_against_the_same_peers():
+    spec = peer_cohort()
+    before = peer_entry(cohort(peers(spec), spec, {}), "a")["action_divergence"]
+    edited = np.linspace(0, 1, 101)
+    edited[40:61] += 0.3
+
+    runs = [cohort(peers(spec, action={"a": edited}), spec, {}) for _ in range(2)]
+
+    after = peer_entry(runs[0], "a")["action_divergence"]
+    assert after == peer_entry(runs[1], "a")["action_divergence"]
+    assert after["value"] > before["value"]
+    assert after["unit"] == "range fraction"
+    assert 0.40 <= after["window"]["start_s"] <= after["window"]["end_s"] <= 0.60
+    assert (
+        40
+        <= after["window"]["source_rows"][0]
+        <= after["window"]["source_rows"][1]
+        <= 60
+    )
+
+
+def test_divergence_does_not_depend_on_the_listed_order():
+    spec = peer_cohort()
+    edited = np.linspace(0, 1, 101)
+    edited[40:61] += 0.3
+    episodes = peers(spec, action={"a": edited})
+    reordered = spec.model_copy(update={"episode_ids": ["c", "e", "a", "d", "b"]})
+
+    def divergences(cohort_spec):
+        r = cohort(episodes, cohort_spec, {})
+        return {
+            e["episode_id"]: e["action_divergence"]
+            for e in r.measurements["peer_comparison"]["episodes"]
+        }
+
+    assert divergences(spec) == divergences(reordered)
+
+
+def test_an_episode_without_finite_actions_says_why():
+    spec = peer_cohort()
+
+    r = cohort(peers(spec, action={"a": [float("nan")] * 101}), spec, {})
+
+    assert peer_entry(r, "a")["action_divergence"]["value"] is None
+    assert (
+        peer_entry(r, "a")["action_divergence"]["reason"]
+        == "no rows with finite actions"
+    )
+    assert peer_entry(r, "b")["action_divergence"]["value"] is not None
+
+
+def test_a_small_row_budget_still_gives_a_divergence():
+    spec = peer_cohort(divergence_rows=8)
+
+    r = cohort(peers(spec), spec, {})
+
+    for e in r.measurements["peer_comparison"]["episodes"]:
+        assert e["action_divergence"]["reason"] is None
+        assert np.isfinite(e["action_divergence"]["value"])
+
+
+def two_state(first, second):
+    """Build one stream whose two validated `state` channels hold the given values."""
+    s = signal(values=first)
+    other = s.channels[0].model_copy(deep=True)
+    other.name, other.source_index = "other", 1
+    assert other.binding is not None
+    other.binding.index = 1
+    for v in other.binding.validations:
+        if v.property == "identity":
+            v.value = "state[1]"
+    s.channels.append(other)
+    s.payload = FramePayload(frame=pl.DataFrame({"value": first, "other": second}))
+    return s
+
+
+def test_an_episode_alone_extending_two_bounds_affects_two_dimensions():
+    spec = peer_cohort(actions=False)
+    spec.features.append(
+        CohortFeature(
+            channel=Selector(feature="state", index=1), unit="rad", lower=0, upper=1
+        )
+    )
+    ramp = list(np.linspace(0.1, 0.9, 101))
+    wide_top, wide_bottom = [*ramp[:-1], 0.95], [0.05, *ramp[1:]]
+
+    def measured(extended):
+        episodes = [
+            episode(
+                two_state(
+                    *((wide_top, wide_bottom) if x in extended else (ramp, ramp))
+                ),
+                identifier=x,
+            )
+            for x in spec.episode_ids
+        ]
+        return peer_entry(cohort(episodes, spec, {}), "a")[
+            "normalization_dimensions_affected"
+        ]
+
+    alone = measured({"a"})
+    assert alone["value"] == 2
+    assert alone["unit"] == "dimensions"
+    assert {(d["channel"], d["side"]) for d in alone["dimensions"]} == {
+        ("state[0]", "upper"),
+        ("state[1]", "lower"),
+    }
+    assert measured({"a", "b"})["value"] == 0
+
+
+def test_peer_comparison_ranks_each_episode_out_of_the_cohort_size():
+    spec = peer_cohort()
+    offsets = {"a": 0.0, "b": 0.01, "c": 0.5, "d": 0.02, "e": 0.03}
+    state = {x: np.linspace(0, 1, 101) + offset for x, offset in offsets.items()}
+
+    comparison = cohort(peers(spec, state=state), spec, {}).measurements[
+        "peer_comparison"
+    ]
+
+    assert comparison["availability"] == "computed"
+    assert comparison["cohort_size"] == 5
+    ranks = {e["episode_id"]: e["outlier_rank"] for e in comparison["episodes"]}
+    assert sorted(ranks.values()) == [1, 2, 3, 4, 5]
+    assert ranks["c"] == 1
+    assert comparison["episodes"][0]["robust_mean_distance"]["unit"] == "MAD"
+
+
+def test_an_undersized_cohort_gives_no_peer_comparison():
+    spec = peer_cohort(4)
+
+    comparison = cohort(peers(spec), spec, {}).measurements["peer_comparison"]
+
+    assert comparison == {
+        "availability": "unavailable",
+        "reason": "cohort has 4 episodes with finite rows; "
+        "peer comparison needs at least 5",
+        "cohort_size": 4,
+        "episodes": [],
+    }
+
+
+def test_without_actions_divergence_is_unavailable_not_zero():
+    spec = peer_cohort(actions=False)
+
+    r = cohort(peers(spec), spec, {})
+
+    for e in r.measurements["peer_comparison"]["episodes"]:
+        assert e["action_divergence"]["value"] is None
+        assert e["action_divergence"]["reason"] == "cohort declares no action features"
+
+
+def test_an_alternate_goal_episode_keeps_its_decision():
+    spec = peer_cohort()
+    episodes = peers(spec, action={"a": 1 - np.linspace(0, 1, 101)})
+
+    plain = audit(episodes)
+    compared = audit(episodes, DiagnosticPlan(cohorts=[spec]))
+
+    assert [e.eligibility for e in compared.episodes] == [
+        e.eligibility for e in plain.episodes
+    ]
+    assert compared.score == plain.score
+    assert compared.readiness == plain.readiness
+    assert compared.diagnostics is not None
+    result = compared.diagnostics.results[-1]
+    assert result.consequence == "report_only"
+    assert peer_entry(result, "a")["action_divergence"]["value"] > 0
+
+
+def test_the_html_card_shows_the_peer_table():
+    spec = peer_cohort()
+    edited = np.linspace(0, 1, 101)
+    edited[40:61] += 0.3
+
+    html = render_html(
+        audit(peers(spec, action={"a": edited}), DiagnosticPlan(cohorts=[spec]))
+    )
+
+    assert "<td>a</td>" in html
+    assert " of 5" in html
+    assert "range fraction" in html
+    assert "0.4-0.6 s" in html
+
+
+@pytest.mark.parametrize("size", [2, 6])
+def test_a_cohort_rejects_a_peer_minimum_it_cannot_use(size):
+    with pytest.raises(ValidationError):
+        peer_cohort(min_peer_episodes=size)
+
+
 @pytest.mark.parametrize(
     ("case", "message"),
     [
         ("missing", "cohort episodes absent: b"),
         ("task", "cohort task does not match declared task of b"),
         ("nonfinite", "cohort has no finite observations"),
+        ("actions", "cohort actions must share the features' source grid"),
     ],
 )
 def test_a_cohort_raises_from_its_stored_inputs(case, message):
     spec = cohort_spec()
     values = [float("nan")] * 101 if case == "nonfinite" else None
     episodes = [episode(signal(values=values), identifier=x) for x in ("a", "b")]
+    if case == "actions":
+        spec.actions = [
+            CohortFeature(
+                channel=Selector(feature="action", index=0),
+                unit="rad",
+                lower=0,
+                upper=1,
+            )
+        ]
+        for e in episodes:
+            e.streams.append(signal("action", times=np.arange(101) / 50))
     if case == "task":
         episodes[1].tasks = ["another task"]
     inputs = {

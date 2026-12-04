@@ -507,6 +507,30 @@
   <figcaption>row {{ frame.source_row }} · {% if frame.presentation_time_s is not none %}PTS {{ frame.presentation_time_s }} s{% else %}PTS unknown{% endif %} · blurriest sampled frame</figcaption></figure>
   {% endif %}{% endfor %}
   {% endif %}
+  {% set peers = item.measurements.get("peer_comparison") if item.kind == "cohort" else none %}
+  {% if peers %}
+  {% if peers.availability != "computed" %}
+  <p>Peer comparison unavailable: {{ peers.reason }}</p>
+  {% else %}
+  <p>Peer comparison &middot; {{ peers.cohort_size }} episodes &middot; unusual is something to inspect, not a defect</p>
+  <table class="plain">
+    <tr><th>episode</th><th>rank</th><th>robust distance</th><th>bounds extended</th><th>action divergence</th><th>window</th></tr>
+    {% for peer in peers.episodes %}
+    {% set distance = peer.robust_mean_distance %}
+    {% set bounds = peer.normalization_dimensions_affected %}
+    {% set divergence = peer.action_divergence %}
+    <tr>
+      <td>{{ peer.episode_id }}</td>
+      <td>{% if peer.outlier_rank is not none %}{{ peer.outlier_rank }} of {{ peers.cohort_size }}{% else %}&mdash; ({{ distance.reason }}){% endif %}</td>
+      <td>{% if distance.value is not none %}{{ "%.2f" | format(distance.value) }} {{ distance.unit }}{% else %}&mdash; ({{ distance.reason }}){% endif %}</td>
+      <td>{{ bounds.value }} {{ bounds.unit }}{% if bounds.dimensions %} ({% for d in bounds.dimensions %}{{ d.channel }} {{ d.side }}{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}</td>
+      <td>{% if divergence.value is not none %}{{ "%.2f" | format(divergence.value) }} {{ divergence.unit }}{% else %}&mdash; ({{ divergence.reason }}){% endif %}</td>
+      <td>{% if divergence.window %}{{ "%.1f" | format(divergence.window.start_s) }}-{{ "%.1f" | format(divergence.window.end_s) }} s{% else %}&mdash;{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% endif %}
   {% set preview = tracking_preview(item) %}
   {% if preview %}
   <p>Expected response (blue) / observed response (orange) · {{ preview.unit }} · {{ preview.samples }} preview samples, in command order</p>

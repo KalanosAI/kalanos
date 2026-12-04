@@ -17,12 +17,17 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `FileSelection.exclude` | `list[str]` | The `--exclude` patterns, as typed. |
 | `FileSelection.matched` | `int` | Files under the input the patterns kept. Includes hidden files the patterns keep, which discovery still skips as hidden. |
 | `FileSelection.left_out` | `int` | Files under the input the patterns left out, hidden ones included. None of them was read, and none is listed in `skipped`. |
+| `CohortSpec.actions` | `list[CohortFeature]` | Action channels compared between peers. They share the features' source rows and relative times. Defaults to none. |
+| `CohortSpec.min_peer_episodes` | `int` | The fewest episodes with a finite row for peer comparison and for `cohort_outliers` distances, which used a fixed 5. Defaults to 5, at least 3. |
+| `CohortSpec.divergence_rows` | `int` | The most evenly strided rows per episode in action divergence. Defaults to 256, from 8 to 4096. |
+| `CohortSpec.divergence_neighbors` | `int` | The nearest peer rows each row's action is compared with. Defaults to 5, from 1 to 50. |
+| `DiagnosticResult.measurements["peer_comparison"]` on a `cohort` result | object | `availability` (`computed` or `unavailable`), `reason`, `cohort_size`, and `episodes`, most unusual first, each with `episode_id`, `outlier_rank`, `robust_mean_distance` (`MAD`), `normalization_dimensions_affected` (`dimensions`, listing each extended `channel`, `side`, `value`, `peers_bound` and `unit`) and `action_divergence` (`range fraction`, with its `window`). Each value is `null` with a `reason` when it cannot be computed. Report-only. |
 
 A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
 
 Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the same `complete` scope.
 
-An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`.
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, and its cohort results have no `peer_comparison`. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 
