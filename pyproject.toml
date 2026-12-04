@@ -46,6 +46,7 @@ dependencies = [
     "platformdirs>=4.11.5",
     "universal-pathlib>=0.3.10",
     "certifi>=2026.7.22",
+    "wcmatch>=11.1,<14",
 ]
 
 # Extras are populated as features land, never before — an extra that installs a

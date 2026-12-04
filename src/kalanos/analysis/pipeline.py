@@ -52,7 +52,12 @@ from kalanos.analysis.models.discovery import (
     SourceInfo,
 )
 from kalanos.analysis.models.domain import CameraIndexCheck, Episode
-from kalanos.analysis.models.errors import MappingOverrideError, SelectionUnsupported
+from kalanos.analysis.models.errors import (
+    FilterSplitsDataset,
+    MappingOverrideError,
+    SelectionUnsupported,
+)
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
 from kalanos.analysis.models.policy import Policy
@@ -60,6 +65,7 @@ from kalanos.analysis.models.provenance import (
     INDEX_DATA_DISAGREE_NOTE,
     ExecutionTier,
     FailedEpisode,
+    FileSelection,
     Inventory,
     Producer,
     RunCompletion,
@@ -491,6 +497,7 @@ def run(
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
     select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: Literal[True] = True,
 ) -> Report: ...
 
@@ -509,6 +516,7 @@ def run(
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
     select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: bool,
 ) -> Report | StreamedReport: ...
 
@@ -526,6 +534,7 @@ def run(
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
     select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: bool = True,
 ) -> Report | StreamedReport:
     """Grade `root` end to end: walk, select an adapter, grade each episode as read.
@@ -559,6 +568,10 @@ def run(
         The declared-count gap and `episode_count_mismatch` are not checked,
         since a selection loads fewer episodes than the source declares;
         selected ids no source holds are named and counted as unresolved.
+    files : FileSelection or None
+        Grade only the files under `root` its patterns keep, and record it
+        as `inventory.files`. A folder an adapter claims with some of its files
+        left out raises `FilterSplitsDataset`.
     keep_episodes : bool
         Return a `Report` holding every graded episode.
         Unset, a `StreamedReport` holds the graded episodes as compressed JSON.
@@ -580,6 +593,8 @@ def run(
         If an override matched no stream anywhere in the run.
     SelectionUnsupported
         If `select` is given and a source's adapter can't select episodes.
+    FilterSplitsDataset
+        If `files` leaves out some of the files of a folder an adapter claims.
     """
 
     start = perf_counter()
@@ -587,7 +602,12 @@ def run(
 
     # Step 1: split what discovery found into candidates to analyse
     # and files it already skipped with a reason.
-    found = walk_folder(root)
+    file_filter = (
+        FileFilter(include=tuple(files.include), exclude=tuple(files.exclude))
+        if files is not None
+        else None
+    )
+    found = walk_folder(root, file_filter)
     candidates = [item for item in found if isinstance(item, SourceCandidate)]
     skipped: list[SkippedSource] = [
         item for item in found if isinstance(item, SkippedSource)
@@ -666,6 +686,12 @@ def run(
             continue
 
         # Before describe(), which may already read a remote file.
+        if candidate.filtered_inside:
+            raise FilterSplitsDataset(
+                f"{candidate.path}: the {selection.name} adapter reads this folder "
+                f"as one dataset, and {file_filter} leaves out some of its files; "
+                "match all of its files or none, or select episodes with --episodes"
+            )
         selecting = (
             _check_selectable(candidate.path, selection.name, selection.adapter)
             if select is not None
@@ -953,6 +979,7 @@ def run(
         and not open_range_unmatched,
         notes=inventory_notes,
         selection=None if select is None else str(select),
+        files=files,
     )
     if run_info is not None:
         run_info = run_info.model_copy(

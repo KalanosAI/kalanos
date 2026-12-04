@@ -20,6 +20,7 @@ from kalanos.analysis.models.binding import (
 from kalanos.analysis.models.coverage import Availability, Coverage, CoverageRow
 from kalanos.analysis.models.diagnostics import DiagnosticResult
 from kalanos.analysis.models.domain import Channel, Stream
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.metrics import Level, MetricResult, MetricStatus
 from kalanos.analysis.models.provenance import Inventory
 from kalanos.analysis.models.report import (
@@ -608,6 +609,32 @@ def report_coverage(
         if any(c.training_windows_examined is not None for c in coverages)
         else None,
     )
+
+
+def file_selection_lines(report: Report) -> list[str]:
+    """Say which `--include`/`--exclude` patterns a run applied, and what they matched.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+
+    Returns
+    -------
+    list[str]
+        One line, e.g. `Files matching --include *_a.csv: 2 of 6.`
+        Empty for a run over every file.
+    """
+
+    inventory = report.inventory
+    if inventory is None or inventory.files is None:
+        return []
+    files = inventory.files
+    patterns = FileFilter(include=tuple(files.include), exclude=tuple(files.exclude))
+    return [
+        f"Files matching {patterns}: "
+        f"{files.matched} of {files.matched + files.left_out}."
+    ]
 
 
 def selection_lines(report: Report) -> list[str]:

@@ -12,10 +12,17 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `datasets[].selection` | `SourceSelection` or `null` | What a selected run graded from that source. `null` for a run over every episode. |
 | `SourceSelection.graded` | `int` | Episodes the source yielded from the selection. |
 | `SourceSelection.missing` | `list[str]` | Selected ids the source does not hold, as `N` or `A:B`. An open range `A:` with no episode found in it is listed as `A:`; it adds nothing to `inventory.unresolved` but leaves `inventory.complete` `false`. |
+| `inventory.files` | `FileSelection` or `null` | The `kalanos grade --include`/`--exclude` patterns the run applied, with the files under the input they matched and left out. `null` for a run over every file. |
+| `FileSelection.include` | `list[str]` | The `--include` patterns, as typed. Empty when only `--exclude` was given. |
+| `FileSelection.exclude` | `list[str]` | The `--exclude` patterns, as typed. |
+| `FileSelection.matched` | `int` | Files under the input the patterns kept. Includes hidden files the patterns keep, which discovery still skips as hidden. |
+| `FileSelection.left_out` | `int` | Files under the input the patterns left out, hidden ones included. None of them was read, and none is listed in `skipped`. |
 
 A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
 
-An 8.3.0 report loads unchanged: both fields are `null`.
+Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the same `complete` scope.
+
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`.
 
 ## Added in 8.3.0
 

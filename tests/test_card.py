@@ -27,6 +27,7 @@ from kalanos.analysis.models.eligibility import (
     SufficiencyCheck,
     SufficiencyStatus,
 )
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.metrics import Level
 from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
@@ -996,3 +997,28 @@ def test_a_full_run_has_no_selection_row(csv_report):
 
     with pytest.raises(AssertionError, match="no 'selection' row"):
         _row(render_terminal(csv_report), "selection")
+
+
+def test_a_filtered_run_shows_its_files_out_of_every_file(tmp_path):
+    """Verify the `files` row gives matched of all files, then the patterns."""
+
+    for name in ("run_a.csv", "run_b.csv", "day1/x_a.csv", "calib/c_a.csv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(CSV_FIXTURE.read_bytes())
+    report = _grade(
+        tmp_path,
+        files=FileFilter.parse(["*_a.csv"], ["**/calib/*"]),
+        keep_episodes=True,
+    )
+    assert isinstance(report, Report)
+
+    row = _row(render_terminal(report), "files")
+
+    assert row == "2 of 4 files - include *_a.csv - exclude **/calib/*"
+
+
+def test_a_full_run_has_no_files_row(csv_report):
+    """Verify a run without `--include`/`--exclude` shows no `files` row."""
+
+    with pytest.raises(AssertionError, match="no 'files' row"):
+        _row(render_terminal(csv_report), "files")

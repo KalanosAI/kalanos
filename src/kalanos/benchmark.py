@@ -689,7 +689,7 @@ def benchmark_dataset(
     """
 
     # Step 1: resolve the source, and refuse an oversized remote one before reading.
-    root, source = resolve_source(path)
+    root, source, _ = resolve_source(path)
     logger.info("benchmarking %s", source.uri)
     settings = get_settings()
     enforce_limits(

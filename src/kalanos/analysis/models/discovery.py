@@ -47,9 +47,12 @@ class SourceCandidate(BaseModel):
     ----------
     path : UPath
         Location of the file or directory that passed classification.
+    filtered_inside : bool
+        A directory with a file `--include`/`--exclude` left out below it.
     """
 
     path: AnyPath
+    filtered_inside: bool = False
 
 
 class SkippedSource(BaseModel):
