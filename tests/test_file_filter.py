@@ -67,14 +67,21 @@ def test_any_of_several_includes_keeps_a_file():
     assert not files.keeps("run_c.csv")
 
 
-@pytest.mark.parametrize("pattern", ["", "/abs/*"])
-def test_parse_rejects_an_empty_or_absolute_pattern(pattern):
-    """Verify an empty pattern, or one rooted at `/`, is refused with the reason."""
+@pytest.mark.parametrize("pattern", ["", "/abs/*", "./day1/*"])
+def test_parse_rejects_an_empty_absolute_or_dot_rooted_pattern(pattern):
+    """Verify an empty pattern, or one rooted at `/` or `./`, is refused."""
 
-    with pytest.raises(ValueError, match="empty|starts with /"):
+    with pytest.raises(ValueError, match="empty|starts with /|starts with ./"):
         FileFilter.parse([pattern], [])
-    with pytest.raises(ValueError, match="empty|starts with /"):
+    with pytest.raises(ValueError, match="empty|starts with /|starts with ./"):
         FileFilter.parse([], [pattern])
+
+
+def test_parse_suggests_the_pattern_without_its_leading_dot_slash():
+    """Verify the refusal of `./day1/*` names the pattern that would match."""
+
+    with pytest.raises(ValueError, match="write it as 'day1/\\*'"):
+        FileFilter.parse(["./day1/*"], [])
 
 
 def test_str_writes_the_flags_back_includes_first():

@@ -95,7 +95,12 @@ def _hidden_depth(path: UPath, root: UPath) -> int | None:
 
 def _filter_tree(
     found: list[UPath], root: UPath, files: FileFilter
-) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]], set[tuple[str, ...]]]:
+) -> tuple[
+    set[tuple[str, ...]],
+    set[tuple[str, ...]],
+    set[tuple[str, ...]],
+    set[tuple[str, ...]],
+]:
     """Apply `files` to every file under `root`, and mark each folder by what it holds.
 
     Parameters
@@ -109,20 +114,27 @@ def _filter_tree(
 
     Returns
     -------
-    tuple[set[tuple[str, ...]], set[tuple[str, ...]], set[tuple[str, ...]]]
+    tuple[set[tuple[str, ...]], ...]
         By their parts under `root` (the root itself is `()`): the files kept,
-        the folders with a kept file below them, and the folders with a left-out
-        file below them. A hidden file marks no folder above its outermost hidden
-        part, since discovery skips it with or without patterns. A kept one marks
-        that outermost part, so it is still reported as one hidden skip.
+        the folders with a kept file below them, the folders with a left-out
+        file below them, and the symlinks to a directory outside any hidden entry.
+        A hidden file marks no folder above its outermost hidden part, since
+        discovery skips it with or without patterns. A kept one marks that
+        outermost part, so it is still reported as one hidden skip.
     """
 
     kept: set[tuple[str, ...]] = set()
     holds_kept: set[tuple[str, ...]] = set()
     holds_dropped: set[tuple[str, ...]] = set()
+    linked: set[tuple[str, ...]] = set()
     for path in found:
         try:
             if path.is_dir():
+                # `rglob` doesn't enter a linked directory, so no file below it
+                # is matched; it is reported as a skip rather than dropped.
+                parts = tuple(path.relative_to(root).parts)
+                if path.is_symlink() and not any(p.startswith(".") for p in parts):
+                    linked.add(parts)
                 continue
         except OSError:
             # Matched like any file; if kept, `_classify` reports it as unreadable.
@@ -140,7 +152,7 @@ def _filter_tree(
             continue
         marks = holds_kept if keeps else holds_dropped
         marks.update(parts[:i] for i in range(len(parts)))
-    return kept, holds_kept, holds_dropped
+    return kept, holds_kept, holds_dropped, linked
 
 
 def walk_folder(
@@ -156,7 +168,8 @@ def walk_folder(
         List only the files it keeps, by their `/`-joined path under `root`
         (the file name when `root` is one file), and only the directories
         with a kept file below them. A left-out file is neither classified
-        nor reported as a skip.
+        nor reported as a skip. A symlink to a directory is reported as a
+        `SYMLINK_NOT_FILTERED` skip, since its files can't be matched.
 
     Returns
     -------
@@ -180,15 +193,20 @@ def walk_folder(
     found = [root]
     found.extend(root.rglob("*"))
 
-    kept, holds_kept, holds_dropped = (
+    kept, holds_kept, holds_dropped, linked = (
         _filter_tree(found[1:], root, files)
         if files is not None
-        else (set(), set(), set())
+        else (set(), set(), set(), set())
     )
 
     results: list[SourceCandidate | SkippedSource] = []
     for path in sorted(found):
         parts = tuple(path.relative_to(root).parts)
+        if parts in linked:
+            results.append(
+                SkippedSource(path=path, reason=SkipReason.SYMLINK_NOT_FILTERED)
+            )
+            continue
         if files is not None and parts not in kept and parts not in holds_kept:
             continue
         if path != root and (depth := _hidden_depth(path, root)) is not None:

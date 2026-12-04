@@ -30,13 +30,16 @@ class SkipReason(str, Enum):
     selection, once discovery has already let the file through.
     `HIDDEN` comes from `discovery`: a dot-named entry below the root,
     reported once, its contents never walked.
+    `SYMLINK_NOT_FILTERED` comes from `discovery` under `--include`/`--exclude`:
+    a symlink to a directory, whose files the patterns can't be matched against.
     """
 
     # fmt: off
-    NO_ADAPTER   = "no_adapter"
-    UNREADABLE   = "unreadable"
-    EMPTY        = "empty"
-    HIDDEN       = "hidden"
+    NO_ADAPTER           = "no_adapter"
+    UNREADABLE           = "unreadable"
+    EMPTY                = "empty"
+    HIDDEN               = "hidden"
+    SYMLINK_NOT_FILTERED = "symlink_not_filtered"
     # fmt: on
 
 

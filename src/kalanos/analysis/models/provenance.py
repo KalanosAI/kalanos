@@ -70,6 +70,7 @@ class HashScope(str, Enum):
     METADATA = "metadata"  # Manifest/metadata files only; media bytes not read
     CONSUMED = "consumed"  # Every input byte this run actually read
     COMPLETE = "complete"  # Every file under the source, read or not
+    MATCHED  = "matched"   # Every file --include/--exclude kept, read or not
     # fmt: on
 
 

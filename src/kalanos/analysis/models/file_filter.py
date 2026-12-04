@@ -58,7 +58,8 @@ class FileFilter:
         Raises
         ------
         ValueError
-            If a pattern is empty, or starts with `/`: paths are relative to the input.
+            If a pattern is empty, or starts with `/` or `./`: paths are relative
+            to the input and carry no `./`, so such a pattern would match nothing.
         """
 
         for pattern in (*include, *exclude):
@@ -67,6 +68,10 @@ class FileFilter:
             if pattern.startswith("/"):
                 raise ValueError(
                     f"{pattern!r} starts with /; patterns match paths under the input"
+                )
+            if pattern.startswith("./"):
+                raise ValueError(
+                    f"{pattern!r} starts with ./; write it as {pattern[2:]!r}"
                 )
         return cls(include=tuple(include), exclude=tuple(exclude))
 

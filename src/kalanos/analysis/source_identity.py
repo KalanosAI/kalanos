@@ -87,7 +87,7 @@ def hash_local_source(
         if not files:
             raise OSError("source contains no regular files to hash")
         return SourceEvidence(
-            scope=HashScope.COMPLETE,
+            scope=HashScope.COMPLETE if file_filter is None else HashScope.MATCHED,
             canonicalization=CANONICALIZATION,
             digest=content_digest(entries),
             covered_inputs=len(entries),

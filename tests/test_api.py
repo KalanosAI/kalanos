@@ -36,6 +36,7 @@ from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.provenance import (
     ExecutionTier,
     FileSelection,
+    HashScope,
     content_digest,
 )
 from kalanos.analysis.models.report import CURRENT_SCHEMA_VERSION
@@ -705,6 +706,24 @@ def test_a_left_out_local_file_is_never_opened(tmp_path):
     assert report.unresolved == []
     assert report.run is not None
     assert report.run.source.covered_inputs == 3
+
+
+def test_a_filtered_source_hash_has_its_own_scope(tmp_path):
+    """Verify a filtered digest is `matched`, and never compares as the whole input."""
+
+    root = _recordings(tmp_path)
+
+    whole = kalanos.grade(root, hash_source=True)
+    filtered = _graded_files(root, exclude=["**/calib/*"], hash_source=True)
+    again = _graded_files(root, exclude=["**/calib/*"], hash_source=True)
+
+    assert whole.run is not None and filtered.run is not None
+    assert whole.run.source.scope is HashScope.COMPLETE
+    assert filtered.run.source.scope is HashScope.MATCHED
+    assert "source" in kalanos.compare(whole, filtered).identity_changes
+    same = kalanos.compare(filtered, again)
+    assert "source" not in same.identity_changes
+    assert not any(reason.startswith("source") for reason in same.reasons)
 
 
 def test_a_left_out_remote_file_is_never_opened(tmp_path, monkeypatch):
