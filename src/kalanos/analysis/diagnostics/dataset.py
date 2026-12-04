@@ -10,7 +10,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 # Internal
 from kalanos.analysis.diagnostics.common import (
@@ -24,6 +24,16 @@ from kalanos.analysis.diagnostics.common import (
 from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.diagnostics import CohortSpec, DiagnosticResult
 from kalanos.analysis.models.domain import Episode
+
+
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+# Query rows and pool rows compared at once in action divergence,
+# which bounds each distance matrix at 16M floats.
+QUERY_CHUNK = 1024
+POOL_CHUNK = 16384
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -68,7 +78,8 @@ def cohort_input(episode: Episode, spec: CohortSpec) -> CohortInput:
     ------
     Unavailable
         If numpy is missing, the episode's declared task differs from the cohort's,
-        or its features are not comparable.
+        its features or actions are not comparable,
+        or its actions do not share the features' source grid.
     """
 
     try:
@@ -78,7 +89,7 @@ def cohort_input(episode: Episode, spec: CohortSpec) -> CohortInput:
     identifier = episode.id
     if episode.tasks is not None and spec.task not in episode.tasks:
         raise Unavailable(f"cohort task does not match declared task of {identifier}")
-    vectors, reference_times, reference_rows = [], None, None
+    vectors, natives, reference_times, reference_rows = [], [], None, None
     first_stream = None
     for feature in spec.features:
         stream, channel = select(episode, feature.channel)
@@ -101,6 +112,7 @@ def cohort_input(episode: Episode, spec: CohortSpec) -> CohortInput:
         first_stream = stream
         reference_times, reference_rows = times, rows
         values = numeric(stream, channel, positions)
+        natives.append([v if v is not None else float("nan") for v in values])
         vectors.append(
             [
                 (v - feature.lower) / (feature.upper - feature.lower)
@@ -109,7 +121,36 @@ def cohort_input(episode: Episode, spec: CohortSpec) -> CohortInput:
                 for v in values
             ]
         )
+    actions = []
+    for action in spec.actions:
+        stream, channel = select(episode, action.channel)
+        b = validated(
+            channel, ["identity", "quantity", "unit", "representation"], "cohort"
+        )
+        if b.unit != action.unit or b.representation.value != "continuous":
+            raise Unavailable(
+                "cohort requires matching native units and continuous representations"
+            )
+        rows, positions, times = axis(stream)
+        if rows != reference_rows or times != reference_times:
+            raise Unavailable("cohort actions must share the features' source grid")
+        values = numeric(stream, channel, positions)
+        natives.append([v if v is not None else float("nan") for v in values])
+        actions.append(
+            [
+                (v - action.lower) / (action.upper - action.lower)
+                if v is not None
+                else float("nan")
+                for v in values
+            ]
+        )
     x = np.array(vectors, dtype=float).T
+    u = (
+        np.array(actions, dtype=float).T
+        if actions
+        else np.empty((len(x), 0), dtype=float)
+    )
+    native = np.array(natives, dtype=float)
     valid = np.isfinite(x).all(axis=1)
     excluded = (
         None
@@ -145,12 +186,24 @@ def cohort_input(episode: Episode, spec: CohortSpec) -> CohortInput:
             if valid.all()
             else None
         )
+        finite_native = np.isfinite(native)
         item = {
             "id": identifier,
             "x": x[valid],
             "trajectory": trajectory,
             "duration": float(t[-1]),
             "digest": digest,
+            "times": t[valid],
+            "rows": np.array(reference_rows)[valid],
+            "actions": u[valid],
+            "native_min": [
+                float(np.min(row[keep])) if keep.any() else None
+                for row, keep in zip(native, finite_native, strict=True)
+            ],
+            "native_max": [
+                float(np.max(row[keep])) if keep.any() else None
+                for row, keep in zip(native, finite_native, strict=True)
+            ],
         }
     return CohortInput(
         rows=reference_rows,
@@ -371,21 +424,14 @@ def cohort_of(
                     }
                 )
     features = np.stack([np.mean(item["x"], axis=0) for item in items])
-    med = np.median(features, axis=0)
-    mad = np.median(np.abs(features - med), axis=0)
-    usable = mad > 0
+    distances = (
+        robust_distances(features)
+        if len(items) >= spec.min_peer_episodes
+        else [None] * len(items)
+    )
     outliers = [
-        {
-            "episode_id": item["id"],
-            "robust_mean_distance": float(
-                np.sqrt(
-                    np.mean(((features[i, usable] - med[usable]) / mad[usable]) ** 2)
-                )
-            )
-            if len(items) >= 5 and usable.any()
-            else None,
-        }
-        for i, item in enumerate(items)
+        {"episode_id": item["id"], "robust_mean_distance": distance}
+        for item, distance in zip(items, distances, strict=True)
     ]
     uncertainty = {
         "status": "unavailable",
@@ -456,6 +502,7 @@ def cohort_of(
             "exact_feature_trajectory_duplicates": exact,
             "similar_trajectories": similar,
             "cohort_outliers": outliers,
+            "peer_comparison": peer_comparison(items, distances, spec),
             "uncertainty": uncertainty,
             "pair_comparisons": comparisons,
             "unexamined_pairs": total_pairs - comparisons,
@@ -489,6 +536,336 @@ def cohort_of(
             "pair-comparison budget reached; partial descriptive results retained"
         )
     return measured
+
+
+def robust_distances(means: Any) -> list[float | None]:
+    """Measure each episode's mean against the cohort median in MADs.
+
+    Parameters
+    ----------
+    means : numpy.ndarray
+        One row of normalized feature means per episode.
+
+    Returns
+    -------
+    list[float or None]
+        The root mean square of the per-feature deviations, one per episode,
+        or None for every episode when no feature varies across the cohort.
+    """
+
+    import numpy as np
+
+    med = np.median(means, axis=0)
+    mad = np.median(np.abs(means - med), axis=0)
+    usable = mad > 0
+    if not usable.any():
+        return [None] * len(means)
+    return [
+        float(np.sqrt(np.mean(((row[usable] - med[usable]) / mad[usable]) ** 2)))
+        for row in means
+    ]
+
+
+def peer_comparison(
+    items: Sequence[dict[str, Any]],
+    distances: Sequence[float | None],
+    spec: CohortSpec,
+) -> dict[str, Any]:
+    """Describe how unusual each episode is against its same-cohort peers.
+
+    Three measures, each report-only: an outlier rank by robust mean distance,
+    the feature and action bounds an episode alone extends,
+    and how far its actions diverge from its peers' at similar feature states.
+    Unusual is something to inspect, not a defect.
+    A measure that cannot run carries a reason in place of its value.
+
+    Parameters
+    ----------
+    items : Sequence[dict[str, Any]]
+        The cohort inputs' items, one per episode with a finite row.
+    distances : Sequence[float or None]
+        Each item's robust mean distance, in median absolute deviations.
+    spec : CohortSpec
+        The cohort.
+
+    Returns
+    -------
+    dict[str, Any]
+        The availability, its reason, the cohort size and one entry per episode,
+        most unusual first.
+    """
+
+    n = len(items)
+    if n < spec.min_peer_episodes:
+        return {
+            "availability": "unavailable",
+            "reason": (
+                f"cohort has {n} episodes with finite rows; "
+                f"peer comparison needs at least {spec.min_peer_episodes}"
+            ),
+            "cohort_size": n,
+            "episodes": [],
+        }
+    ranked = sorted(
+        (i for i in range(n) if distances[i] is not None),
+        key=lambda i: (-cast(float, distances[i]), items[i]["id"]),
+    )
+    ranks = {i: rank for rank, i in enumerate(ranked, start=1)}
+    order = ranked + sorted(
+        (i for i in range(n) if i not in ranks), key=lambda i: items[i]["id"]
+    )
+    bounds = extended_bounds(items, spec)
+    divergence = action_divergence(items, spec)
+    return {
+        "availability": "computed",
+        "reason": None,
+        "cohort_size": n,
+        "episodes": [
+            {
+                "episode_id": items[i]["id"],
+                "outlier_rank": ranks.get(i),
+                "robust_mean_distance": {
+                    "value": distances[i],
+                    "unit": "MAD",
+                    "reason": None
+                    if distances[i] is not None
+                    else "no feature varies across the cohort",
+                },
+                "normalization_dimensions_affected": {
+                    "value": len({d for d, _ in bounds[i]}),
+                    "unit": "dimensions",
+                    "dimensions": [entry for _, entry in bounds[i]],
+                },
+                "action_divergence": divergence[i],
+            }
+            for i in order
+        ],
+    }
+
+
+def extended_bounds(
+    items: Sequence[dict[str, Any]], spec: CohortSpec
+) -> list[list[tuple[int, dict[str, Any]]]]:
+    """Find the feature and action bounds each episode alone extends.
+
+    An episode extends a lower bound when its minimum is strictly below
+    every other episode's minimum, and an upper bound likewise with maxima,
+    so a tie with a peer extends nothing.
+
+    Parameters
+    ----------
+    items : Sequence[dict[str, Any]]
+        The cohort inputs' items.
+    spec : CohortSpec
+        The cohort, whose features then actions name the dimensions.
+
+    Returns
+    -------
+    list[list[tuple[int, dict[str, Any]]]]
+        Per item, one entry per extended bound, in native units,
+        each with the position of its dimension among features then actions.
+    """
+
+    declared = [*spec.features, *spec.actions]
+    found: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in items]
+    for d, feature in enumerate(declared):
+        selector = feature.channel
+        name = selector.feature + (
+            f"[{selector.index}]" if selector.index is not None else ""
+        )
+        if selector.instance is not None:
+            name += f" ({selector.instance})"
+        for side, key, beyond in (
+            ("lower", "native_min", lambda v, bound: v < bound),
+            ("upper", "native_max", lambda v, bound: v > bound),
+        ):
+            values = [item[key][d] for item in items]
+            for i, value in enumerate(values):
+                peers = [v for j, v in enumerate(values) if j != i and v is not None]
+                if value is None or not peers:
+                    continue
+                bound = min(peers) if side == "lower" else max(peers)
+                if beyond(value, bound):
+                    found[i].append(
+                        (
+                            d,
+                            {
+                                "channel": name,
+                                "side": side,
+                                "value": value,
+                                "peers_bound": bound,
+                                "unit": feature.unit,
+                            },
+                        )
+                    )
+    return found
+
+
+def earliest_smallest(d: Any, k: int) -> Any:
+    """Pick each row's k smallest columns, the earliest first among equal values.
+
+    Parameters
+    ----------
+    d : numpy.ndarray
+        Distances, one row per query.
+    k : int
+        How many columns to keep per row.
+
+    Returns
+    -------
+    numpy.ndarray
+        Per row, the kept column positions in ascending order,
+        or every column when a row has at most k.
+    """
+
+    import numpy as np
+
+    if d.shape[1] <= k:
+        return np.broadcast_to(np.arange(d.shape[1]), d.shape).copy()
+    kth = np.partition(d, k - 1, axis=1)[:, k - 1 : k]
+    below = d < kth
+    tied = d == kth
+    room = k - below.sum(axis=1, keepdims=True)
+    keep = below | (tied & (np.cumsum(tied, axis=1, dtype=np.int32) <= room))
+    return np.nonzero(keep)[1].reshape(len(d), k)
+
+
+def action_divergence(
+    items: Sequence[dict[str, Any]], spec: CohortSpec
+) -> list[dict[str, Any]]:
+    """Compare each episode's actions with its nearest peers' at similar states.
+
+    For each strided row of an episode, the nearest peer rows
+    by Euclidean distance on normalized features give an expected action;
+    the row's divergence is the root mean square difference from it,
+    in fractions of the declared action ranges.
+    The evidence window is the longest run of an episode's rows
+    above the 95th percentile of every row's divergence in the cohort.
+
+    Parameters
+    ----------
+    items : Sequence[dict[str, Any]]
+        The cohort inputs' items.
+    spec : CohortSpec
+        The cohort.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Per item, the mean divergence or the reason it is unavailable,
+        and the evidence window.
+    """
+
+    import numpy as np
+
+    def unavailable(reason: str) -> dict[str, Any]:
+        """Describe a divergence that cannot be computed."""
+
+        return {
+            "value": None,
+            "unit": "range fraction",
+            "reason": reason,
+            "window": None,
+        }
+
+    if not spec.actions:
+        return [unavailable("cohort declares no action features") for _ in items]
+
+    # Step 1: take each episode's strided rows with every action finite.
+    picked = []
+    for item in items:
+        usable = np.flatnonzero(np.isfinite(item["actions"]).all(axis=1))
+        if len(usable):
+            k = min(len(usable), spec.divergence_rows)
+            usable = usable[
+                np.unique(np.linspace(0, len(usable) - 1, k).round().astype(int))
+            ]
+        picked.append(usable)
+    # The pool runs in episode id then source row order, and ties between
+    # equally near rows go to the earliest, so the listed order of the cohort's
+    # episodes cannot change a value.
+    by_id = sorted(range(len(items)), key=lambda i: items[i]["id"])
+    pool_x = np.concatenate([items[i]["x"][picked[i]] for i in by_id])
+    pool_a = np.concatenate([items[i]["actions"][picked[i]] for i in by_id])
+    owner = np.concatenate([np.full(len(picked[i]), i) for i in by_id])
+    neighbors = spec.divergence_neighbors
+
+    # Step 2: per row, the mean action of its nearest peer rows.
+    per_row: list[Any] = []
+    for i, (item, p) in enumerate(zip(items, picked, strict=True)):
+        if not len(p) or int((owner != i).sum()) < neighbors:
+            per_row.append(None)
+            continue
+        query = item["x"][p]
+        expected = np.empty((len(query), pool_a.shape[1]))
+        for start in range(0, len(query), QUERY_CHUNK):
+            block = query[start : start + QUERY_CHUNK]
+            best_d = np.empty((len(block), 0))
+            best_j = np.empty((len(block), 0), dtype=np.int64)
+            for pool_start in range(0, len(pool_x), POOL_CHUNK):
+                stop = pool_start + POOL_CHUNK
+                pool = pool_x[pool_start:stop]
+                # Squared distances in place, without a rows x rows x features array.
+                d = block @ pool.T
+                d *= -2
+                d += (block**2).sum(1)[:, None]
+                d += (pool**2).sum(1)[None, :]
+                np.maximum(d, 0, out=d)
+                d[:, owner[pool_start:stop] == i] = np.inf
+                kept = earliest_smallest(d, neighbors)
+                # Earlier chunks hold earlier pool rows, so the merged columns
+                # stay in pool order for the tie rule.
+                merged_d = np.concatenate(
+                    [best_d, np.take_along_axis(d, kept, axis=1)], axis=1
+                )
+                merged_j = np.concatenate([best_j, kept + pool_start], axis=1)
+                del d
+                kept = earliest_smallest(merged_d, neighbors)
+                best_d = np.take_along_axis(merged_d, kept, axis=1)
+                best_j = np.take_along_axis(merged_j, kept, axis=1)
+            expected[start : start + len(block)] = pool_a[best_j].mean(axis=1)
+        actual = item["actions"][p]
+        per_row.append(np.sqrt(np.mean((actual - expected) ** 2, axis=1)))
+
+    # Step 3: the cohort-wide threshold and each episode's longest run above it.
+    computed = [r for r in per_row if r is not None]
+    threshold = float(np.percentile(np.concatenate(computed), 95)) if computed else None
+    found = []
+    for item, p, rows in zip(items, picked, per_row, strict=True):
+        if rows is None:
+            found.append(
+                unavailable(
+                    "no rows with finite actions"
+                    if not len(p)
+                    else f"fewer than {neighbors} peer rows with finite actions"
+                )
+            )
+            continue
+        window = None
+        run_start, best = None, (0, None, None)
+        for j, above in enumerate([*(rows > threshold), False]):
+            if above and run_start is None:
+                run_start = j
+            elif not above and run_start is not None:
+                if j - run_start > best[0]:
+                    best = (j - run_start, run_start, j - 1)
+                run_start = None
+        if best[1] is not None:
+            first, last = p[best[1]], p[best[2]]
+            window = {
+                "start_s": float(item["times"][first]),
+                "end_s": float(item["times"][last]),
+                "source_rows": [int(item["rows"][first]), int(item["rows"][last])],
+            }
+        found.append(
+            {
+                "value": float(np.mean(rows)),
+                "unit": "range fraction",
+                "reason": None,
+                "window": window,
+            }
+        )
+    return found
 
 
 def run_dataset_diagnostics(
