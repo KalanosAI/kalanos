@@ -600,6 +600,13 @@ gate:
   # the task's own behaviour rather than a coincidence.
   task_trait_min_episodes: 20
 
+# Paired command tracking (docs/DIAGNOSTICS.md, "Paired tracking"). Candidate,
+# unconfirmed: set from lerobot/aloha_static_coffee alone, where it separates the
+# left gripper (dataset mean 0.073) from the right (0.0231). In each channel's
+# native units; above it, the episode goes to review. Never blocks.
+diagnostic_reviews:
+  paired_tracking_max_mean_abs_error: 0.05
+
 # The cutoff for each family's count of low episodes on the dataset score.
 low_episode_score: 70
 

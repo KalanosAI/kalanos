@@ -81,5 +81,6 @@ def tracking_preview(result: DiagnosticResult) -> dict[str, Any] | None:
         "expected": points(expected),
         "observed": points(observed),
         "samples": len(samples),
-        "unit": result.measurements.get("native_unit", ""),
+        # Paired tracking resolves no unit on most datasets.
+        "unit": result.measurements.get("native_unit") or "native units",
     }

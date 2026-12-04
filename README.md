@@ -6,6 +6,7 @@ Training a robot on ungraded data means finding flatlined sensors, dropped sampl
 
 - Scores LeRobot, HDF5, MCAP/ROS 2, CSV, and JSON datasets from 0–100 where the evidence supports a score. Decides every episode: pass, blocked, review, or unknown.
 - Finds flatlined channels, dropped samples, clock jitter, and noisy commands. Each finding names the episode, stream, and channel behind it.
+- Measures command tracking: `mean |action - state|` per action channel paired by name with its position state, in the channels' native units. Above 0.05, the episode goes to [review](https://github.com/KalanosAI/kalanos/blob/main/docs/DIAGNOSTICS.md#paired-tracking-default).
 - Writes an HTML report to inspect and JSON to automate. Gate CI with `--fail-on`.
 - Runs on your machine. Nothing is uploaded unless you publish, and local audits need no account or API key.
 - Publishing to [hub.kalanos.ai](https://hub.kalanos.ai) is opt-in. You get a public report and a badge for the dataset card.

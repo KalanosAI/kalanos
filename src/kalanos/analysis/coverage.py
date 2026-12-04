@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 
 # Internal
+from kalanos.analysis.diagnostics.paired import ID_PREFIX as PAIRED_PREFIX
 from kalanos.analysis.metrics.registry import registered_metrics
 from kalanos.analysis.metrics.vision import CORE_METRICS, is_camera_footage
 from kalanos.analysis.models.binding import (
@@ -383,8 +384,14 @@ def episode_coverage(
         row(f"diagnostics.{r.kind}.{r.id}", "episode", [(r.availability, r.reason)])
         for r in diagnostics
     ]
+    # Paired tracking pairs channels by name, without validated bindings,
+    # so it can neither establish `action_consistency` nor withhold it.
     by_kind = {
-        kind: [r for r in diagnostics if r.kind == kind]
+        kind: [
+            r
+            for r in diagnostics
+            if r.kind == kind and not r.id.startswith(PAIRED_PREFIX)
+        ]
         for kind in ("timing", "tracking", "motion", "vision", "windows")
     }
 
