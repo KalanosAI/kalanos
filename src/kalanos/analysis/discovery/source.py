@@ -14,7 +14,13 @@ from kalanos.analysis.hosts import LOCAL_PROTOCOLS, hosts
 
 # Internal
 from kalanos.analysis.models.discovery import SourceInfo, SourceLimits
-from kalanos.analysis.models.errors import SourceTooLarge, SourceUnavailable
+from kalanos.analysis.models.errors import (
+    NoFilesMatched,
+    SourceTooLarge,
+    SourceUnavailable,
+)
+from kalanos.analysis.models.file_filter import FileFilter
+from kalanos.analysis.models.provenance import FileSelection
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -22,19 +28,25 @@ from kalanos.analysis.models.errors import SourceTooLarge, SourceUnavailable
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
-def resolve_source(path: str | os.PathLike[str] | UPath) -> tuple[UPath, SourceInfo]:
+def resolve_source(
+    path: str | os.PathLike[str] | UPath, files: FileFilter | None = None
+) -> tuple[UPath, SourceInfo, FileSelection | None]:
     """Turn what the user typed into the root to walk, and describe that root.
 
     Parameters
     ----------
     path : str, PathLike or UPath
         A local path, any UPath, or a reference to a hosted dataset.
+    files : FileFilter or None
+        Count only the files under the root it keeps.
 
     Returns
     -------
-    tuple[UPath, SourceInfo]
+    tuple[UPath, SourceInfo, FileSelection or None]
         The root to grade, pinned to one commit when its host versions it,
-        and its description.
+        its description, and the files `files` matched and left out.
+        Under `files`, the description's size and file count total
+        the matched files only. The third item is `None` without `files`.
 
     Raises
     ------
@@ -42,16 +54,38 @@ def resolve_source(path: str | os.PathLike[str] | UPath) -> tuple[UPath, SourceI
         If the path does not exist, or a hosted dataset cannot be read:
         the repository or revision is missing, gated or private,
         or the extra its host needs is not installed.
+    NoFilesMatched
+        If `files` keeps no file under the root.
     """
 
     for host in hosts():
         resolved = host.resolve(str(path))
         if resolved is not None:
-            return resolved
-    return _resolve_path(path)
+            root, source, listing = resolved
+            break
+    else:
+        root, source, listing = _resolve_path(path)
+    if files is None:
+        return root, source, None
+
+    kept = [size for relative, size in listing if files.keeps(relative)]
+    if not kept:
+        raise NoFilesMatched(f"{root}: no file matches {files}")
+    selection = FileSelection(
+        include=list(files.include),
+        exclude=list(files.exclude),
+        matched=len(kept),
+        left_out=len(listing) - len(kept),
+    )
+    source = source.model_copy(
+        update={"size_bytes": sum(kept), "file_count": len(kept)}
+    )
+    return root, source, selection
 
 
-def _resolve_path(path: str | os.PathLike[str] | UPath) -> tuple[UPath, SourceInfo]:
+def _resolve_path(
+    path: str | os.PathLike[str] | UPath,
+) -> tuple[UPath, SourceInfo, list[tuple[str, int]]]:
     """Describe a root fsspec reads as-is, and total up what it holds.
 
     Parameters
@@ -61,8 +95,9 @@ def _resolve_path(path: str | os.PathLike[str] | UPath) -> tuple[UPath, SourceIn
 
     Returns
     -------
-    tuple[UPath, SourceInfo]
-        The root, unchanged, and its description.
+    tuple[UPath, SourceInfo, list[tuple[str, int]]]
+        The root, unchanged, its description, and its files as `Host.resolve`
+        lists them: `/`-joined path under the root and size in bytes.
 
     Raises
     ------
@@ -74,16 +109,23 @@ def _resolve_path(path: str | os.PathLike[str] | UPath) -> tuple[UPath, SourceIn
     root = path if isinstance(path, UPath) else UPath(path)
     if not root.exists():
         raise SourceUnavailable(f"{root} does not exist")
-    files = [p for p in root.rglob("*") if p.is_file()] if root.is_dir() else [root]
+    if root.is_dir():
+        listing = [
+            ("/".join(p.relative_to(root).parts), p.stat().st_size)
+            for p in root.rglob("*")
+            if p.is_file()
+        ]
+    else:
+        listing = [(root.name, root.stat().st_size)]
     source = SourceInfo(
         uri=str(root),
         # A local UPath may report "", "file" or "local";
         # one spelling keeps is_remote honest.
         protocol="file" if root.protocol in LOCAL_PROTOCOLS else root.protocol,
-        size_bytes=sum(p.stat().st_size for p in files),
-        file_count=len(files),
+        size_bytes=sum(size for _, size in listing),
+        file_count=len(listing),
     )
-    return root, source
+    return root, source, listing
 
 
 def enforce_limits(source: SourceInfo, limits: SourceLimits) -> None:

@@ -40,6 +40,7 @@ from kalanos.analysis.models.compact_keys import encode_keys
 from kalanos.analysis.models.discovery import SourceLimits
 from kalanos.analysis.models.eligibility import EligibilityStatus
 from kalanos.analysis.models.errors import KalanosError
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.legacy import LegacyReport, load_any
 from kalanos.analysis.models.metrics import Family
 from kalanos.analysis.models.provenance import ExecutionTier
@@ -198,7 +199,8 @@ def grade(
             help=(
                 "Refuse a remote dataset larger than this. "
                 "Defaults to KALANOS_REMOTE_MAX_BYTES (20 GB). "
-                "Not applied with --episodes."
+                "Not applied with --episodes. "
+                "Under --include/--exclude, only the matched files count."
             ),
         ),
     ] = None,
@@ -209,7 +211,8 @@ def grade(
             help=(
                 "Refuse a remote dataset with more files than this. "
                 "Defaults to KALANOS_REMOTE_MAX_FILES (10,000). "
-                "Not applied with --episodes."
+                "Not applied with --episodes. "
+                "Under --include/--exclude, only the matched files count."
             ),
         ),
     ] = None,
@@ -320,6 +323,27 @@ def grade(
             ),
         ),
     ] = None,
+    include: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--include",
+            help=(
+                "Grade only the files whose path under PATH matches this glob. "
+                "Repeatable. * stays within a folder, ** spans folders, "
+                "and a pattern without / matches the file name at any depth."
+            ),
+        ),
+    ] = None,
+    exclude: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude",
+            help=(
+                "Leave out the files whose path under PATH matches this glob, "
+                "even when --include matches it. Repeatable."
+            ),
+        ),
+    ] = None,
     fail_on: Annotated[
         str,
         typer.Option(
@@ -400,10 +424,12 @@ def grade(
         Refuse a remote dataset whose listed size is over this many gigabytes.
         `None` falls back to `Settings.remote_max_bytes`.
         Not applied with `episodes`.
+        Under `include`/`exclude`, only the matched files count.
     max_remote_files : int or None
         Refuse a remote dataset listing more files than this.
         `None` falls back to `Settings.remote_max_files`.
         Not applied with `episodes`.
+        Under `include`/`exclude`, only the matched files count.
     vision_samples : int or None
         Frames sharpness and exposure sample per camera,
         and 1 s windows the frozen-frame metric reads.
@@ -435,6 +461,12 @@ def grade(
     episodes : str or None
         The `episode_index` values to grade, as ids and inclusive ranges
         (`0,5:10`, `100:`, `:20`). `None` grades every episode.
+    include : list[str] or None
+        Globs over the paths under `path`: only the files one matches are graded.
+        `None` keeps every file.
+    exclude : list[str] or None
+        Globs over the paths under `path`: the files one matches are left out,
+        even when an `include` glob matches them.
     fail_on : str
         Comma-separated eligibility statuses that fail the audit.
     publish : bool
@@ -460,6 +492,9 @@ def grade(
         The reason goes to stderr and nothing is written to stdout.
         Code 2 also when `episodes` is malformed, combined with `publish`,
         or names episodes of a source whose adapter can't select them,
+        when an `include` or `exclude` glob is empty or starts with `/`,
+        either is combined with `publish`, they match no file,
+        or they leave out some of the files of a folder an adapter reads as one dataset,
         when `name` is passed without `publish`,
         when `publish` is set and the key, the hub URL or `name` is refused
         before grading, or when publishing the graded report failed.
@@ -471,6 +506,16 @@ def grade(
         selection = EpisodeSelection.parse(episodes) if episodes is not None else None
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="'--episodes'") from exc
+    try:
+        file_filter = (
+            FileFilter.parse(include or [], exclude or [])
+            if include or exclude
+            else None
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(
+            str(exc), param_hint="'--include' / '--exclude'"
+        ) from exc
     # typer's range is closed; `VisionSpec.summary_ratio` must be above 0.
     if vision_summary_ratio == 0:
         raise typer.BadParameter(
@@ -503,6 +548,12 @@ def grade(
         raise typer.Exit(code=2)
     if publish and selection is not None:
         print("kalanos: --episodes can't be combined with --publish", file=sys.stderr)
+        raise typer.Exit(code=2)
+    if publish and file_filter is not None:
+        print(
+            "kalanos: --include and --exclude can't be combined with --publish",
+            file=sys.stderr,
+        )
         raise typer.Exit(code=2)
     if compact and report is None and not as_json and not publish:
         print(
@@ -563,6 +614,7 @@ def grade(
                 vision_summary_ratio=vision_summary_ratio,
                 hash_source=hash_source,
                 episodes=selection,
+                files=file_filter,
                 keep_episodes=report is not None and report.suffix.lower() != ".json",
             )
     except KalanosError as exc:

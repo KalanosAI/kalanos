@@ -14,6 +14,7 @@ form is pinned here rather than left to a default.
 import csv
 import importlib.metadata
 import json
+import shutil
 from importlib import resources
 from pathlib import Path
 
@@ -123,6 +124,15 @@ def _half_weighted_family_policy() -> dict:
         "integrity.flatline_pct"
     )
     return payload
+
+
+def _recordings(root: Path) -> Path:
+    """Lay out `run_a.csv`, `run_b.csv` and `day1/x_a.csv` under `root`."""
+
+    for name in ("run_a.csv", "run_b.csv", "day1/x_a.csv"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(CSV_FIXTURE.read_bytes())
+    return root
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -945,3 +955,70 @@ def test_a_selection_of_an_empty_folder_has_nothing_to_grade(tmp_path):
 
     assert result.exit_code == 2
     assert "nothing to grade" in result.stderr
+
+
+def test_include_grades_a_folder(tmp_path):
+    """Verify repeated `--include` flags grade a folder and exit 0."""
+
+    root = _recordings(tmp_path)
+
+    result = runner.invoke(
+        app,
+        ["grade", str(root), "--include", "run_a.csv", "--include", "x_a.csv"],
+        color=False,
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert "2 of 3 files" in result.stdout
+
+
+def test_patterns_matching_no_file_exit_2(tmp_path):
+    """Verify patterns that keep nothing exit 2 and say so."""
+
+    root = _recordings(tmp_path)
+
+    result = runner.invoke(app, ["grade", str(root), "--include", "*.mcap"])
+
+    assert result.exit_code == 2
+    assert "no file matches --include *.mcap" in result.stderr
+
+
+def test_an_empty_pattern_exits_2_before_grading(monkeypatch, tmp_path):
+    """Verify `--include ""` is a usage error and nothing is graded."""
+
+    graded = []
+    monkeypatch.setattr(api, "_grade", lambda *args, **kwargs: graded.append(1))
+
+    result = runner.invoke(app, ["grade", str(tmp_path), "--include", ""])
+
+    assert result.exit_code == 2
+    assert "can't be empty" in result.stderr
+    assert not graded
+
+
+def test_patterns_cannot_be_published(monkeypatch, tmp_path):
+    """Verify `--exclude` with `--publish` exits 2 before grading."""
+
+    graded = []
+    monkeypatch.setattr(api, "_grade", lambda *args, **kwargs: graded.append(1))
+
+    result = runner.invoke(
+        app, ["grade", str(tmp_path), "--exclude", "*.csv", "--publish"]
+    )
+
+    assert result.exit_code == 2
+    assert "--include and --exclude can't be combined with --publish" in result.stderr
+    assert not graded
+
+
+def test_patterns_splitting_a_lerobot_folder_exit_2(tmp_path):
+    """Verify leaving out part of a LeRobot folder exits 2, pointing to `--episodes`."""
+
+    shutil.copytree(str(LEROBOT_FIXTURE), tmp_path / "ds")
+
+    result = runner.invoke(
+        app, ["grade", str(tmp_path), "--exclude", "ds/meta/episodes/**"]
+    )
+
+    assert result.exit_code == 2
+    assert "--episodes" in result.stderr

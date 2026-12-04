@@ -12,6 +12,13 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `datasets[].selection` | `SourceSelection` or `null` | What a selected run graded from that source. `null` for a run over every episode. |
 | `SourceSelection.graded` | `int` | Episodes the source yielded from the selection. |
 | `SourceSelection.missing` | `list[str]` | Selected ids the source does not hold, as `N` or `A:B`. An open range `A:` with no episode found in it is listed as `A:`; it adds nothing to `inventory.unresolved` but leaves `inventory.complete` `false`. |
+| `inventory.files` | `FileSelection` or `null` | The `kalanos grade --include`/`--exclude` patterns the run applied, with the files under the input they matched and left out. `null` for a run over every file. |
+| `FileSelection.include` | `list[str]` | The `--include` patterns, as typed. Empty when only `--exclude` was given. |
+| `FileSelection.exclude` | `list[str]` | The `--exclude` patterns, as typed. |
+| `FileSelection.matched` | `int` | Files under the input the patterns kept. Includes hidden files the patterns keep, which discovery still skips as hidden. |
+| `FileSelection.left_out` | `int` | Files under the input the patterns left out, hidden ones included. None of them was read, and none is listed in `skipped`. |
+| `skipped[].reason` | `"symlink_not_filtered"` | Takes a new value: under `--include`/`--exclude`, a symlink to a directory outside any hidden folder, wherever the patterns point. Its files can't be listed, so they can't be matched against the patterns, and it is not graded. Without a filter it is graded as before. |
+| `run.source.scope` | `"matched"` | Takes a new value: a `--hash-source` digest under `--include`/`--exclude`, covering every file the patterns kept, read or not. `kalanos compare` treats it as a different source from a `complete` digest of the same input. |
 | `CohortSpec.actions` | `list[CohortFeature]` | Action channels compared between peers. They share the features' source rows and relative times. Defaults to none. |
 | `CohortSpec.min_peer_episodes` | `int` | The fewest episodes with a finite row for peer comparison and for `cohort_outliers` distances, which used a fixed 5. Defaults to 5, at least 3. |
 | `CohortSpec.divergence_rows` | `int` | The most evenly strided rows per episode in action divergence. Defaults to 256, from 8 to 4096. |
@@ -20,7 +27,9 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 
 A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
 
-An 8.3.0 report loads unchanged: `inventory.selection` and `datasets[].selection` are `null`, its cohort specifications take the defaults, and its cohort results have no `peer_comparison`. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
+Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the `matched` scope.
+
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, and its cohort results have no `peer_comparison`. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 

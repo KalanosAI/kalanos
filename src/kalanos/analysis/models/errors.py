@@ -28,6 +28,17 @@ class SelectionUnsupported(KalanosError):
     """`--episodes` names episodes in a source whose adapter can't select them."""
 
 
+class NoFilesMatched(KalanosError):
+    """`--include`/`--exclude` match no file under the input; nothing was read."""
+
+
+class FilterSplitsDataset(KalanosError):
+    """An adapter reads a folder as one dataset, and the patterns leave out some files.
+
+    Only a whole dataset can be filtered: all of its files, or none.
+    """
+
+
 class MappingOverrideError(KalanosError):
     """A per-run mapping override could not be applied.
 

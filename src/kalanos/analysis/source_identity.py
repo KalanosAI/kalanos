@@ -12,6 +12,7 @@ from typing import Any
 
 # Internal
 from kalanos.analysis.models.errors import SourceUnavailable
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.provenance import HashScope, SourceEvidence, content_digest
 
 
@@ -27,7 +28,9 @@ CANONICALIZATION = "sorted-relative-path-content-sha256-v1"
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
-def hash_local_source(root: Any) -> SourceEvidence:
+def hash_local_source(
+    root: Any, file_filter: FileFilter | None = None
+) -> SourceEvidence:
     if getattr(root, "protocol", "") not in ("", "file", "local"):
         raise SourceUnavailable("complete hashing requires a materialized local source")
     path = Path(root)
@@ -49,6 +52,16 @@ def hash_local_source(root: Any) -> SourceEvidence:
                     if (Path(directory) / name).is_symlink():
                         raise OSError("source hashing refuses symlinks")
                 files.extend(Path(directory) / name for name in names)
+        if file_filter is not None:
+            files = [
+                file
+                for file in files
+                if file_filter.keeps(
+                    "/".join(file.relative_to(path).parts)
+                    if path.is_dir()
+                    else file.name
+                )
+            ]
         entries = []
         for file in sorted(files):
             if not file.is_file():
@@ -74,7 +87,7 @@ def hash_local_source(root: Any) -> SourceEvidence:
         if not files:
             raise OSError("source contains no regular files to hash")
         return SourceEvidence(
-            scope=HashScope.COMPLETE,
+            scope=HashScope.COMPLETE if file_filter is None else HashScope.MATCHED,
             canonicalization=CANONICALIZATION,
             digest=content_digest(entries),
             covered_inputs=len(entries),

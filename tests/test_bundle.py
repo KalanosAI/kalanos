@@ -378,9 +378,11 @@ def test_bundle_resource_limits_are_enforced_before_adapter_reads(monkeypatch):
         size_bytes=100,
         file_count=10,
     )
-    monkeypatch.setattr(api, "resolve_source", lambda path: (UPath(FIXTURE), fake))
     monkeypatch.setattr(
-        benchmark, "resolve_source", lambda path: (UPath(FIXTURE), fake)
+        api, "resolve_source", lambda path, files=None: (UPath(FIXTURE), fake, None)
+    )
+    monkeypatch.setattr(
+        benchmark, "resolve_source", lambda path: (UPath(FIXTURE), fake, None)
     )
     bundle = Bundle.model_validate({"execution": {"limits": {"max_bytes": 99}}})
     with pytest.raises(SourceTooLarge):
