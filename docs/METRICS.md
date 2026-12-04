@@ -523,14 +523,15 @@ Whether Kalanos read the file the way its format declares it. The metrics run at
 
 ## calibration and annotation
 
-Two families the taxonomy supports. `annotation` holds two metrics; `calibration` has none yet.
+Two families the taxonomy supports. `annotation` holds three metrics; `calibration` has none yet.
 
 | Metric | Family | Level | Unit | Definition | Threshold |
 |---|---|---|---|---|---|
 | `task_instruction_missing` | annotation | EPISODE | flag | The episode carries no task instruction, or only an empty or whitespace one. **Not applicable** when no episode in the dataset carries one: a dataset never annotated with language is not missing anything. | Report-only under the default policy: the report lists the episodes without one in a `task_instruction_missing` dataset warning. `language_conditioned` blocks them. Whenever any episode carries an instruction, the report also adds a `task_label_not_assessed` dataset warning, since no metric checks that an instruction matches what the episode records. |
+| `task_instruction_generic` | annotation | EPISODE | flag | Any non-blank instruction of the episode is too vague to tell a policy what to do. Each is normalised (lowercased, inner whitespace collapsed, trailing `.!?,;:` dropped) and is generic when it matches a placeholder (`do the task`, `default task`, `none`, `null`, `n/a`, `todo`) or is punctuation alone, or else is a single word: `Hold` is flagged, `Pick up the red cube` and `Fold towel` are not. The evidence lists each generic instruction as written with the rule it matched (`placeholder` or `one_word`). **Not applicable** when no episode in the dataset carries an instruction, or when this episode carries only blank ones, which `task_instruction_missing` reports. | Report-only, no band: a vague instruction is something to inspect, not a defect, and a one-word label can be specific. |
 | `episode_end_not_done` | annotation | EPISODE | flag | The episode's last row, in source order, has `next.done=false`. **Not applicable** when the episode carries no Boolean `next.done` column, its data was not read, or its last row's `next.done` is null. | Report-only: a dataset step sends the episode to review, and only when at least one episode in the dataset ends with `next.done=true`. The finding names the last row's `frame_index`. |
 
-Instructions are read by the adapters — LeRobot v2/v3 from each episode's task list in `meta/`, HDF5 from an episode group's `task`, `language_instruction`, `instruction`, `lang` or `language` attribute — and every episode's instructions are in the report (`tasks`), so a reader sees what each was told. What counts as a placeholder instruction beyond an empty one is left for real recordings to show.
+Instructions are read by the adapters — LeRobot v2/v3 from each episode's task list in `meta/`, HDF5 from an episode group's `task`, `language_instruction`, `instruction`, `lang` or `language` attribute — and every episode's instructions are in the report (`tasks`), so a reader sees what each was told. The placeholder list and one-word rule of `task_instruction_generic` are uncalibrated candidates, and a blank instruction is left to `task_instruction_missing`.
 
 `calibration` asks whether what is needed to interpret the data is present: frame conventions documented, camera intrinsics recorded, filter cutoffs stated, extrinsics available. The reference type catalogue names these repeatedly as quality concerns, and they are checks on metadata rather than on signals.
 
@@ -589,7 +590,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `dark_frame_pct` | default | — | — | reported, no band |
 | `bright_frame_pct` | default | — | — | reported, no band |
 
-Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
+Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `task_instruction_generic`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
 
 An episode counts each metric once, at its worst channel, stream or camera. Its family scores are weighted means of those metrics, and its score is a weighted mean of its family scores, renormalised over the families that scored, minus a capped penalty per distinct failing metric. The dataset averages its episodes.
 
@@ -729,6 +730,7 @@ The report records, per metric, how many subjects it graded and how many it flag
 | schema | `stats_mismatch_count` | none, report-only | false |
 | schema | `element_count_mismatch_count` | 0, a contract gate that never moves the score | false |
 | annotation | `task_instruction_missing` | 5 | true |
+| annotation | `task_instruction_generic` | none, report-only | false |
 | annotation | `episode_end_not_done` | none, report-only | false |
 
 Family weights: integrity 3, timing 2, motion 2, vision 2, annotation 1.

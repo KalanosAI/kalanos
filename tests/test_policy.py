@@ -137,6 +137,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "schema.stats_mismatch_count":         None,
     "schema.element_count_mismatch_count": 0,
     "annotation.task_instruction_missing": 5,
+    "annotation.task_instruction_generic": None,
     "annotation.episode_end_not_done":     None,
 }
 # fmt: on
@@ -953,6 +954,15 @@ def test_the_default_policy_leaves_the_instruction_metric_report_only():
     """Verify the default policy marks task_instruction_missing report-only."""
 
     assert _entry(load_default_policy(), "task_instruction_missing").report_only is True
+
+
+@pytest.mark.parametrize("name", ["default", "language_conditioned"])
+def test_the_generic_instruction_metric_is_report_only(name):
+    """Verify both shipped policies leave task_instruction_generic report-only."""
+
+    policy = load_default_policy() if name == "default" else load_policy(Path(name))
+
+    assert _entry(policy, "task_instruction_generic").report_only is True
 
 
 def test_the_language_conditioned_policy_grades_the_instruction_metric():

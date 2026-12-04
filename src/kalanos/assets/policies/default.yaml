@@ -566,6 +566,10 @@ metrics:
     core: true
     report_only: true
 
+  # Report-only: a vague instruction is shown for inspection, and the placeholder list and one-word rule are uncalibrated.
+  annotation.task_instruction_generic:
+    report_only: true
+
   # A dataset step sends an episode to review when its last row has next.done=false and another episode ends with next.done=true; the metric itself only reports.
   annotation.episode_end_not_done:
     report_only: true
