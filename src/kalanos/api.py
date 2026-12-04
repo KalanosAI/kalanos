@@ -28,6 +28,7 @@ from kalanos.analysis.models.binding import Bundle
 from kalanos.analysis.models.dictionary import Dictionary
 from kalanos.analysis.models.discovery import SourceLimits
 from kalanos.analysis.models.errors import NothingToGrade, SourceUnavailable
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.legacy import load_any as load_report
 from kalanos.analysis.models.policy import Policy
 from kalanos.analysis.models.provenance import (
@@ -250,6 +251,7 @@ def _grade(
     tier: ExecutionTier | None = None,
     hash_source: bool = False,
     episodes: EpisodeSelection | None = None,
+    files: FileFilter | None = None,
     keep_episodes: bool,
 ) -> Report | StreamedReport:
     """Grade a recording or a folder, as `grade` does, choosing how episodes are held.
@@ -266,6 +268,9 @@ def _grade(
         Grade only the episodes whose `episode_index` it holds.
         The remote size limits are then not applied,
         and read-ahead follows `_readahead_blocks`.
+    files : FileFilter or None
+        Grade only the files under `path` it keeps.
+        The remote size limits and `hash_source` then measure those files alone.
     keep_episodes : bool
         Return a `Report` holding every graded episode.
         Unset, a `StreamedReport` holds them as compressed JSON.
@@ -281,6 +286,10 @@ def _grade(
         As `grade` raises them.
     SelectionUnsupported
         If `episodes` is given and a source's adapter can't select episodes.
+    NoFilesMatched
+        If `files` keeps no file under `path`; nothing was read.
+    FilterSplitsDataset
+        If `files` leaves out some of the files of a folder an adapter claims.
     ValueError, MappingOverrideError, ConfigurationError, MixedWeights
         As `grade` raises them.
     """
@@ -295,7 +304,7 @@ def _grade(
 
     # Step 1: resolve what was typed into a root, and refuse an oversized remote one,
     # before the policy and dictionary load.
-    root, source = resolve_source(path)
+    root, source, file_selection = resolve_source(path, files)
     settings = get_settings()
     if limits is None:
         limits = SourceLimits(
@@ -362,7 +371,7 @@ def _grade(
         bundle=config.bundle_id,
     )
 
-    source_before = hash_local_source(root) if hash_source else None
+    source_before = hash_local_source(root, files) if hash_source else None
 
     # Step 4: run the pipeline. Every file ends up analysed, skipped or unresolved,
     # so an empty report means the path itself held nothing.
@@ -386,6 +395,7 @@ def _grade(
                 full_frame_scan=vision.full_frame_scan,
                 vision=vision,
                 select=episodes,
+                files=file_selection,
                 keep_episodes=keep_episodes,
             )
     finally:
@@ -400,7 +410,7 @@ def _grade(
     if not (graded or report.skipped or report.unresolved or selected):
         raise NothingToGrade(f"{root} contains nothing to grade")
     if hash_source:
-        source_after = hash_local_source(root)
+        source_after = hash_local_source(root, files)
         if source_before != source_after:
             raise SourceUnavailable("source changed during analysis; report withheld")
         source_after.revision = source.revision

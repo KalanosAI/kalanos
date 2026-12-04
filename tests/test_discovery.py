@@ -17,6 +17,7 @@ from upath import UPath
 # Internal
 from kalanos.analysis.discovery.walk import walk_folder
 from kalanos.analysis.models.discovery import SkippedSource, SkipReason, SourceCandidate
+from kalanos.analysis.models.file_filter import FileFilter
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -25,6 +26,20 @@ from kalanos.analysis.models.discovery import SkippedSource, SkipReason, SourceC
 
 
 FIXTURES_DIR = UPath(__file__).parent / "fixtures"
+
+
+# ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
+# ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
+# ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
+
+
+def _filter_tree(tmp_path: Path) -> UPath:
+    """Lay out four CSV files in three folders, and a hidden `.cache/x`."""
+
+    for name in ("run_a.csv", "run_b.csv", "day1/x_a.csv", "calib/c_a.csv", ".cache/x"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("t,x\n0,1\n")
+    return UPath(tmp_path)
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -250,3 +265,104 @@ def test_a_dot_named_root_is_still_walked(tmp_path):
     assert any(
         isinstance(i, SourceCandidate) and i.path.name == "data.csv" for i in found
     )
+
+
+def test_a_filter_lists_only_kept_files_and_never_skips_the_rest(tmp_path):
+    """Verify left-out files are neither candidates nor skips, nor their folder."""
+
+    root = _filter_tree(tmp_path)
+
+    found = walk_folder(root, FileFilter(include=("*_a.csv",), exclude=("**/calib/*",)))
+
+    names = {item.path.relative_to(root).as_posix() for item in found}
+    assert names == {".", "run_a.csv", "day1", "day1/x_a.csv"}
+    assert not any(isinstance(item, SkippedSource) for item in found)
+
+
+def test_a_folder_with_a_left_out_file_below_it_is_marked(tmp_path):
+    """Verify `filtered_inside` is set on a folder missing a file, and only there."""
+
+    root = _filter_tree(tmp_path)
+
+    found = walk_folder(root, FileFilter(exclude=("run_b.csv",)))
+
+    marked = {
+        item.path.relative_to(root).as_posix(): item.filtered_inside
+        for item in found
+        if isinstance(item, SourceCandidate) and item.path.is_dir()
+    }
+    assert marked == {".": True, "day1": False, "calib": False}
+
+
+def test_a_left_out_hidden_file_marks_no_folder(tmp_path):
+    """Verify a left-out hidden file, never graded anyway, marks no folder."""
+
+    root = _filter_tree(tmp_path)
+
+    found = walk_folder(root, FileFilter(include=("**/*.csv",)))
+
+    root_item = next(i for i in found if i.path == root)
+    assert isinstance(root_item, SourceCandidate)
+    assert root_item.filtered_inside is False
+    assert not any(".cache" in str(item.path) for item in found)
+
+
+def test_a_kept_hidden_file_is_still_skipped_as_hidden(tmp_path):
+    """Verify a hidden entry a pattern keeps is still one hidden skip.
+
+    The root holds no other kept file, so it is not offered to an adapter.
+    """
+
+    root = _filter_tree(tmp_path)
+
+    found = walk_folder(root, FileFilter(include=(".cache/*",)))
+
+    assert [(i.path.name, getattr(i, "reason", None)) for i in found] == [
+        (".cache", SkipReason.HIDDEN),
+    ]
+
+
+def test_a_symlinked_folder_is_a_skip_under_a_filter(tmp_path):
+    """Verify a symlink to a directory is reported, since its files can't be matched."""
+
+    root = _filter_tree(tmp_path / "root")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "y_a.csv").write_text("t,x\n0,1\n")
+    (root / "linked").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+
+    found = walk_folder(root, FileFilter(exclude=("*.tmp",)))
+
+    skips = [(i.path.name, i.reason) for i in found if isinstance(i, SkippedSource)]
+    assert ("linked", SkipReason.SYMLINK_NOT_FILTERED) in skips
+    assert not any("y_a.csv" in str(item.path) for item in found)
+
+
+def test_a_symlinked_folder_is_a_skip_even_where_the_patterns_leave_all_out(tmp_path):
+    """Verify a link inside an excluded folder is still reported.
+
+    Its files can't be listed, so whether a pattern would keep one can't be told.
+    """
+
+    root = _filter_tree(tmp_path / "root")
+    (tmp_path / "elsewhere").mkdir()
+    (root / "calib" / "linked").symlink_to(
+        tmp_path / "elsewhere", target_is_directory=True
+    )
+
+    found = walk_folder(root, FileFilter(exclude=("calib/**",)))
+
+    skips = [(i.path.name, i.reason) for i in found if isinstance(i, SkippedSource)]
+    assert ("linked", SkipReason.SYMLINK_NOT_FILTERED) in skips
+
+
+def test_a_symlinked_folder_is_still_a_candidate_without_a_filter(tmp_path):
+    """Verify the new skip applies only under a filter."""
+
+    root = _filter_tree(tmp_path / "root")
+    (tmp_path / "elsewhere").mkdir()
+    (root / "linked").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+
+    found = walk_folder(root)
+
+    linked = next(i for i in found if i.path.name == "linked")
+    assert isinstance(linked, SourceCandidate)

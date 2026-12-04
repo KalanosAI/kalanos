@@ -39,6 +39,7 @@ from kalanos.analysis.models.domain import (
     TimestampDtype,
 )
 from kalanos.analysis.models.eligibility import Consequence, Readiness
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.metrics import (
     Family,
     Level,
@@ -105,6 +106,7 @@ from kalanos.assets.policy import load_default_policy
 
 # Local
 from helpers import (
+    CSV_FIXTURE,
     FIXTURES_DIR,
     LEROBOT_FIXTURE,
     DisclosureStateCollector,
@@ -2132,3 +2134,18 @@ def test_the_html_report_says_which_episodes_a_selected_run_graded():
     html = render_html(report)
 
     assert "Graded a selection, 1:3: 1 of 2 episodes. Not found: 2:3." in html
+
+
+def test_the_html_report_says_which_files_a_filtered_run_graded(tmp_path):
+    """Verify the HTML coverage lines carry the patterns, matched out of every file."""
+
+    for name in ("run_a.csv", "run_b.csv"):
+        (tmp_path / name).write_bytes(CSV_FIXTURE.read_bytes())
+    report = _grade(
+        tmp_path, files=FileFilter.parse(["*_a.csv"], []), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    html = render_html(report)
+
+    assert "Files matching --include *_a.csv: 1 of 2." in html

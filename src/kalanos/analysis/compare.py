@@ -82,7 +82,7 @@ def _source(report):
         source
         and source.digest
         and source.complete
-        and source.scope.value in ("consumed", "complete")
+        and source.scope.value in ("consumed", "complete", "matched")
         and source.algorithm == "sha256"
         and source.canonicalization == CANONICALIZATION
     ):

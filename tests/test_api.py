@@ -9,21 +9,36 @@ so the names exported there are the contract.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import os
+import shutil
 from importlib import resources
 from pathlib import Path
 
 # External
 import pytest
 import yaml
+from upath import UPath
 
 # Internal
 import kalanos
 from kalanos import api
+from kalanos.analysis import pipeline
 from kalanos.analysis.adapters import prefetch, video
 from kalanos.analysis.adapters.video import RemoteReads
 from kalanos.analysis.models.adapters import SourceSelection
 from kalanos.analysis.models.discovery import SourceLimits
-from kalanos.analysis.models.provenance import ExecutionTier, content_digest
+from kalanos.analysis.models.errors import (
+    FilterSplitsDataset,
+    NoFilesMatched,
+    SourceTooLarge,
+)
+from kalanos.analysis.models.file_filter import FileFilter
+from kalanos.analysis.models.provenance import (
+    ExecutionTier,
+    FileSelection,
+    HashScope,
+    content_digest,
+)
 from kalanos.analysis.models.report import CURRENT_SCHEMA_VERSION
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
@@ -32,6 +47,7 @@ from kalanos.core.settings import get_settings
 
 # Local
 from helpers import (
+    CSV_FIXTURE,
     FIXTURES_DIR,
     LEROBOT_FIXTURE,
     LEROBOT_V2_0_FIXTURE,
@@ -130,6 +146,48 @@ def _graded_selection(root, text: str, **kwargs) -> kalanos.Report:
     )
     assert isinstance(report, kalanos.Report)
     return report
+
+
+def _graded_files(root, include=(), exclude=(), **kwargs) -> kalanos.Report:
+    """Grade `root` limited to the files the patterns keep, holding every episode."""
+
+    report = api._grade(
+        root,
+        files=FileFilter.parse(include, exclude),
+        keep_episodes=True,
+        **kwargs,
+    )
+    assert isinstance(report, kalanos.Report)
+    return report
+
+
+def _recordings(root: Path) -> Path:
+    """Lay out `run_a.csv`, `run_b.csv`, `day1/x_a.csv` and `calib/c.csv`."""
+
+    for name in ("run_a.csv", "run_b.csv", "day1/x_a.csv", "calib/c.csv"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(CSV_FIXTURE.read_bytes())
+    return root
+
+
+def _record_opens(root: UPath, monkeypatch) -> list[str]:
+    """Record every path the filesystem under `root` opens, below every reader."""
+
+    opened: list[str] = []
+    original = type(root.fs)._open
+
+    def spy(fs, path, *args, **kwargs):
+        opened.append(path)
+        return original(fs, path, *args, **kwargs)
+
+    monkeypatch.setattr(type(root.fs), "_open", spy)
+    return opened
+
+
+def _graded_paths(report: kalanos.Report, root) -> set[str]:
+    """The `/`-joined path under `root` of every dataset the report graded."""
+
+    return {UPath(d.path).relative_to(UPath(root)).as_posix() for d in report.datasets}
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -593,3 +651,223 @@ def test_a_set_readahead_wins_over_a_scattered_selection(monkeypatch):
     get_settings.cache_clear()
 
     assert api._readahead_blocks(get_settings(), EpisodeSelection.parse("1,5")) == 7
+
+
+@pytest.mark.parametrize(
+    ("include", "exclude", "graded"),
+    [
+        (["*_a.csv"], [], {"run_a.csv", "day1/x_a.csv"}),
+        ([], ["**/calib/*"], {"run_a.csv", "run_b.csv", "day1/x_a.csv"}),
+        (["*.csv"], ["**/calib/*"], {"run_a.csv", "run_b.csv", "day1/x_a.csv"}),
+    ],
+)
+def test_only_the_files_the_patterns_keep_are_graded(
+    tmp_path, include, exclude, graded
+):
+    """Verify includes keep, excludes drop, and an exclude wins over an include."""
+
+    root = _recordings(tmp_path)
+
+    report = _graded_files(root, include, exclude)
+
+    assert _graded_paths(report, root) == graded
+    assert report.skipped == []
+
+
+def test_the_report_records_the_patterns_and_both_counts(tmp_path):
+    """Verify `inventory.files` holds the patterns and both file counts."""
+
+    root = _recordings(tmp_path)
+
+    report = _graded_files(root, ["*_a.csv"], ["**/calib/*"])
+
+    assert report.inventory is not None
+    assert report.inventory.files == FileSelection(
+        include=["*_a.csv"], exclude=["**/calib/*"], matched=2, left_out=2
+    )
+    assert report.source is not None
+    assert report.source.file_count == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_a_left_out_local_file_is_never_opened(tmp_path):
+    """Verify an unreadable left-out file fails neither the grade nor the hash."""
+
+    root = _recordings(tmp_path)
+    locked = root / "calib" / "c.csv"
+    locked.chmod(0)
+    try:
+        report = _graded_files(root, exclude=["**/calib/*"], hash_source=True)
+    finally:
+        locked.chmod(0o644)
+
+    assert _graded_paths(report, root) == {"run_a.csv", "run_b.csv", "day1/x_a.csv"}
+    assert report.skipped == []
+    assert report.unresolved == []
+    assert report.run is not None
+    assert report.run.source.covered_inputs == 3
+
+
+def test_a_filtered_source_hash_has_its_own_scope(tmp_path):
+    """Verify a filtered digest is `matched`, and never compares as the whole input."""
+
+    root = _recordings(tmp_path)
+
+    whole = kalanos.grade(root, hash_source=True)
+    filtered = _graded_files(root, exclude=["**/calib/*"], hash_source=True)
+    again = _graded_files(root, exclude=["**/calib/*"], hash_source=True)
+
+    assert whole.run is not None and filtered.run is not None
+    assert whole.run.source.scope is HashScope.COMPLETE
+    assert filtered.run.source.scope is HashScope.MATCHED
+    assert "source" in kalanos.compare(whole, filtered).identity_changes
+    same = kalanos.compare(filtered, again)
+    assert "source" not in same.identity_changes
+    assert not any(reason.startswith("source") for reason in same.reasons)
+
+
+def test_a_left_out_remote_file_is_never_opened(tmp_path, monkeypatch):
+    """Verify a remote copy grades the kept files and opens no left-out one."""
+
+    root = copy_to_memory(UPath(_recordings(tmp_path)), "api/files-remote")
+    opened = _record_opens(root, monkeypatch)
+    try:
+        report = _graded_files(root, ["*_a.csv"])
+    finally:
+        root.fs.rm(root.path, recursive=True)
+
+    assert _graded_paths(report, root) == {"run_a.csv", "day1/x_a.csv"}
+    assert opened
+    assert not [p for p in opened if p.endswith(("run_b.csv", "c.csv"))]
+
+
+def test_patterns_matching_no_file_stop_before_the_walk(tmp_path, monkeypatch):
+    """Verify no match raises NoFilesMatched before discovery walks anything."""
+
+    root = _recordings(tmp_path)
+
+    def walk(*args, **kwargs):
+        raise AssertionError("walked")
+
+    monkeypatch.setattr(pipeline, "walk_folder", walk)
+
+    with pytest.raises(NoFilesMatched, match="no file matches --include \\*.mcap"):
+        _graded_files(root, ["*.mcap"])
+
+
+def test_a_run_without_patterns_is_unchanged(tmp_path):
+    """Verify a run without patterns records no filter and sizes every file."""
+
+    root = _recordings(tmp_path)
+
+    report = api._grade(root, keep_episodes=True)
+
+    assert isinstance(report, kalanos.Report)
+    assert report.inventory is not None
+    assert report.inventory.files is None
+    assert report.source is not None
+    assert report.source.file_count == 4
+    assert report.source.size_bytes == 4 * CSV_FIXTURE.stat().st_size
+
+
+def test_the_remote_limits_measure_only_the_matched_files(tmp_path):
+    """Verify the remote limits count only the matched files.
+
+    A limit between the matched and the full size grades;
+    one below the matched size refuses.
+    """
+
+    root = copy_to_memory(UPath(_recordings(tmp_path)), "api/files-limits")
+    size = CSV_FIXTURE.stat().st_size
+    try:
+        report = _graded_files(
+            root, ["*_a.csv"], limits=SourceLimits(max_bytes=2 * size, max_files=2)
+        )
+        assert len(report.datasets) == 2
+        with pytest.raises(SourceTooLarge):
+            _graded_files(root, ["*_a.csv"], limits=SourceLimits(max_bytes=size))
+    finally:
+        root.fs.rm(root.path, recursive=True)
+
+
+def _dataset_beside_a_csv(root: Path) -> Path:
+    """Copy the LeRobot v3 fixture to `root/ds` and a CSV recording beside it."""
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root / "ds")
+    (root / "run.csv").write_bytes(CSV_FIXTURE.read_bytes())
+    return root
+
+
+def test_a_dataset_folder_no_pattern_matches_is_never_offered(tmp_path, monkeypatch):
+    """Verify `--include *.csv` grades the CSV alone and opens nothing under `ds`."""
+
+    root = copy_to_memory(UPath(_dataset_beside_a_csv(tmp_path)), "api/files-none")
+    opened = _record_opens(root, monkeypatch)
+    try:
+        report = _graded_files(root, ["*.csv"])
+    finally:
+        root.fs.rm(root.path, recursive=True)
+
+    assert _graded_paths(report, root) == {"run.csv"}
+    assert not [p for p in opened if "/ds/" in p]
+
+
+def test_a_hidden_file_does_not_split_an_excluded_dataset_folder(tmp_path):
+    """Verify `--exclude ds/**` leaves out a LeRobot folder holding a dot-file.
+
+    `**` doesn't match `ds/.gitattributes`, so the patterns keep it.
+    """
+
+    root = _dataset_beside_a_csv(tmp_path)
+    (root / "ds" / ".gitattributes").write_text("*.parquet filter=lfs\n")
+
+    report = _graded_files(root, exclude=["ds/**"])
+
+    assert _graded_paths(report, root) == {"run.csv"}
+
+
+def test_a_dataset_folder_every_pattern_keeps_is_graded_whole(tmp_path):
+    """Verify `--include ds/**` grades the LeRobot dataset."""
+
+    root = _dataset_beside_a_csv(tmp_path)
+
+    report = _graded_files(root, ["ds/**"])
+
+    assert _graded_paths(report, root) == {"ds"}
+    assert report.episodes
+
+
+def test_a_dataset_folder_the_patterns_split_is_refused_before_its_data_is_read(
+    tmp_path, monkeypatch
+):
+    """Verify leaving out part of a LeRobot folder raises, naming it.
+
+    No data, video or left-out episode file is opened first.
+    """
+
+    root = copy_to_memory(UPath(_dataset_beside_a_csv(tmp_path)), "api/files-split")
+    opened = _record_opens(root, monkeypatch)
+    try:
+        with pytest.raises(FilterSplitsDataset, match="ds: the lerobot_v3 adapter"):
+            _graded_files(root, exclude=["ds/meta/episodes/**"])
+    finally:
+        root.fs.rm(root.path, recursive=True)
+
+    assert not [
+        p
+        for p in opened
+        if any(d in p for d in ("/data/", "/videos/", "/meta/episodes/"))
+    ]
+
+
+def test_patterns_and_episodes_combine(tmp_path):
+    """Verify `--include ds/** --episodes 1` grades episode 1 of the chosen dataset."""
+
+    root = _dataset_beside_a_csv(tmp_path)
+
+    report = _graded_files(root, ["ds/**"], episodes=EpisodeSelection.parse("1"))
+
+    assert len(report.episodes) == 1
+    assert report.inventory is not None
+    assert report.inventory.selection == "1"
+    assert report.inventory.files is not None

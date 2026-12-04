@@ -31,6 +31,7 @@ from kalanos.analysis.models.eligibility import (
     ReasonKind,
     SufficiencyStatus,
 )
+from kalanos.analysis.models.provenance import FileSelection
 from kalanos.analysis.models.report import GradedEpisode, Report
 from kalanos.analysis.models.scoring import Finding
 from kalanos.analysis.reporting.card.theme import Theme
@@ -797,6 +798,31 @@ def _selection_cell(report: Report, selected: str, ctx: CardContext) -> Cell:
     return _parts(*parts, sep=sep)
 
 
+def _files_cell(files: FileSelection, ctx: CardContext) -> Cell:
+    """Say which patterns a filtered run applied, and how many files they matched.
+
+    Parameters
+    ----------
+    files : FileSelection
+        The run's `--include`/`--exclude`, as `inventory.files` records it.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    Cell
+        `<matched> of <matched + left_out> files`, then `include <pattern>`
+        for each include and `exclude <pattern>` for each exclude.
+    """
+
+    return _parts(
+        f"{files.matched} of {files.matched + files.left_out} files",
+        *(f"include {p}" for p in files.include),
+        *(f"exclude {p}" for p in files.exclude),
+        sep=ctx.theme.sep,
+    )
+
+
 def coverage(report: Report, ctx: CardContext) -> list[Text]:
     """How much of each applicable capability was computed, and the inventory.
 
@@ -821,6 +847,7 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `channel count` row for each `channel_count_undeclared` dataset warning,
         a row for each container hint warning, labelled by its kind,
         a `mapping` row when any stream type went unmapped,
+        a `files` row when the run graded `--include`/`--exclude`,
         a `selection` row when the run graded `--episodes`,
         then an `inventory` row.
     """
@@ -922,6 +949,10 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
                 ),
             )
         )
+
+    files = report.inventory.files if report.inventory else None
+    if files is not None:
+        pairs.append(("files", _files_cell(files, ctx)))
 
     selected = report.inventory.selection if report.inventory else None
     if selected is not None:

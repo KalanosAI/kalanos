@@ -44,6 +44,6 @@ def test_change_during_analysis_withholds_report(monkeypatch):
 
     original = hash_local_source(LEROBOT_FIXTURE)
     values = iter([original, original.model_copy(update={"digest": "b" * 64})])
-    monkeypatch.setattr(api, "hash_local_source", lambda root: next(values))
+    monkeypatch.setattr(api, "hash_local_source", lambda root, files=None: next(values))
     with pytest.raises(SourceUnavailable, match="changed during"):
         grade(LEROBOT_FIXTURE, hash_source=True)

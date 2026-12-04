@@ -321,6 +321,23 @@ def test_an_8_2_0_report_still_loads(tmp_path):
     assert loaded.schema_version == "8.2.0"
 
 
+def test_an_8_3_0_report_without_file_patterns_loads(tmp_path):
+    """Verify an 8.3.0 report, whose inventory has no `files`, loads with none."""
+
+    payload = grade(TINY_V3).model_dump(mode="json")
+    payload["schema_version"] = "8.3.0"
+    payload["inventory"].pop("files", None)
+    payload["inventory"].pop("selection", None)
+    out = tmp_path / "r.json"
+    out.write_text(json.dumps(payload))
+
+    loaded = load_any(UPath(out))
+
+    assert isinstance(loaded, Report)
+    assert loaded.inventory is not None
+    assert loaded.inventory.files is None
+
+
 @pytest.mark.parametrize("version", ["7.4.0", "8.4.1", "8.5.0", "9.0.0", "7.x.0"])
 def test_a_newer_or_malformed_report_is_refused(tmp_path, version):
     payload = grade(TINY_V3).model_dump(mode="json")

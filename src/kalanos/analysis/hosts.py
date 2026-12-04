@@ -47,15 +47,17 @@ class Host(NamedTuple):
 
     Attributes
     ----------
-    resolve : Callable[[str], tuple[UPath, SourceInfo] or None]
-        Turns what the user typed into a pinned root and its description,
-        or returns `None` when the reference is not for this host.
+    resolve : Callable[[str], tuple[UPath, SourceInfo, list[tuple[str, int]]] or None]
+        Turns what the user typed into a pinned root, its description and its
+        files, each as its `/`-joined path under the root (the file name when
+        the root is one file) and its size in bytes.
+        Returns `None` when the reference is not for this host.
     direct_location : Callable[[UPath], tuple[str, dict[str, str] or None] or None]
         Gives the URI and storage options a reader with its own range requests
         reads a file of this host from, or `None` when the path is not this host's.
     """
 
-    resolve: Callable[[str], tuple[UPath, SourceInfo] | None]
+    resolve: Callable[[str], tuple[UPath, SourceInfo, list[tuple[str, int]]] | None]
     direct_location: Callable[[UPath], tuple[str, dict[str, str] | None] | None]
 
 
@@ -103,7 +105,7 @@ def direct_location(path: UPath) -> tuple[str, dict[str, str] | None] | None:
     return None
 
 
-def _resolve_hf(text: str) -> tuple[UPath, SourceInfo] | None:
+def _resolve_hf(text: str) -> tuple[UPath, SourceInfo, list[tuple[str, int]]] | None:
     """Pin a Hugging Face dataset reference to one commit and total up what it holds.
 
     Parameters
@@ -116,9 +118,10 @@ def _resolve_hf(text: str) -> tuple[UPath, SourceInfo] | None:
 
     Returns
     -------
-    tuple[UPath, SourceInfo] or None
-        `hf://datasets/<org>/<name>@<sha>[/<path>]` and its description,
-        or `None` when `text` is not a Hugging Face dataset reference.
+    tuple[UPath, SourceInfo, list[tuple[str, int]]] or None
+        `hf://datasets/<org>/<name>@<sha>[/<path>]`, its description and its files
+        as `Host.resolve` lists them, or `None` when `text` is not a Hugging Face
+        dataset reference.
 
     Raises
     ------
@@ -183,7 +186,16 @@ def _resolve_hf(text: str) -> tuple[UPath, SourceInfo] | None:
         size_bytes=sum(s.size or 0 for s in files),
         file_count=len(files),
     )
-    return UPath(uri), source
+    listing = [
+        (
+            s.rfilename.rsplit("/", 1)[-1]
+            if s.rfilename == path_in_repo
+            else s.rfilename.removeprefix(prefix),
+            s.size or 0,
+        )
+        for s in files
+    ]
+    return UPath(uri), source, listing
 
 
 def _hf_direct_location(path: UPath) -> tuple[str, dict[str, str] | None] | None:
