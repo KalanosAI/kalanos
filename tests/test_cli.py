@@ -899,3 +899,49 @@ def test_grade_profile_names_the_built_in_profiles_when_nothing_matches():
 
     assert result.exit_code == 2
     assert "numeric-core-v1" in result.stderr
+
+
+def test_a_malformed_selection_exits_2_before_grading(monkeypatch):
+    """Verify `--episodes 5:1` is a usage error and nothing is graded."""
+
+    graded = []
+    monkeypatch.setattr(api, "_grade", lambda *args, **kwargs: graded.append(1))
+
+    result = runner.invoke(app, ["grade", str(LEROBOT_FIXTURE), "--episodes", "5:1"])
+
+    assert result.exit_code == 2
+    assert "ends before it starts" in result.stderr
+    assert not graded
+
+
+def test_a_selection_cannot_be_published(monkeypatch):
+    """Verify `--episodes` with `--publish` exits 2 before grading."""
+
+    graded = []
+    monkeypatch.setattr(api, "_grade", lambda *args, **kwargs: graded.append(1))
+
+    result = runner.invoke(
+        app, ["grade", str(LEROBOT_FIXTURE), "--episodes", "1", "--publish"]
+    )
+
+    assert result.exit_code == 2
+    assert "--episodes can't be combined with --publish" in result.stderr
+    assert not graded
+
+
+def test_a_selection_on_a_format_without_episode_ids_exits_2():
+    """Verify `--episodes` on a CSV exits 2 naming the adapter that can't select."""
+
+    result = runner.invoke(app, ["grade", str(CSV_FIXTURE), "--episodes", "1"])
+
+    assert result.exit_code == 2
+    assert "the csv adapter can't select episodes" in result.stderr
+
+
+def test_a_selection_of_an_empty_folder_has_nothing_to_grade(tmp_path):
+    """Verify `--episodes` keeps the exit 2 for a path that holds no source."""
+
+    result = runner.invoke(app, ["grade", str(tmp_path), "--episodes", "1"])
+
+    assert result.exit_code == 2
+    assert "nothing to grade" in result.stderr

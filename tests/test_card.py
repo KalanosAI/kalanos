@@ -32,6 +32,7 @@ from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Invento
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
 from kalanos.analysis.models.scoring import MetricRollup
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.card.sections import _under_root
 from kalanos.analysis.reporting.families import (
@@ -39,7 +40,7 @@ from kalanos.analysis.reporting.families import (
     format_low_episodes,
     format_lowest,
 )
-from kalanos.api import grade
+from kalanos.api import _grade, grade
 
 # Local
 from helpers import (
@@ -964,3 +965,34 @@ def test_a_task_label_warning_gets_a_task_labels_row(csv_report):
         if row.strip().startswith("task labels")
     ] == [message]
     assert not any(row.strip().startswith("task labels") for row in unwarned)
+
+
+def test_a_selected_run_shows_its_selection_out_of_the_declared_episodes():
+    """Verify the `selection` row gives graded of declared episodes, then which."""
+
+    report = _grade(
+        LEROBOT_FIXTURE, episodes=EpisodeSelection.parse("1"), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    row = _row(render_terminal(report), "selection")
+
+    assert row == "1 of 2 episodes - 1"
+
+
+def test_a_selection_with_ids_not_found_names_them():
+    """Verify the `selection` row ends with the selected ids the dataset lacks."""
+
+    report = _grade(
+        LEROBOT_FIXTURE, episodes=EpisodeSelection.parse("1:3"), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    assert _row(render_terminal(report), "selection").endswith("not found: 2:3")
+
+
+def test_a_full_run_has_no_selection_row(csv_report):
+    """Verify a run without `--episodes` shows no `selection` row."""
+
+    with pytest.raises(AssertionError, match="no 'selection' row"):
+        _row(render_terminal(csv_report), "selection")

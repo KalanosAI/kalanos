@@ -18,16 +18,26 @@ import yaml
 
 # Internal
 import kalanos
+from kalanos import api
 from kalanos.analysis.adapters import prefetch, video
 from kalanos.analysis.adapters.video import RemoteReads
+from kalanos.analysis.models.adapters import SourceSelection
+from kalanos.analysis.models.discovery import SourceLimits
 from kalanos.analysis.models.provenance import ExecutionTier, content_digest
 from kalanos.analysis.models.report import CURRENT_SCHEMA_VERSION
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
 from kalanos.assets.policy import load_default_policy, load_policy
 from kalanos.core.settings import get_settings
 
 # Local
-from helpers import FIXTURES_DIR, LEROBOT_V2_0_FIXTURE, copy_to_memory
+from helpers import (
+    FIXTURES_DIR,
+    LEROBOT_FIXTURE,
+    LEROBOT_V2_0_FIXTURE,
+    LEROBOT_V2_1_FIXTURE,
+    copy_to_memory,
+)
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -110,6 +120,16 @@ def _write_policy(path: Path, payload: dict) -> Path:
 
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
     return path
+
+
+def _graded_selection(root, text: str, **kwargs) -> kalanos.Report:
+    """Grade `root` limited to the episodes `text` selects, holding every episode."""
+
+    report = api._grade(
+        root, episodes=EpisodeSelection.parse(text), keep_episodes=True, **kwargs
+    )
+    assert isinstance(report, kalanos.Report)
+    return report
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -483,3 +503,93 @@ def test_grading_fails_naming_a_metric_left_without_a_weight(tmp_path):
 
     with pytest.raises(ValueError, match="flatline_pct"):
         kalanos.grade(FIXTURES_DIR / "lerobot_v3_tiny", policy=load_policy(policy))
+
+
+@pytest.mark.parametrize("fixture", [LEROBOT_V2_1_FIXTURE, LEROBOT_FIXTURE])
+def test_a_selection_grades_only_its_episodes_and_raises_nothing_about_it(fixture):
+    """Verify `--episodes 1` grades episode 1 alone, with no count finding or gap."""
+
+    report = _graded_selection(fixture, "1")
+
+    assert [e.id.endswith("::episode_000001") for e in report.episodes] == [True]
+    assert report.inventory is not None
+    assert report.inventory.selection == "1"
+    assert report.inventory.unresolved == 0
+    assert report.inventory.complete is True
+    assert [d.selection for d in report.datasets] == [SourceSelection(graded=1)]
+    assert "episode_count_mismatch" not in {w.code for w in report.dataset_warnings}
+    assert report.eligibility_counts is not None
+    assert report.eligibility_counts.total == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "missing", "unresolved"), [("1:3", ["2:3"], 2), ("5:", ["5:"], 0)]
+)
+def test_selected_ids_not_found_are_named_and_leave_the_run_incomplete(
+    tmp_path, text, missing, unresolved
+):
+    """Verify ids the dataset lacks are named, counted, and survive a reload."""
+
+    report = _graded_selection(LEROBOT_V2_1_FIXTURE, text)
+
+    assert report.datasets[0].selection is not None
+    assert report.datasets[0].selection.missing == missing
+    assert report.inventory is not None
+    assert report.inventory.unresolved == unresolved
+    assert report.inventory.complete is False
+    out = tmp_path / "selected.json"
+    out.write_text(report.model_dump_json())
+    reloaded = kalanos.load_report(out)
+    assert isinstance(reloaded, kalanos.Report)
+    assert reloaded.inventory is not None
+    assert reloaded.inventory.selection == text
+
+
+def test_a_full_grade_records_no_selection():
+    """Verify a run without `--episodes` records no selection anywhere."""
+
+    for fixture in (LEROBOT_V2_1_FIXTURE, LEROBOT_FIXTURE):
+        report = kalanos.grade(fixture)
+        assert report.inventory is not None
+        assert report.inventory.selection is None
+        assert all(d.selection is None for d in report.datasets)
+
+
+@pytest.mark.parametrize("fixture", [LEROBOT_V2_0_FIXTURE, LEROBOT_FIXTURE])
+def test_the_size_limits_are_not_applied_to_a_remote_selection(caplog, fixture):
+    """Verify a remote selection grades under a limit below its size, and says so."""
+
+    root = copy_to_memory(fixture, f"api/selection-limits-{fixture.name}")
+    try:
+        with caplog.at_level("INFO", logger="kalanos"):
+            report = _graded_selection(
+                root, "1", limits=SourceLimits(max_bytes=1, max_files=1)
+            )
+    finally:
+        root.fs.rm(root.path, recursive=True)
+
+    assert len(report.episodes) == 1
+    assert "the remote size limits are not applied to a selection" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [(None, True), ("0:9", True), ("5:", True), ("1,5", False), ("3", False)],
+)
+def test_readahead_is_off_for_a_scattered_selection(text, kept):
+    """Verify read-ahead keeps its default for one range and is off otherwise."""
+
+    settings = get_settings()
+    episodes = EpisodeSelection.parse(text) if text is not None else None
+
+    expected = settings.remote_readahead_blocks if kept else 0
+    assert api._readahead_blocks(settings, episodes) == expected
+
+
+def test_a_set_readahead_wins_over_a_scattered_selection(monkeypatch):
+    """Verify `KALANOS_REMOTE_READAHEAD_BLOCKS` keeps its value under any selection."""
+
+    monkeypatch.setenv("KALANOS_REMOTE_READAHEAD_BLOCKS", "7")
+    get_settings.cache_clear()
+
+    assert api._readahead_blocks(get_settings(), EpisodeSelection.parse("1,5")) == 7

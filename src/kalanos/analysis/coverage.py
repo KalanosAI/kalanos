@@ -26,6 +26,7 @@ from kalanos.analysis.models.report import (
     GradedChannel,
     GradedEpisode,
     GradedStream,
+    Report,
     StreamEvaluation,
 )
 
@@ -607,6 +608,46 @@ def report_coverage(
         if any(c.training_windows_examined is not None for c in coverages)
         else None,
     )
+
+
+def selection_lines(report: Report) -> list[str]:
+    """Say which episodes a selected run graded, out of how many.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+
+    Returns
+    -------
+    list[str]
+        One line, as the card's `selection` row puts it,
+        e.g. `Graded a selection, 0,5:10: 7 of 200 episodes. Not found: 8:10.`
+        Empty for a run over every episode.
+    """
+
+    inventory = report.inventory
+    if inventory is None or inventory.selection is None:
+        return []
+    declared = [
+        d.episode_count
+        for d in report.datasets
+        if d.selection is not None and d.episode_count is not None
+    ]
+    total = sum(declared) if declared else "?"
+    missing = [
+        item
+        for d in report.datasets
+        if d.selection is not None
+        for item in d.selection.missing
+    ]
+    line = (
+        f"Graded a selection, {inventory.selection}: "
+        f"{inventory.loaded} of {total} episodes."
+    )
+    if missing:
+        line += f" Not found: {', '.join(missing)}."
+    return [line]
 
 
 def coverage_lines(coverage: Coverage | None) -> list[str]:

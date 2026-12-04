@@ -48,6 +48,7 @@ from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.analysis.models.report import AnalysedEpisode
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import assemble_report
 from kalanos.api import grade
 from kalanos.assets.dictionary import load_default_dictionary
@@ -2681,3 +2682,26 @@ def test_an_empty_data_parquet_is_refused_as_an_invalid_footer(tmp_path):
     assert [e.reason for e in caught.value.as_unresolved_all()] == [
         "invalid Parquet footer"
     ] * 2
+
+
+def test_a_selection_yields_only_its_episodes_and_scans_no_other_data(monkeypatch):
+    """Verify `select` reads episode 1 alone, without the data-only inventory scan.
+
+    Its video payload covers only episode 1's window of the shared mp4,
+    so a remote read fetches the byte ranges of that window.
+    """
+
+    def refuse(*args, **kwargs):
+        pytest.fail("a selected read scanned every data file")
+
+    monkeypatch.setattr(v3, "read_episode_rows", refuse)
+
+    episodes = list(
+        LeRobotV3Adapter().episodes(LEROBOT_FIXTURE, select=EpisodeSelection.parse("1"))
+    )
+
+    assert [e.id for e in episodes] == ["episode_000001"]
+    (stream,) = [s for s in episodes[0].streams if s.kind == Kind.VIDEO]
+    assert isinstance(stream.payload, video.VideoPayload)
+    assert stream.payload.start_s == pytest.approx(0.266667, abs=1e-6)
+    assert stream.payload.end_s == pytest.approx(0.466667, abs=1e-6)

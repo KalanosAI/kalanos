@@ -758,6 +758,45 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
     return lines
 
 
+def _selection_cell(report: Report, selected: str, ctx: CardContext) -> Cell:
+    """Say how many of the dataset's episodes a selected run graded, and which.
+
+    Parameters
+    ----------
+    report : Report
+        The report to render.
+    selected : str
+        The run's `--episodes`, as `inventory.selection` records it.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    Cell
+        `<loaded> of <total> episodes`, the selection, and any selected ids
+        not found. `<total>` sums the declared counts of the selected sources,
+        `?` when none declares one.
+    """
+
+    theme, sep = ctx.theme, ctx.theme.sep
+    sources = [d for d in report.datasets if d.selection is not None]
+    declared = [d.episode_count for d in sources if d.episode_count is not None]
+    total = str(sum(declared)) if declared else "?"
+    loaded = report.inventory.loaded if report.inventory else 0
+    parts: list[Cell] = [f"{loaded} of {total} episodes", selected]
+    missing = [
+        item
+        for d in report.datasets
+        if d.selection is not None
+        for item in d.selection.missing
+    ]
+    if missing:
+        parts.append(
+            Text(f"not found: {', '.join(missing)}", style=theme.style("warn"))
+        )
+    return _parts(*parts, sep=sep)
+
+
 def coverage(report: Report, ctx: CardContext) -> list[Text]:
     """How much of each applicable capability was computed, and the inventory.
 
@@ -781,7 +820,9 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
         a `channel count` row for each `channel_count_undeclared` dataset warning,
         a row for each container hint warning, labelled by its kind,
-        a `mapping` row when any stream type went unmapped, then an `inventory` row.
+        a `mapping` row when any stream type went unmapped,
+        a `selection` row when the run graded `--episodes`,
+        then an `inventory` row.
     """
 
     theme, sep = ctx.theme, ctx.theme.sep
@@ -881,6 +922,10 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
                 ),
             )
         )
+
+    selected = report.inventory.selection if report.inventory else None
+    if selected is not None:
+        pairs.append(("selection", _selection_cell(report, selected, ctx)))
 
     if recorded.inventory_complete:
         inventory: Cell = "complete"

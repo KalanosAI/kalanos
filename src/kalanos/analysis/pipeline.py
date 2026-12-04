@@ -14,13 +14,14 @@ It never writes a file; its caller, such as the CLI, does that with
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import inspect
 import logging
 import re
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from fractions import Fraction
 from time import perf_counter
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 # External
 from upath import UPath
@@ -36,7 +37,13 @@ from kalanos.analysis.bindings import (
 )
 from kalanos.analysis.discovery.walk import walk_folder
 from kalanos.analysis.execution import use_tier
-from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
+from kalanos.analysis.models.adapters import (
+    Adapter,
+    AdapterRefusal,
+    DatasetInfo,
+    SelectingAdapter,
+    SourceSelection,
+)
 from kalanos.analysis.models.diagnostics import VisionSpec
 from kalanos.analysis.models.discovery import (
     SkippedSource,
@@ -45,7 +52,7 @@ from kalanos.analysis.models.discovery import (
     SourceInfo,
 )
 from kalanos.analysis.models.domain import CameraIndexCheck, Episode
-from kalanos.analysis.models.errors import MappingOverrideError
+from kalanos.analysis.models.errors import MappingOverrideError, SelectionUnsupported
 from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
 from kalanos.analysis.models.policy import Policy
@@ -60,6 +67,7 @@ from kalanos.analysis.models.provenance import (
 )
 from kalanos.analysis.models.report import AnalysedEpisode, DatasetWarning, Report
 from kalanos.analysis.models.schema import UnresolvedSource
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
 from kalanos.analysis.reporting.stream import StreamedReport
 from kalanos.assets.bundle import RunConfiguration
@@ -346,6 +354,37 @@ def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     )
 
 
+def _check_selectable(path: UPath, name: str, adapter: Adapter) -> SelectingAdapter:
+    """Refuse `--episodes` on a source whose adapter can't select episodes.
+
+    Parameters
+    ----------
+    path : UPath
+        The source.
+    name : str
+        The adapter's name.
+    adapter : Adapter
+        The adapter chosen for `path`.
+
+    Returns
+    -------
+    SelectingAdapter
+        `adapter`, now known to take `select`.
+
+    Raises
+    ------
+    SelectionUnsupported
+        If the adapter's `episodes` takes no `select` keyword.
+    """
+
+    if "select" not in inspect.signature(adapter.episodes).parameters:
+        raise SelectionUnsupported(
+            f"{path}: the {name} adapter can't select episodes; "
+            "--episodes reads LeRobot v2 and v3 datasets"
+        )
+    return cast(SelectingAdapter, adapter)
+
+
 def _episode_number(episode_id: str) -> int | None:
     """Read the episode number off the end of an episode id.
 
@@ -451,6 +490,7 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
     keep_episodes: Literal[True] = True,
 ) -> Report: ...
 
@@ -468,6 +508,7 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
     keep_episodes: bool,
 ) -> Report | StreamedReport: ...
 
@@ -484,6 +525,7 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
     keep_episodes: bool = True,
 ) -> Report | StreamedReport:
     """Grade `root` end to end: walk, select an adapter, grade each episode as read.
@@ -511,6 +553,12 @@ def run(
         under the built-in `numeric-core` scope.
     producer, run_info : Producer, RunInfo or None
         Provenance to record on the report, when the caller built it.
+    select : EpisodeSelection or None
+        Grade only the episodes whose `episode_index` it holds.
+        Each source's adapter must take a `select` keyword.
+        The declared-count gap and `episode_count_mismatch` are not checked,
+        since a selection loads fewer episodes than the source declares;
+        selected ids no source holds are named and counted as unresolved.
     keep_episodes : bool
         Return a `Report` holding every graded episode.
         Unset, a `StreamedReport` holds the graded episodes as compressed JSON.
@@ -530,6 +578,8 @@ def run(
         on a candidate.
     MappingOverrideError
         If an override matched no stream anywhere in the run.
+    SelectionUnsupported
+        If `select` is given and a source's adapter can't select episodes.
     """
 
     start = perf_counter()
@@ -580,6 +630,11 @@ def run(
     )
     matched_channels: set[tuple[str | None, str, int | None]] = set()
     unresolved_episodes = 0
+    # Set when an open range like `5:` matched no episode of a source,
+    # so how many selected episodes are missing is unknown.
+    open_range_unmatched = False
+    # Under `select`, each source's graded episodes plus the ids it lacks.
+    selected_expected = 0
     refused_sources: list[str] = []
     # Set when a source's episode index and its data disagree on its episodes.
     counts_disagree = False
@@ -609,6 +664,13 @@ def run(
                 SkippedSource(path=candidate.path, reason=SkipReason.NO_ADAPTER)
             )
             continue
+
+        # Before describe(), which may already read a remote file.
+        selecting = (
+            _check_selectable(candidate.path, selection.name, selection.adapter)
+            if select is not None
+            else None
+        )
 
         # Step 4: describe() before reading, so whatever it declares reaches
         # the policy before any of this candidate's episodes are graded.
@@ -653,9 +715,15 @@ def run(
         # Kept as dict keys, so each feature is named once and in order.
         unsized: dict[str, None] = {}
         reader: Iterator[Episode] | None = None
+        # Under `select`, the `episode_index` of every episode the source yielded.
+        found_indices: set[int] = set()
         with use_tier(tier):
             try:
-                reader = iter(selection.adapter.episodes(candidate.path))
+                reader = iter(
+                    selecting.episodes(candidate.path, select=select)
+                    if selecting is not None
+                    else selection.adapter.episodes(candidate.path)
+                )
             except AdapterRefusal as exc:
                 refusal = exc
         try:
@@ -669,6 +737,10 @@ def run(
                         refusal = exc
                         break
                 loaded += 1
+                if select is not None:
+                    number = _episode_number(raw.id)
+                    if number is not None:
+                        found_indices.add(number)
 
                 # Step 6: an adapter's name for a recording is local to the file it
                 # read, so re-mint it against the walked root to keep it unique
@@ -745,6 +817,19 @@ def run(
             close = getattr(reader, "close", None)
             if close is not None:
                 close()
+        if select is not None:
+            missing = select.missing(found_indices)
+            unresolved_episodes += select.missing_count(found_indices)
+            selected_expected += loaded + select.missing_count(found_indices)
+            if missing:
+                inventory_notes.append(
+                    f"{candidate.path}: selected episodes not found: "
+                    + ", ".join(missing)
+                )
+            open_range_unmatched |= any(item.endswith(":") for item in missing)
+            info = info.model_copy(
+                update={"selection": SourceSelection(graded=loaded, missing=missing)}
+            )
         datasets.append(info)
         # A directory an adapter selected belongs to that adapter whatever
         # the read produced — episodes, none, or a refusal. Offering its
@@ -767,7 +852,8 @@ def run(
         # those episodes exist somewhere and have no identities here, so they
         # are counted as unresolved rather than silently dropped from the
         # denominator. More loaded than declared is noted, not a gap.
-        if info.episode_count is not None:
+        # A selection loads fewer than declared by design, so it skips this.
+        if select is None and info.episode_count is not None:
             if info.episode_count > loaded:
                 unresolved_episodes += info.episode_count - loaded
                 inventory_notes.append(
@@ -803,8 +889,10 @@ def run(
         declared_disagrees = declared is not None and (
             declared != in_metadata or declared != in_data
         )
+        # A selection sees only some of the source's episodes.
         if (
-            refusal is None
+            select is None
+            and refusal is None
             and located_any
             and (index_and_data_disagree or declared_disagrees)
         ):
@@ -842,7 +930,9 @@ def run(
     # Step 7: assemble the report from every episode graded.
     logger.info("graded %d episode(s); %d unresolved", len(builder), len(unresolved))
     expected = (
-        sum(d.episode_count for d in datasets if d.episode_count is not None)
+        selected_expected
+        if select is not None
+        else sum(d.episode_count for d in datasets if d.episode_count is not None)
         if any(d.episode_count is not None for d in datasets)
         else None
     )
@@ -859,8 +949,10 @@ def run(
         complete=unresolved_episodes == 0
         and not refused_sources
         and not failed
-        and not counts_disagree,
+        and not counts_disagree
+        and not open_range_unmatched,
         notes=inventory_notes,
+        selection=None if select is None else str(select),
     )
     if run_info is not None:
         run_info = run_info.model_copy(
