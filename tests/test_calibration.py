@@ -13,7 +13,8 @@ from calibration_helpers import synthetic_manifest
 from pydantic import ValidationError
 
 # Internal
-from kalanos.analysis.calibration import binomial_upper, evaluate
+from kalanos.analysis.calibration import apply_calibration, binomial_upper, evaluate
+from kalanos.analysis.models.scoring import Finding, Severity
 from kalanos.assets.policy import _parse_policy, load_default_policy
 
 
@@ -150,3 +151,31 @@ def test_duplicate_manifest_ids_and_yaml_keys_are_configuration_errors():
             "extends: default\nenforce_calibration: true\nenforce_calibration: true",
             source="test",
         )
+
+
+def test_finding_ids_differ_for_streams_that_differ_only_in_source_field():
+    """Verify streams differing only in `source_field` get different finding ids."""
+
+    left = Finding(
+        metric_id="integrity.flatline_pct",
+        family="integrity",
+        severity=Severity.WARNING,
+        value=1.0,
+        unit="fraction",
+        points=0.0,
+        episode_id="e",
+        source_field="left/object",
+        stream="unmapped.object",
+    )
+    right = left.model_copy(update={"source_field": "right/object"})
+
+    first, second, again = apply_calibration(
+        [left, right, left.model_copy()],
+        {"e": load_default_policy()},
+        None,
+        None,
+        None,
+    )
+
+    assert first.id != second.id
+    assert again.id == first.id

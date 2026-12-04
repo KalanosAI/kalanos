@@ -9,6 +9,11 @@ Isaac Lab demos often carry. It is read in seconds (its unit inferred from its s
 size), judged regular or not from its own gaps, and not graded as a channel. An
 episode without one falls back to a timebase synthesised from the declared rate,
 whose regular grid does not certify capture timing.
+
+`next_obs` groups are not read: robomimic-style files store there the same
+observations as `obs`, one step later. A dataset whose name repeats within an
+episode, such as `left/joint_pos` and `right/joint_pos`, is named by its path in
+the episode group; a dataset with a unique name keeps its name.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -18,6 +23,7 @@ whose regular grid does not certify capture timing.
 # Built-in
 import logging
 import math
+import posixpath
 from collections import Counter, deque
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
@@ -120,6 +126,10 @@ _MAX_CHANNEL_RANK = 2
 # episode's recorded timebase; the name alone establishes no capture origin.
 _TIME_DATASET_NAMES = frozenset({"t", "ts", "time", "times", "timestamp", "timestamps"})
 
+# robomimic-style `next_obs` is `obs` shifted one step: reading it would grade every
+# observation twice.
+_SKIPPED_GROUPS = frozenset({"next_obs"})
+
 # Episode-group attributes that hold the instruction the episode was recorded under,
 # tried in order; the first present wins.
 _TASK_ATTRS = ("task", "language_instruction", "instruction", "lang", "language")
@@ -159,15 +169,19 @@ def _shallow_datasets(group: h5py.Group) -> list[tuple[str, h5py.Dataset]]:
     """List `group`'s own datasets, plus those directly under its child groups.
 
     Keyed by leaf name, like `_deep_datasets`: two datasets sharing a leaf name
-    under different subgroups arrive as two entries with the same key.
-    Rare, harmless — each still becomes its own Stream — and deliberately
-    not deduplicated.
+    under different subgroups arrive as two entries with the same key, and
+    `_episode_streams` names those by their path in the group instead.
+    Child groups named in `_SKIPPED_GROUPS` are not read.
     """
 
     found = list(_direct_datasets(group))
-    for item in group.values():
-        if isinstance(item, h5py.Group):
-            found.extend(_direct_datasets(item))
+    for name, item in group.items():
+        if not isinstance(item, h5py.Group):
+            continue
+        if name in _SKIPPED_GROUPS:
+            logger.debug("%s: skipping %r", group.name, name)
+            continue
+        found.extend(_direct_datasets(item))
     return found
 
 
@@ -177,6 +191,7 @@ def _deep_datasets(group: h5py.Group) -> list[tuple[str, h5py.Dataset]]:
     Breadth-first and cycle-guarded: the HDF5 group hierarchy is a directed graph
     that may contain a hard link back to an ancestor,
     so an unguarded walk would not terminate.
+    Groups named in `_SKIPPED_GROUPS` are not entered.
     """
 
     found: list[tuple[str, h5py.Dataset]] = []
@@ -187,6 +202,8 @@ def _deep_datasets(group: h5py.Group) -> list[tuple[str, h5py.Dataset]]:
         for name, item in current.items():
             if isinstance(item, h5py.Dataset):
                 found.append((name, item))
+            elif name in _SKIPPED_GROUPS:
+                logger.debug("%s: skipping %r", current.name, name)
             elif item.id not in visited:
                 visited.add(item.id)
                 queue.append(item)
@@ -201,6 +218,7 @@ def _find_episodes(root: h5py.Group) -> _Layout | None:
     inside becomes the episode container, and those children are the
     episodes. When no such split exists anywhere, the file is one episode
     if it holds a dataset at any depth, and unreadable if it holds none.
+    Groups named in `_SKIPPED_GROUPS` are neither episodes nor searched.
 
     Returns
     -------
@@ -212,7 +230,11 @@ def _find_episodes(root: h5py.Group) -> _Layout | None:
     visited = {root.id}
     while queue:
         group = queue.popleft()
-        children = [item for item in group.values() if isinstance(item, h5py.Group)]
+        children = [
+            item
+            for name, item in group.items()
+            if isinstance(item, h5py.Group) and name not in _SKIPPED_GROUPS
+        ]
         qualifying = sorted(
             (child for child in children if _direct_datasets(child)),
             key=lambda candidate: str(candidate.name),
@@ -275,6 +297,7 @@ def _series_stream(
     dictionary: Dictionary,
     source_path: UPath,
     *,
+    source_field: str,
     clock: Clock,
     timestamp_dtype: TimestampDtype,
     is_regular: bool = False,
@@ -284,7 +307,7 @@ def _series_stream(
     Parameters
     ----------
     key : str
-        The dataset's own name.
+        The dataset's own name, which names the channels and the taxonomy type.
     dataset : h5py.Dataset
         The dataset to read, eagerly.
     timestamps : pl.Series
@@ -293,6 +316,13 @@ def _series_stream(
         The taxonomy to resolve `key` and its channel names against.
     source_path : UPath
         The file this stream was read from.
+    source_field : str
+        The stream's name in the episode: `key`, or the dataset's path in the
+        episode group when `key` repeats there.
+    clock : Clock
+        The clock the episode's timestamps are on.
+    timestamp_dtype : TimestampDtype
+        The float format the episode's timestamps are stored in.
     is_regular : bool
         Whether the episode's own recorded timestamps are regular.
         Always `False` for a timebase synthesised from a rate.
@@ -320,7 +350,7 @@ def _series_stream(
         timestamps=timestamps,
         payload=FramePayload(frame=payload_frame),
         source_path=source_path,
-        source_field=key,
+        source_field=source_field,
         clock=clock,
         timestamp_dtype=timestamp_dtype,
         # Only an episode's own recorded timestamps can say whether capture was
@@ -502,6 +532,12 @@ def _episode_streams(
         )
     clock_info.domain = f"{source_path}#{group.name}"
 
+    # Same-name datasets in two subgroups would otherwise share one stream
+    # address, and with it their finding ids.
+    repeated = {
+        key for key, count in Counter(key for key, _ in entries).items() if count > 1
+    }
+
     streams = []
     for key, dataset in entries:
         if key == time_key:
@@ -522,6 +558,9 @@ def _episode_streams(
                 timestamps,
                 dictionary,
                 source_path,
+                source_field=posixpath.relpath(dataset.name, group.name)
+                if key in repeated
+                else key,
                 clock=clock,
                 timestamp_dtype=timestamp_dtype,
                 is_regular=is_regular,
