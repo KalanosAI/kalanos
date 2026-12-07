@@ -17,6 +17,7 @@ Before 1.0, a minor version can break the report schema or the CLI.
 ### Fixed
 
 - An HDF5 file with `obs` and `next_obs` groups, as every robomimic dataset has, no longer stops the grade with `duplicate finding ids`. `next_obs` groups are not read, since they repeat `obs` one step later. Two datasets in one episode that share a name, such as `left/joint_pos` and `right/joint_pos`, are now graded as separate streams named by their path in the episode group; datasets with a unique name keep their name. This also renames such datasets in files that graded before, so a `--map` entry for one now takes its path, as in `left/joint_pos`.
+- `vision.frozen_frame_pct` now reads sampled windows that touch as one window, so a freeze crossing the edge between them counts as one run. Before, the pair of frames across that edge was never compared, so the freeze was split in two, or missed when each half was under 0.5 s. On 301 frames at 30 fps, a freeze of frames 18-41 read 0% sampled and now reads 8.0%, one run over the same frames the full scan finds. A frame between two windows that don't touch is still never read, so it still ends a run. `n_windows` in the evidence now counts the merged windows. The frames read and the full scan are unchanged.
 
 ## [0.10.4] - 2026-12-02
 
