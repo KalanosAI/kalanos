@@ -1964,6 +1964,92 @@ def test_sampled_windows_miss_a_freeze_the_full_scan_finds():
     assert full.value == pytest.approx(3.0)
 
 
+@pytest.mark.parametrize(
+    ("shards", "merge", "expected"),
+    [
+        ([[10, 11, 12], [13, 14, 15]], True, [(10, 15)]),
+        ([[10, 11, 12], [14, 15]], True, [(10, 12), (14, 15)]),
+        ([[10, 11, 12], [13, 14, 15]], False, [(10, 12), (13, 15)]),
+    ],
+    ids=["continuous", "missing_frame", "pair_never_compared"],
+)
+def test_freeze_candidates_join_only_across_compared_frames(shards, merge, expected):
+    """Runs keep their frame indices and join only where the pair between was read.
+
+    Every frame shows the same image. Pieces that touch are read as one,
+    so their run continues; a frame never read, or a pair never compared,
+    ends it. Each run is an inclusive `(first, last)` pair.
+    """
+
+    windows = [(shard[0], shard[-1] + 1) for shard in shards]
+    if merge:
+        windows = vision._merge(windows, 20)
+    diffs = [(start, numpy.zeros(end - start - 1)) for start, end in windows]
+
+    assert vision._candidate_runs(diffs, eps=0.1) == expected
+
+
+def test_touching_sampled_windows_are_read_as_one():
+    """Windows that touch merge, and a frame between two windows stays unread."""
+
+    ctx = stream_context(
+        clean_frames(frames=301), episode_streams=[_moving_actions(301)]
+    )
+
+    windows, _sampled = vision._layout(ctx, False)
+
+    assert windows == [(0, 150), (151, 301)]
+
+
+@pytest.mark.parametrize(("start", "length"), [(18, 24), (10, 40)])
+def test_a_freeze_across_touching_windows_is_one_run(start, length):
+    """A freeze crossing the edge of two touching windows counts as one run."""
+
+    frames = freeze_frames(clean_frames(frames=301), start=start, length=length)
+    actions = [_moving_actions(301)]
+
+    sampled = frozen_frame_pct(stream_context(frames, episode_streams=actions))
+    full = frozen_frame_pct(
+        stream_context(frames, episode_streams=actions, full_frame_scan=True)
+    )
+
+    support = [(i.start, i.end_exclusive) for i in sampled.support.intervals]
+    assert sampled.evidence["n_read"] == 300
+    assert sampled.evidence["n_runs"] == 1
+    assert sampled.evidence["first_run_index"] == start
+    assert support == [(start, start + length)]
+    assert sampled.value == pytest.approx(100 * length / 300)
+    assert support == [(i.start, i.end_exclusive) for i in full.support.intervals]
+
+
+def test_a_freeze_never_joins_across_cameras():
+    """Two cameras each repeating one image briefly at their shared edge hold no freeze.
+
+    Together the repeats would be long enough to count,
+    but each camera is read by itself.
+    """
+
+    actions = [_moving_actions(100)]
+    first = freeze_frames(clean_frames(frames=100), start=90, length=10)
+    assert isinstance(first.payload, SyntheticFrames)
+    repeated = first.payload.frames[-1]
+    second = clean_frames(frames=100, seed=1000)
+    assert isinstance(second.payload, SyntheticFrames)
+    second = second.model_copy(
+        update={
+            "payload": SyntheticFrames(
+                frames=[repeated.copy()] * 10 + list(second.payload.frames[10:])
+            )
+        }
+    )
+
+    for camera in (first, second):
+        result = frozen_frame_pct(stream_context(camera, episode_streams=actions))
+
+        assert result.evidence["n_runs"] == 0
+        assert result.value == 0
+
+
 def test_isolated_duplicates_do_not_count():
     """Every fourth frame repeating, as a rate conversion leaves it, is no freeze."""
 
