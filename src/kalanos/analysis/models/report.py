@@ -169,11 +169,12 @@ class PayloadStatus(str, Enum):
     """
 
     # fmt: off
-    COMPUTED      = "computed"       # Payload fetched; channels graded
-    NOT_REQUIRED  = "not_required"   # No channels to grade (video, text)
-    MISSING_INPUT = "missing_input"  # Channels declared but no payload to read
-    SKIPPED       = "skipped"        # Execution tier did not read payloads
-    ERROR         = "error"          # Fetching or grading the payload raised
+    COMPUTED       = "computed"        # Payload fetched; channels graded
+    NOT_REQUIRED   = "not_required"    # No channels to grade (video, text)
+    MISSING_INPUT  = "missing_input"   # Channels declared but no payload to read
+    SKIPPED        = "skipped"         # Execution tier did not read payloads
+    ERROR          = "error"           # Fetching or grading the payload raised
+    SHAPE_MISMATCH = "shape_mismatch"  # A feature's stored width differs from its shape
     # fmt: on
 
 
@@ -827,6 +828,10 @@ class DatasetWarning(BaseModel):
         `channel_count_undeclared`: a series feature declares a shape with no fixed
         width, such as `[-1]`, and no channel names, so its channel count is unknown;
         it was not graded, and the message names the source and the feature.
+        `channel_width_mismatch`: a series feature stores another number of values
+        per frame than its shape declares, in at least one frame; its channels were
+        not graded, and the message names the source, the feature, the declared width,
+        the stored widths and the episode count.
     message : str
         The warning, stated for a reader.
     """
@@ -848,6 +853,7 @@ class DatasetWarning(BaseModel):
         "identical_motion_across_labels",
         "task_label_not_assessed",
         "channel_count_undeclared",
+        "channel_width_mismatch",
     ]
     message: str
 

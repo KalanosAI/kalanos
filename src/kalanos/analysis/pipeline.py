@@ -17,7 +17,8 @@ It never writes a file; its caller, such as the CLI, does that with
 import inspect
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime, timezone
 from fractions import Fraction
 from time import perf_counter
@@ -315,6 +316,43 @@ def _unsized_feature_message(path: UPath, feature: str) -> str:
     return (
         f"{path}: {feature} declares no fixed width and no channel names; "
         "it was not graded."
+    )
+
+
+def _width_mismatch_message(
+    path: UPath,
+    feature: str,
+    declared: int,
+    stored: Iterable[int],
+    n_episodes: int,
+) -> str:
+    """State a `channel_width_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source that declares the feature.
+    feature : str
+        The feature whose frames hold another number of values than its shape.
+    declared : int
+        The number of values per frame its shape declares.
+    stored : Iterable[int]
+        The other numbers of values its frames hold.
+    n_episodes : int
+        How many episodes hold such a frame.
+
+    Returns
+    -------
+    str
+        For example: `<path>: action declares 7 values per frame and stores 12
+        in 4 episodes; its channels were not graded.`
+    """
+
+    widths = " or ".join(str(width) for width in sorted(stored))
+    episodes = f"{n_episodes} episode" + ("" if n_episodes == 1 else "s")
+    return (
+        f"{path}: {feature} declares {declared} values per frame and stores "
+        f"{widths} in {episodes}; its channels were not graded."
     )
 
 
@@ -740,6 +778,10 @@ def run(
         camera_check: CameraIndexCheck | None = None
         # Kept as dict keys, so each feature is named once and in order.
         unsized: dict[str, None] = {}
+        # Per feature, first seen first: its declared width and every stored width
+        # that differs, and how many graded episodes store one.
+        widths: dict[str, tuple[int, set[int]]] = {}
+        width_episodes: Counter[str] = Counter()
         reader: Iterator[Episode] | None = None
         # Under `select`, the `episode_index` of every episode the source yielded.
         found_indices: set[int] = set()
@@ -817,6 +859,11 @@ def run(
                 seen |= fields
                 matched |= fields & by_feature.keys()
                 repeated_labels.update(dict.fromkeys(_repeated_channel_labels(episode)))
+                if episode.element_count_check is not None:
+                    mismatched = episode.element_count_check.mismatched_widths()
+                    for feature, (expected, found) in mismatched.items():
+                        widths.setdefault(feature, (expected, set()))[1].update(found)
+                    width_episodes.update(mismatched.keys())
                 [episode] = resolve_episodes(
                     [episode],
                     dictionary=dictionary,
@@ -905,6 +952,15 @@ def run(
                 message=_unsized_feature_message(candidate.path, feature),
             )
             for feature in unsized
+        )
+        dataset_warnings.extend(
+            DatasetWarning(
+                code="channel_width_mismatch",
+                message=_width_mismatch_message(
+                    candidate.path, feature, expected, found, width_episodes[feature]
+                ),
+            )
+            for feature, (expected, found) in widths.items()
         )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.

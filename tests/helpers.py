@@ -269,6 +269,33 @@ def with_variable_length_velocity(
     return root
 
 
+def with_narrowed_velocity(source: UPath, root: Path) -> Path:
+    """Copy a LeRobot fixture whose `observation.velocity` declares 4 of its 6 values.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot fixture to copy; its `observation.velocity` stores 6 values.
+    root : Path
+        Where to put the copy. It must not exist yet.
+
+    Returns
+    -------
+    Path
+        The copy's root. Its `observation.velocity` declares shape `[4]` and its first
+        4 names, while every frame still stores 6 values.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    velocity = info["features"]["observation.velocity"]
+    velocity["shape"] = [4]
+    velocity["names"] = velocity["names"][:4]
+    info_path.write_text(json.dumps(info))
+    return root
+
+
 def with_unreadable_v3_parquets(root: Path) -> Path:
     """Copy the LeRobot v3 fixture with its index and data parquet cut short.
 

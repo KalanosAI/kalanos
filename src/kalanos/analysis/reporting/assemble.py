@@ -185,6 +185,7 @@ def grade_stream(
     fingerprints: dict[StreamKey, PayloadFingerprint] | None = None,
     footage: FootageVariation | None = None,
     simulated: bool = False,
+    width_mismatch: str | None = None,
 ) -> tuple[GradedStream, list[Finding]]:
     """Grade a Stream's own metrics and every channel within it, then roll both up.
 
@@ -219,6 +220,8 @@ def grade_stream(
         receives its pooled sampled frames, for the camera's visual variation.
     simulated : bool
         Whether the footage is rendered by a simulator.
+    width_mismatch : str or None
+        Why the stream's channels can't be split as declared, or `None`.
 
     Returns
     -------
@@ -240,9 +243,11 @@ def grade_stream(
 
     # Step 1: grade the stream's own metrics — the ones that read its clock
     # or its payload as a whole. These run whether or not the stream carries a payload.
+    # A payload whose frames don't split into the declared channels is withheld too,
+    # so no metric reads the frames it nulled.
     stream_ctx = StreamContext(
         stream=stream.model_copy(update={"payload": None})
-        if tier == ExecutionTier.METADATA
+        if tier == ExecutionTier.METADATA or width_mismatch is not None
         else stream,
         is_regular=is_regular,
         vision_samples=vision_samples,
@@ -273,6 +278,12 @@ def grade_stream(
             evaluation = StreamEvaluation(
                 payload=PayloadStatus.SKIPPED,
                 reason="metadata tier does not read numeric payloads",
+                n_channels_declared=len(stream.channels),
+            )
+        elif width_mismatch is not None:
+            evaluation = StreamEvaluation(
+                payload=PayloadStatus.SHAPE_MISMATCH,
+                reason=width_mismatch,
                 n_channels_declared=len(stream.channels),
             )
         elif stream.payload is None:
@@ -446,6 +457,16 @@ def grade_episode(
     stream_prints: dict[StreamKey, PayloadFingerprint] | None = None
     if fingerprints is not None:
         stream_prints = fingerprints.setdefault(episode.id, {})
+    widths = (
+        episode.element_count_check.mismatched_widths()
+        if episode.element_count_check is not None
+        else {}
+    )
+    width_reasons = {
+        field: f"{field} declares {expected} values per frame, "
+        f"stores {' or '.join(map(str, found))}"
+        for field, (expected, found) in widths.items()
+    }
     for stream in episode.streams:
         graded_stream, stream_findings = grade_stream(
             stream,
@@ -461,6 +482,9 @@ def grade_episode(
             fingerprints=stream_prints,
             footage=footage,
             simulated=simulated,
+            width_mismatch=width_reasons.get(stream.source_field)
+            if stream.source_field
+            else None,
         )
         graded_streams.append(graded_stream)
         findings.extend(stream_findings)

@@ -25,12 +25,14 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `CohortSpec.divergence_neighbors` | `int` | The nearest peer rows each row's action is compared with. Defaults to 5, from 1 to 50. |
 | `DiagnosticResult.measurements["peer_comparison"]` on a `cohort` result | object | `availability` (`computed` or `unavailable`), `reason`, `cohort_size`, and `episodes`, most unusual first, each with `episode_id`, `outlier_rank`, `robust_mean_distance` (`MAD`), `normalization_dimensions_affected` (`dimensions`, listing each extended `channel`, `side`, `value`, `peers_bound` and `unit`) and `action_divergence` (`range fraction`, with its `window`). Each value is `null` with a `reason` when it cannot be computed. Report-only. |
 | `episodes[].metrics["task_instruction_generic"]` | `MetricResult` | Report-only: 1 when any non-blank task instruction of the episode is a placeholder such as `n/a` or a single word such as `Hold`, else 0, with `unit` `flag`. `evidence.n_tasks` counts the non-blank instructions and `evidence.generic` lists each generic one as `{instruction, rule}`, `rule` being `placeholder` or `one_word`. `not_applicable` with `evidence.reason` when the dataset carries no instruction or the episode only blank ones. Feeds no score. |
+| `StreamEvaluation.payload` | `"shape_mismatch"` | Takes a new value: a feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and `reason` names both widths, as in `action declares 7 values per frame, stores 12`. |
+| `DatasetWarning.code` | `"channel_width_mismatch"` | Takes a new value: a series feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and the message names the source, the feature, the declared width, the stored widths and the episode count. Feeds no score. |
 
 A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
 
 Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the `matched` scope.
 
-An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, its cohort results have no `peer_comparison`, and its episodes have no `task_instruction_generic`. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, its cohort results have no `peer_comparison`, its episodes have no `task_instruction_generic`, and it holds no `channel_width_mismatch` warning and no `shape_mismatch` payload status. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 
@@ -227,7 +229,7 @@ A 7.0.0 report loads with `family_weights`, `duplicates`, every `metrics` and ev
 | Field | What it is |
 |---|---|
 | `episodes[].eligibility` | `status`, `scope_id`, `policy_id`, `reasons[]` (each with `id`, `kind`, `status`, `consequence`, `route`, `detail`), `review_findings`. Required on every episode. |
-| `episodes[].streams[].evaluation` | `payload` (`computed`, `not_required`, `missing_input`, `skipped`, `error`), `reason`, `n_channels_declared`, `n_channels_graded`. Under `numeric-core` a stream with channels whose payload is `missing_input`, `skipped` or `error` makes the episode `unknown` — one stream's pass never covers another stream that was not read. |
+| `episodes[].streams[].evaluation` | `payload` (`computed`, `not_required`, `missing_input`, `skipped`, `error`, `shape_mismatch`), `reason`, `n_channels_declared`, `n_channels_graded`. Under `numeric-core` a stream with channels whose payload is `missing_input`, `skipped`, `error` or `shape_mismatch` makes the episode `unknown` — one stream's pass never covers another stream that was not read. |
 | `episodes[].streams[].frames` | A camera stream's shared read: rows requested, examined and missing, the sample plan and its parameters, and per frame its presentation time, shape, blur, clipped share and, for evidence frames, `luma_sha256`. `null` for a stream not read as camera footage. |
 | `findings[].consequence` | `block`, `review` or `report_only`. |
 | `findings[].route` | `contract` or `statistical` when `consequence` is `block`. |

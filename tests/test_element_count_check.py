@@ -181,3 +181,29 @@ def test_the_metric_counts_every_frame_and_lists_the_first_ten():
         "found": 2,
         "message": "f frame 0: expected 3, found 2",
     }
+
+
+def test_mismatched_widths_groups_each_feature_first_seen_first():
+    """Verify each feature maps to its declared width and its sorted stored widths."""
+
+    def mismatch(field: str, expected: int, found: int, frame: int):
+        return ElementCountMismatch(
+            field=field, expected=expected, found=found, frame=frame
+        )
+
+    check = ElementCountCheck(
+        source_path=_SOURCE,
+        checked=["action", "observation.state"],
+        mismatches=[
+            mismatch("observation.state", 6, 5, 0),
+            mismatch("action", 7, 12, 0),
+            mismatch("action", 7, 11, 1),
+            mismatch("action", 7, 12, 2),
+        ],
+    )
+
+    widths = check.mismatched_widths()
+
+    assert widths == {"observation.state": (6, (5,)), "action": (7, (11, 12))}
+    assert list(widths) == ["observation.state", "action"]
+    assert ElementCountCheck(source_path=_SOURCE).mismatched_widths() == {}

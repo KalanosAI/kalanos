@@ -34,7 +34,7 @@ from kalanos.analysis.models.domain import (
 )
 from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.provenance import ExecutionTier
-from kalanos.analysis.models.report import Report
+from kalanos.analysis.models.report import PayloadStatus, Report
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.api import _grade, grade
 from kalanos.testing import check_adapter
@@ -46,6 +46,7 @@ from helpers import (
     LEROBOT_V2_1_FIXTURE,
     copy_to_memory,
     lerobot_stats,
+    with_narrowed_velocity,
     with_repeated_gripper,
     with_variable_length_velocity,
 )
@@ -819,6 +820,50 @@ def test_an_unnamed_variable_length_feature_is_skipped_with_a_warning(tmp_path):
         for f in report.findings
         if f.metric_id.startswith("schema.") and f.consequence == Consequence.BLOCK
     ]
+
+
+def test_a_feature_stored_wider_than_declared_is_unassessed(tmp_path):
+    """Verify a feature storing more values than its shape is unassessed."""
+
+    root = with_narrowed_velocity(LEROBOT_V2_1_FIXTURE, tmp_path / "ds")
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    for episode in report.episodes:
+        [velocity] = [
+            s for s in episode.streams if s.source_field == "observation.velocity"
+        ]
+        assert velocity.evaluation.payload == PayloadStatus.SHAPE_MISMATCH
+        assert (
+            velocity.evaluation.reason
+            == "observation.velocity declares 4 values per frame, stores 6"
+        )
+        assert velocity.channels == []
+        assert len(velocity.declared_channels) == 4
+        # A stream's own coverage keeps only the rows that ran; the episode ledger
+        # keeps the unavailable ones.
+        assert episode.coverage is not None
+        [missing] = [
+            r for r in episode.coverage.metrics if r.key == "integrity.missing_pct"
+        ]
+        assert missing.unavailable == 4
+        assert missing.reasons == {velocity.evaluation.reason: 4}
+        state = [s for s in episode.streams if s.source_field == "observation.state"]
+        assert sum(len(s.channels) for s in state) == 6
+        assert episode.eligibility is not None
+        payload_reasons = [
+            r for r in episode.eligibility.reasons if r.id.startswith("payload:")
+        ]
+        assert any("shape_mismatch" in r.detail for r in payload_reasons)
+    assert not [f for f in report.findings if f.source_field == "observation.velocity"]
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "channel_width_mismatch"
+    ]
+    assert warning.message.endswith(
+        "observation.velocity declares 4 values per frame and stores 6 "
+        "in 2 episodes; its channels were not graded."
+    )
 
 
 @pytest.mark.parametrize("tier", _TIERS)

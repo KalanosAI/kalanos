@@ -767,6 +767,26 @@ class ElementCountCheck(BaseModel):
     checked: list[str] = Field(default_factory=list)
     mismatches: list[ElementCountMismatch] = Field(default_factory=list)
 
+    def mismatched_widths(self) -> dict[str, tuple[int, tuple[int, ...]]]:
+        """Group the mismatches by feature, with their declared and stored widths.
+
+        Returns
+        -------
+        dict[str, tuple[int, tuple[int, ...]]]
+            Each mismatched feature, first seen first, mapped to its declared width
+            and the distinct widths its malformed frames store, in ascending order.
+            Empty when every frame matches.
+        """
+
+        found: dict[str, tuple[int, set[int]]] = {}
+        for mismatch in self.mismatches:
+            _, widths = found.setdefault(mismatch.field, (mismatch.expected, set()))
+            widths.add(mismatch.found)
+        return {
+            field: (expected, tuple(sorted(widths)))
+            for field, (expected, widths) in found.items()
+        }
+
 
 class DoneFlagCheck(BaseModel):
     """The flag an episode's last row carries to mark the end of the episode.
