@@ -47,7 +47,7 @@ from kalanos.analysis.models.domain import (
 from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
-from kalanos.analysis.models.report import AnalysedEpisode
+from kalanos.analysis.models.report import AnalysedEpisode, PayloadStatus
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import assemble_report
 from kalanos.api import grade
@@ -2515,6 +2515,37 @@ def test_a_short_row_blocks_its_episode(tmp_path):
     assert finding.consequence == Consequence.BLOCK
     [field] = finding.evidence["fields"]
     assert field["frames"][0]["message"].endswith("expected 3, found 2")
+
+
+def test_a_short_row_leaves_its_feature_unassessed(tmp_path):
+    """Verify one short row leaves its episode's feature unassessed, and no other."""
+
+    root = _short_row_dataset(tmp_path / "lerobot_v3_tiny")
+    frame = pl.read_parquet(str(root / "data" / "chunk-000" / "file-000.parquet"))
+    short_episode = f"episode_{frame.row(1, named=True)['episode_index']:06d}"
+
+    report = grade(root)
+
+    assert len(report.episodes) == 2
+    for episode in report.episodes:
+        [position] = [s for s in episode.streams if s.source_field == "ee.position"]
+        if episode.id.endswith(short_episode):
+            assert position.evaluation.payload == PayloadStatus.SHAPE_MISMATCH
+            assert (
+                position.evaluation.reason
+                == "ee.position declares 3 values per frame, stores 2"
+            )
+            assert position.channels == []
+        else:
+            assert position.evaluation.payload == PayloadStatus.COMPUTED
+            assert len(position.channels) == 3
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "channel_width_mismatch"
+    ]
+    assert warning.message.endswith(
+        "ee.position declares 3 values per frame and stores 2 "
+        "in 1 episode; its channels were not graded."
+    )
 
 
 def test_the_element_count_check_is_skipped_at_the_metadata_tier(tmp_path):

@@ -767,6 +767,26 @@ class ElementCountCheck(BaseModel):
     checked: list[str] = Field(default_factory=list)
     mismatches: list[ElementCountMismatch] = Field(default_factory=list)
 
+    def mismatched_widths(self) -> dict[str, tuple[int, tuple[int, ...]]]:
+        """Group the mismatches by feature, with their declared and stored widths.
+
+        Returns
+        -------
+        dict[str, tuple[int, tuple[int, ...]]]
+            Each mismatched feature, first seen first, mapped to its declared width
+            and the distinct widths its malformed frames store, in ascending order.
+            Empty when every frame matches.
+        """
+
+        found: dict[str, tuple[int, set[int]]] = {}
+        for mismatch in self.mismatches:
+            _, widths = found.setdefault(mismatch.field, (mismatch.expected, set()))
+            widths.add(mismatch.found)
+        return {
+            field: (expected, tuple(sorted(widths)))
+            for field, (expected, widths) in found.items()
+        }
+
 
 class DoneFlagCheck(BaseModel):
     """The flag an episode's last row carries to mark the end of the episode.
@@ -944,6 +964,9 @@ class Episode(BaseModel):
         The series features the source declares with no fixed width and no channel
         names, which were not read as streams.
         Empty when every declared series feature was read.
+    non_text_tasks : list[str]
+        The task values the source stored that are not text, which were not read as
+        instructions. Empty when every stored task is text.
     """
 
     id: str
@@ -958,6 +981,7 @@ class Episode(BaseModel):
     element_count_check: ElementCountCheck | None = None
     done_flag_check: DoneFlagCheck | None = None
     unsized_features: list[str] = Field(default_factory=list)
+    non_text_tasks: list[str] = Field(default_factory=list)
 
     @property
     def source_paths(self) -> list[UPath]:

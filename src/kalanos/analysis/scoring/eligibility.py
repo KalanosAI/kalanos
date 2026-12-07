@@ -136,6 +136,7 @@ def requirement_reasons(
                 PayloadStatus.MISSING_INPUT,
                 PayloadStatus.SKIPPED,
                 PayloadStatus.ERROR,
+                PayloadStatus.SHAPE_MISMATCH,
             ):
                 reasons.append(
                     EligibilityReason(

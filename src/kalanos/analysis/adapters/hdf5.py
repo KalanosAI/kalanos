@@ -27,7 +27,7 @@ import posixpath
 from collections import Counter, deque
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # External
 import polars as pl
@@ -39,7 +39,11 @@ from kalanos.analysis.entry_points import MissingDependency
 from kalanos.analysis.inference.labels import constant_label
 from kalanos.analysis.inference.regularity import regularity
 from kalanos.analysis.inference.roles import roles
-from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
+from kalanos.analysis.inference.tasks import (
+    as_task_list,
+    dataset_tasks,
+    non_text_tasks,
+)
 from kalanos.analysis.inference.timestamp import infer_unit
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.dictionary import Dictionary
@@ -574,13 +578,13 @@ def _episode_streams(
     return streams
 
 
-def _group_tasks(group: h5py.Group) -> list[str]:
-    """Read an episode group's task instruction from the first task attribute set."""
+def _task_attr(group: h5py.Group) -> Any:
+    """Read an episode group's first task attribute set, or `None` when none is."""
 
     for name in _TASK_ATTRS:
         if name in group.attrs:
-            return as_task_list(group.attrs[name])
-    return []
+            return group.attrs[name]
+    return None
 
 
 def _episode_id(group: h5py.Group) -> str:
@@ -698,7 +702,10 @@ class Hdf5Adapter:
                 # Read from every episode group, sampled or not: whether the file
                 # carries instructions at all is a fact about the whole dataset.
                 task_map = dataset_tasks(
-                    {group.name: _group_tasks(group) for group in layout.episodes}
+                    {
+                        group.name: as_task_list(_task_attr(group))
+                        for group in layout.episodes
+                    }
                 )
 
                 for group in groups:
@@ -719,6 +726,7 @@ class Hdf5Adapter:
                         tasks=None
                         if task_map is None
                         else task_map.get(group.name, []),
+                        non_text_tasks=non_text_tasks(_task_attr(group)),
                         labels=labels,
                     )
         except AdapterRefusal:
