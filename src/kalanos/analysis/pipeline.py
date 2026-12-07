@@ -356,6 +356,32 @@ def _width_mismatch_message(
     )
 
 
+def _non_text_task_message(path: UPath, n_episodes: int, example: str) -> str:
+    """State a `task_not_text` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source whose episodes store the values.
+    n_episodes : int
+        How many episodes store a task value that is not text.
+    example : str
+        One such value, written as text.
+
+    Returns
+    -------
+    str
+        For example: `<path>: 4 episodes store a task as a non-text value, such as 0;
+        it was not read as an instruction.`
+    """
+
+    episodes = "1 episode stores" if n_episodes == 1 else f"{n_episodes} episodes store"
+    return (
+        f"{path}: {episodes} a task as a non-text value, such as {example}; "
+        "it was not read as an instruction."
+    )
+
+
 def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     """State a `camera_name_mismatch` warning for a reader.
 
@@ -782,6 +808,8 @@ def run(
         # that differs, and how many graded episodes store one.
         widths: dict[str, tuple[int, set[int]]] = {}
         width_episodes: Counter[str] = Counter()
+        non_text_episodes = 0
+        non_text_example: str | None = None
         reader: Iterator[Episode] | None = None
         # Under `select`, the `episode_index` of every episode the source yielded.
         found_indices: set[int] = set()
@@ -864,6 +892,10 @@ def run(
                     for feature, (expected, found) in mismatched.items():
                         widths.setdefault(feature, (expected, set()))[1].update(found)
                     width_episodes.update(mismatched.keys())
+                if episode.non_text_tasks:
+                    non_text_episodes += 1
+                    if non_text_example is None:
+                        non_text_example = episode.non_text_tasks[0]
                 [episode] = resolve_episodes(
                     [episode],
                     dictionary=dictionary,
@@ -962,6 +994,15 @@ def run(
             )
             for feature, (expected, found) in widths.items()
         )
+        if non_text_example is not None:
+            dataset_warnings.append(
+                DatasetWarning(
+                    code="task_not_text",
+                    message=_non_text_task_message(
+                        candidate.path, non_text_episodes, non_text_example
+                    ),
+                )
+            )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
         # A declared total that disagrees alone is a stale count, worth a warning;

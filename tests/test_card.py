@@ -881,6 +881,30 @@ def test_a_width_mismatch_warning_gets_a_channel_width_row(csv_report):
     assert not any(row.strip().startswith("channel width") for row in unwarned)
 
 
+def test_a_non_text_task_warning_gets_an_instructions_row(csv_report):
+    """Verify task values that are not text render as an instructions row."""
+
+    message = (
+        "/data/ds: 4 episodes store a task as a non-text value, such as 0; "
+        "it was not read as an instruction."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [DatasetWarning(code="task_not_text", message=message)]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("instructions").strip()
+        for row in rows
+        if row.strip().startswith("instructions")
+    ] == [message]
+    assert not any(row.strip().startswith("instructions") for row in unwarned)
+
+
 def test_an_identical_motion_warning_gets_an_identical_motion_row(csv_report):
     """Verify identical motion across labels renders as its own coverage row."""
 

@@ -11,7 +11,7 @@ metric reads it as not applicable rather than as every episode missing one.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, TypeVar
 
 
@@ -23,8 +23,36 @@ Key = TypeVar("Key")
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
+def _leaves(raw: Any) -> Iterator[Any]:
+    """Walk what a source stored as an episode's instructions down to its values.
+
+    Parameters
+    ----------
+    raw : Any
+        A value, a list or array of values, nested to any depth, or `None`.
+
+    Yields
+    ------
+    Any
+        Each string, bytes or other scalar, in stored order. A string or bytes is
+        one value, even as a 0-d array.
+    """
+
+    if raw is None:
+        return
+    if hasattr(raw, "tolist") and not isinstance(raw, (str, bytes)):
+        raw = raw.tolist()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
+        yield raw
+        return
+    for value in raw:
+        yield from _leaves(value)
+
+
 def as_task_list(raw: Any) -> list[str]:
     """Turn whatever a source stored as an episode's instructions into strings.
+
+    Values that are not text are left out; `non_text_tasks` lists them.
 
     Parameters
     ----------
@@ -35,20 +63,32 @@ def as_task_list(raw: Any) -> list[str]:
     -------
     list[str]
         One string per instruction, blank ones kept so the metric can count them.
-        Empty when `raw` holds nothing.
+        Empty when `raw` holds no text.
     """
 
-    if raw is None:
-        return []
-    if isinstance(raw, bytes):
-        return [raw.decode("utf-8", errors="replace")]
-    if isinstance(raw, str):
-        return [raw]
-    if hasattr(raw, "tolist"):
-        raw = raw.tolist()
-    if isinstance(raw, Iterable):
-        return [item for value in raw for item in as_task_list(value)]
-    return [str(raw)]
+    return [
+        value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+        for value in _leaves(raw)
+        if isinstance(value, (str, bytes))
+    ]
+
+
+def non_text_tasks(raw: Any) -> list[str]:
+    """List the values a source stored as an episode's instructions that are not text.
+
+    Parameters
+    ----------
+    raw : Any
+        What `as_task_list` reads: a string, bytes, a list or array, or `None`.
+
+    Returns
+    -------
+    list[str]
+        Each value that is neither a string nor bytes, written as text,
+        so `[0]` gives `["0"]`. Empty when every value is text.
+    """
+
+    return [str(value) for value in _leaves(raw) if not isinstance(value, (str, bytes))]
 
 
 def dataset_tasks(

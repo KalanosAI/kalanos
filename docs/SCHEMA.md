@@ -27,12 +27,13 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `episodes[].metrics["task_instruction_generic"]` | `MetricResult` | Report-only: 1 when any non-blank task instruction of the episode is a placeholder such as `n/a` or a single word such as `Hold`, else 0, with `unit` `flag`. `evidence.n_tasks` counts the non-blank instructions and `evidence.generic` lists each generic one as `{instruction, rule}`, `rule` being `placeholder` or `one_word`. `not_applicable` with `evidence.reason` when the dataset carries no instruction or the episode only blank ones. Feeds no score. |
 | `StreamEvaluation.payload` | `"shape_mismatch"` | Takes a new value: a feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and `reason` names both widths, as in `action declares 7 values per frame, stores 12`. |
 | `DatasetWarning.code` | `"channel_width_mismatch"` | Takes a new value: a series feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and the message names the source, the feature, the declared width, the stored widths and the episode count. Feeds no score. |
+| `DatasetWarning.code` | `"task_not_text"` | Takes a new value: some episodes store a task as a non-text value, such as an integer task id. It was not read as an instruction, and the message counts those episodes and gives one value. Feeds no score. |
 
 A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
 
 Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the `matched` scope.
 
-An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, its cohort results have no `peer_comparison`, its episodes have no `task_instruction_generic`, and it holds no `channel_width_mismatch` warning and no `shape_mismatch` payload status. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, its cohort results have no `peer_comparison`, its episodes have no `task_instruction_generic`, and it holds no `channel_width_mismatch` or `task_not_text` warning and no `shape_mismatch` payload status. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 

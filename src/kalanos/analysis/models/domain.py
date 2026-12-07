@@ -964,6 +964,9 @@ class Episode(BaseModel):
         The series features the source declares with no fixed width and no channel
         names, which were not read as streams.
         Empty when every declared series feature was read.
+    non_text_tasks : list[str]
+        The task values the source stored that are not text, which were not read as
+        instructions. Empty when every stored task is text.
     """
 
     id: str
@@ -978,6 +981,7 @@ class Episode(BaseModel):
     element_count_check: ElementCountCheck | None = None
     done_flag_check: DoneFlagCheck | None = None
     unsized_features: list[str] = Field(default_factory=list)
+    non_text_tasks: list[str] = Field(default_factory=list)
 
     @property
     def source_paths(self) -> list[UPath]:

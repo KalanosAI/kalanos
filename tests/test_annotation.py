@@ -23,7 +23,11 @@ from upath import UPath
 from kalanos.analysis.adapters.hdf5 import Hdf5Adapter
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.lerobot.v3 import LeRobotV3Adapter
-from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
+from kalanos.analysis.inference.tasks import (
+    as_task_list,
+    dataset_tasks,
+    non_text_tasks,
+)
 from kalanos.analysis.metrics.annotation import (
     task_instruction_generic,
     task_instruction_missing,
@@ -109,6 +113,31 @@ def _missing_and_present(report):
     return missing, present
 
 
+def _not_text_warning(report):
+    """The report's one `task_not_text` dataset warning."""
+
+    [warning] = [w for w in report.dataset_warnings if w.code == "task_not_text"]
+    return warning
+
+
+def _assert_numeric_tasks_are_not_instructions(root):
+    """Grade `root`, whose 2 episodes store the task `0`, and check what it reports."""
+
+    from kalanos.api import grade  # local: keeps these tests import-light
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert _not_text_warning(report).message.endswith(
+        "2 episodes store a task as a non-text value, such as 0; "
+        "it was not read as an instruction."
+    )
+    for episode in report.episodes:
+        assert episode.tasks is None
+        generic = episode.metrics.get("task_instruction_generic")
+        assert generic is None or generic.availability is not Availability.COMPUTED
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -158,6 +187,72 @@ def test_stored_instructions_normalise_to_strings(raw, expected):
     """Strings, bytes and lists or arrays of either all become a list of str."""
 
     assert as_task_list(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "text", "non_text"),
+    [
+        ([0], [], ["0"]),
+        (["a", 1], ["a"], ["1"]),
+        (b"x", ["x"], []),
+        (np.array(["a"]), ["a"], []),
+        (np.int64(3), [], ["3"]),
+        (np.array("stack the cups"), ["stack the cups"], []),
+    ],
+)
+def test_as_task_list_keeps_text_only(raw, text, non_text):
+    """A value that is not text is left out of the instructions and listed apart."""
+
+    assert as_task_list(raw) == text
+    assert non_text_tasks(raw) == non_text
+
+
+def test_a_lerobot_v2_numeric_task_is_not_an_instruction(tmp_path):
+    """A v2 episode whose `tasks` is `[0]` has no instruction and raises a warning."""
+
+    root = tmp_path / "v2"
+    shutil.copytree(_FIXTURES / "lerobot_v2_1_tiny", root)
+    path = root / "meta" / "episodes.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines() if line]
+    for record in records:
+        record["tasks"] = [0]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    episodes = list(LeRobotV2Adapter().episodes(UPath(root)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [(None, ["0"])] * 2
+    _assert_numeric_tasks_are_not_instructions(root)
+
+
+def test_a_lerobot_v3_numeric_task_is_not_an_instruction(tmp_path):
+    """A v3 episode whose `tasks` column holds `[0]` has no instruction."""
+
+    root = tmp_path / "v3"
+    shutil.copytree(_FIXTURES / "lerobot_v3_tiny", root)
+    [meta] = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    frame = pl.read_parquet(meta)
+    frame.with_columns(
+        pl.Series("tasks", [[0]] * frame.height, dtype=pl.List(pl.Int64))
+    ).write_parquet(meta)
+
+    episodes = list(LeRobotV3Adapter().episodes(UPath(root)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [(None, ["0"])] * 2
+    _assert_numeric_tasks_are_not_instructions(root)
+
+
+def test_hdf5_lists_an_integer_task_attribute_apart(tmp_path):
+    """An integer `task` attribute is not an instruction; the text ones still are."""
+
+    path = tmp_path / "demos.hdf5"
+    _write_hdf5(path, ["open the drawer", 7])
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [
+        (["open the drawer"], []),
+        ([], ["7"]),
+    ]
 
 
 def test_the_dataset_rule_keeps_instructions_only_when_some_are_non_blank():

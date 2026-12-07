@@ -832,6 +832,9 @@ class DatasetWarning(BaseModel):
         per frame than its shape declares, in at least one frame; its channels were
         not graded, and the message names the source, the feature, the declared width,
         the stored widths and the episode count.
+        `task_not_text`: some episodes store a task as a non-text value, such as an
+        integer task id; it was not read as an instruction, and the message counts
+        those episodes and gives one value.
     message : str
         The warning, stated for a reader.
     """
@@ -854,6 +857,7 @@ class DatasetWarning(BaseModel):
         "task_label_not_assessed",
         "channel_count_undeclared",
         "channel_width_mismatch",
+        "task_not_text",
     ]
     message: str
 

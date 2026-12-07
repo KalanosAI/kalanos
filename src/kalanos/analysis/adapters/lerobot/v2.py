@@ -67,7 +67,11 @@ from kalanos.analysis.adapters.video import (
 # Internal
 from kalanos.analysis.execution import reads_numeric_payloads
 from kalanos.analysis.hosts import LOCAL_PROTOCOLS
-from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
+from kalanos.analysis.inference.tasks import (
+    as_task_list,
+    dataset_tasks,
+    non_text_tasks,
+)
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.domain import (
     CameraIndexCheck,
@@ -352,7 +356,7 @@ def _camera_folders(path: UPath, info: dict[str, Any]) -> set[str] | None:
 
 def _read_episode_index(
     path: UPath,
-) -> tuple[frozenset[int], dict[int, list[str]] | None]:
+) -> tuple[frozenset[int], dict[int, list[str]] | None, dict[int, list[str]]]:
     """Read the episodes `meta/episodes.jsonl` lists, and their task instructions.
 
     Parameters
@@ -368,13 +372,17 @@ def _read_episode_index(
         Each episode's instructions keyed by `episode_index`; `None` when the file
         is absent, names no `tasks` at all, or holds no non-blank instruction for
         any episode — a dataset that carries none is not missing any.
+    dict[int, list[str]]
+        The task values that are not text, keyed by `episode_index`, for each
+        episode that stores any.
     """
 
     episodes_path = path / "meta" / "episodes.jsonl"
     if not episodes_path.exists():
-        return frozenset(), None
+        return frozenset(), None, {}
     indexed: set[int] = set()
     per_episode: dict[int, list[str]] = {}
+    non_text: dict[int, list[str]] = {}
     with episodes_path.open("r", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -384,7 +392,9 @@ def _read_episode_index(
             indexed.add(episode_index)
             if "tasks" in record:
                 per_episode[episode_index] = as_task_list(record["tasks"])
-    return frozenset(indexed), dataset_tasks(per_episode) if per_episode else None
+                if dropped := non_text_tasks(record["tasks"]):
+                    non_text[episode_index] = dropped
+    return frozenset(indexed), dataset_tasks(per_episode), non_text
 
 
 def _read_episode_stats(path: UPath) -> dict[int, dict[str, Any]] | None:
@@ -548,7 +558,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
             plan = feature_plan(info, self._resolve_dictionary())
             fps = float(info["fps"])
             chunks_size = int(info.get("chunks_size", _DEFAULT_CHUNKS_SIZE))
-            indexed, task_map = _read_episode_index(path)
+            indexed, task_map, non_text = _read_episode_index(path)
             found = _episode_files(path, info)
             folders = _camera_folders(path, info)
             stats_map = _read_episode_stats(path) if reads_numeric_payloads() else None
@@ -634,6 +644,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                         id=f"episode_{episode_index:06d}",
                         streams=[],
                         tasks=tasks,
+                        non_text_tasks=non_text.get(episode_index, []),
                         split=split_of(info, episode_index),
                         layout_check=LayoutCheck(
                             pointed_path=pointed,
@@ -780,6 +791,7 @@ class LeRobotV2Adapter(LeRobotAdapter):
                     id=f"episode_{episode_index:06d}",
                     streams=streams,
                     tasks=tasks,
+                    non_text_tasks=non_text.get(episode_index, []),
                     labels=labels,
                     split=split_of(info, episode_index),
                     schema_check=schema_check,

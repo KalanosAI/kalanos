@@ -838,6 +838,7 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     list[Text]
         One row per capability with eligible subjects, in model order,
         an `instructions` row for each `task_instruction_missing` dataset warning,
+        an `instructions` row for each `task_not_text` dataset warning,
         a `task labels` row for each `task_label_not_assessed` dataset warning,
         a `camera swap` row for each `camera_swap` dataset warning,
         a `viewpoint change` row for each `camera_viewpoint_change` dataset warning,
@@ -881,6 +882,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         ("instructions", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
         if warning.code == "task_instruction_missing"
+    )
+    pairs.extend(
+        ("instructions", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "task_not_text"
     )
     pairs.extend(
         ("task labels", Text(warning.message, style=theme.style("warn")))
