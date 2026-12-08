@@ -31,6 +31,7 @@ from kalanos.analysis.models.eligibility import (
     ReasonKind,
     SufficiencyStatus,
 )
+from kalanos.analysis.models.provenance import FileSelection
 from kalanos.analysis.models.report import GradedEpisode, Report
 from kalanos.analysis.models.scoring import Finding
 from kalanos.analysis.reporting.card.theme import Theme
@@ -758,6 +759,70 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
     return lines
 
 
+def _selection_cell(report: Report, selected: str, ctx: CardContext) -> Cell:
+    """Say how many of the dataset's episodes a selected run graded, and which.
+
+    Parameters
+    ----------
+    report : Report
+        The report to render.
+    selected : str
+        The run's `--episodes`, as `inventory.selection` records it.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    Cell
+        `<loaded> of <total> episodes`, the selection, and any selected ids
+        not found. `<total>` sums the declared counts of the selected sources,
+        `?` when none declares one.
+    """
+
+    theme, sep = ctx.theme, ctx.theme.sep
+    sources = [d for d in report.datasets if d.selection is not None]
+    declared = [d.episode_count for d in sources if d.episode_count is not None]
+    total = str(sum(declared)) if declared else "?"
+    loaded = report.inventory.loaded if report.inventory else 0
+    parts: list[Cell] = [f"{loaded} of {total} episodes", selected]
+    missing = [
+        item
+        for d in report.datasets
+        if d.selection is not None
+        for item in d.selection.missing
+    ]
+    if missing:
+        parts.append(
+            Text(f"not found: {', '.join(missing)}", style=theme.style("warn"))
+        )
+    return _parts(*parts, sep=sep)
+
+
+def _files_cell(files: FileSelection, ctx: CardContext) -> Cell:
+    """Say which patterns a filtered run applied, and how many files they matched.
+
+    Parameters
+    ----------
+    files : FileSelection
+        The run's `--include`/`--exclude`, as `inventory.files` records it.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    Cell
+        `<matched> of <matched + left_out> files`, then `include <pattern>`
+        for each include and `exclude <pattern>` for each exclude.
+    """
+
+    return _parts(
+        f"{files.matched} of {files.matched + files.left_out} files",
+        *(f"include {p}" for p in files.include),
+        *(f"exclude {p}" for p in files.exclude),
+        sep=ctx.theme.sep,
+    )
+
+
 def coverage(report: Report, ctx: CardContext) -> list[Text]:
     """How much of each applicable capability was computed, and the inventory.
 
@@ -773,6 +838,7 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     list[Text]
         One row per capability with eligible subjects, in model order,
         an `instructions` row for each `task_instruction_missing` dataset warning,
+        an `instructions` row for each `task_not_text` dataset warning,
         a `task labels` row for each `task_label_not_assessed` dataset warning,
         a `camera swap` row for each `camera_swap` dataset warning,
         a `viewpoint change` row for each `camera_viewpoint_change` dataset warning,
@@ -780,8 +846,12 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `camera names` row for each `camera_name_mismatch` dataset warning,
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
         a `channel count` row for each `channel_count_undeclared` dataset warning,
+        a `channel width` row for each `channel_width_mismatch` dataset warning,
         a row for each container hint warning, labelled by its kind,
-        a `mapping` row when any stream type went unmapped, then an `inventory` row.
+        a `mapping` row when any stream type went unmapped,
+        a `files` row when the run graded `--include`/`--exclude`,
+        a `selection` row when the run graded `--episodes`,
+        then an `inventory` row.
     """
 
     theme, sep = ctx.theme, ctx.theme.sep
@@ -812,6 +882,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         ("instructions", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
         if warning.code == "task_instruction_missing"
+    )
+    pairs.extend(
+        ("instructions", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "task_not_text"
     )
     pairs.extend(
         ("task labels", Text(warning.message, style=theme.style("warn")))
@@ -854,6 +929,11 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         if warning.code == "channel_count_undeclared"
     )
     pairs.extend(
+        ("channel width", Text(warning.message, style=theme.style("warn")))
+        for warning in report.dataset_warnings
+        if warning.code == "channel_width_mismatch"
+    )
+    pairs.extend(
         ("identical motion", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
         if warning.code == "identical_motion_across_labels"
@@ -881,6 +961,14 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
                 ),
             )
         )
+
+    files = report.inventory.files if report.inventory else None
+    if files is not None:
+        pairs.append(("files", _files_cell(files, ctx)))
+
+    selected = report.inventory.selection if report.inventory else None
+    if selected is not None:
+        pairs.append(("selection", _selection_cell(report, selected, ctx)))
 
     if recorded.inventory_complete:
         inventory: Cell = "complete"

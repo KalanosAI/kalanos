@@ -14,13 +14,15 @@ It never writes a file; its caller, such as the CLI, does that with
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import inspect
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime, timezone
 from fractions import Fraction
 from time import perf_counter
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 # External
 from upath import UPath
@@ -36,7 +38,13 @@ from kalanos.analysis.bindings import (
 )
 from kalanos.analysis.discovery.walk import walk_folder
 from kalanos.analysis.execution import use_tier
-from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
+from kalanos.analysis.models.adapters import (
+    Adapter,
+    AdapterRefusal,
+    DatasetInfo,
+    SelectingAdapter,
+    SourceSelection,
+)
 from kalanos.analysis.models.diagnostics import VisionSpec
 from kalanos.analysis.models.discovery import (
     SkippedSource,
@@ -45,7 +53,12 @@ from kalanos.analysis.models.discovery import (
     SourceInfo,
 )
 from kalanos.analysis.models.domain import CameraIndexCheck, Episode
-from kalanos.analysis.models.errors import MappingOverrideError
+from kalanos.analysis.models.errors import (
+    FilterSplitsDataset,
+    MappingOverrideError,
+    SelectionUnsupported,
+)
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.mapping import MappingOverride
 from kalanos.analysis.models.metrics import DEFAULT_VISION_SAMPLES
 from kalanos.analysis.models.policy import Policy
@@ -53,6 +66,7 @@ from kalanos.analysis.models.provenance import (
     INDEX_DATA_DISAGREE_NOTE,
     ExecutionTier,
     FailedEpisode,
+    FileSelection,
     Inventory,
     Producer,
     RunCompletion,
@@ -60,6 +74,7 @@ from kalanos.analysis.models.provenance import (
 )
 from kalanos.analysis.models.report import AnalysedEpisode, DatasetWarning, Report
 from kalanos.analysis.models.schema import UnresolvedSource
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
 from kalanos.analysis.reporting.stream import StreamedReport
 from kalanos.assets.bundle import RunConfiguration
@@ -304,6 +319,69 @@ def _unsized_feature_message(path: UPath, feature: str) -> str:
     )
 
 
+def _width_mismatch_message(
+    path: UPath,
+    feature: str,
+    declared: int,
+    stored: Iterable[int],
+    n_episodes: int,
+) -> str:
+    """State a `channel_width_mismatch` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source that declares the feature.
+    feature : str
+        The feature whose frames hold another number of values than its shape.
+    declared : int
+        The number of values per frame its shape declares.
+    stored : Iterable[int]
+        The other numbers of values its frames hold.
+    n_episodes : int
+        How many episodes hold such a frame.
+
+    Returns
+    -------
+    str
+        For example: `<path>: action declares 7 values per frame and stores 12
+        in 4 episodes; its channels were not graded.`
+    """
+
+    widths = " or ".join(str(width) for width in sorted(stored))
+    episodes = f"{n_episodes} episode" + ("" if n_episodes == 1 else "s")
+    return (
+        f"{path}: {feature} declares {declared} values per frame and stores "
+        f"{widths} in {episodes}; its channels were not graded."
+    )
+
+
+def _non_text_task_message(path: UPath, n_episodes: int, example: str) -> str:
+    """State a `task_not_text` warning for a reader.
+
+    Parameters
+    ----------
+    path : UPath
+        The source whose episodes store the values.
+    n_episodes : int
+        How many episodes store a task value that is not text.
+    example : str
+        One such value, written as text.
+
+    Returns
+    -------
+    str
+        For example: `<path>: 4 episodes store a task as a non-text value, such as 0;
+        it was not read as an instruction.`
+    """
+
+    episodes = "1 episode stores" if n_episodes == 1 else f"{n_episodes} episodes store"
+    return (
+        f"{path}: {episodes} a task as a non-text value, such as {example}; "
+        "it was not read as an instruction."
+    )
+
+
 def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
     """State a `camera_name_mismatch` warning for a reader.
 
@@ -344,6 +422,37 @@ def _camera_mismatch_message(path: UPath, check: CameraIndexCheck) -> str:
         f"{', '.join(check.undeclared)}. Neither set was graded as video, "
         "and no camera was matched to another."
     )
+
+
+def _check_selectable(path: UPath, name: str, adapter: Adapter) -> SelectingAdapter:
+    """Refuse `--episodes` on a source whose adapter can't select episodes.
+
+    Parameters
+    ----------
+    path : UPath
+        The source.
+    name : str
+        The adapter's name.
+    adapter : Adapter
+        The adapter chosen for `path`.
+
+    Returns
+    -------
+    SelectingAdapter
+        `adapter`, now known to take `select`.
+
+    Raises
+    ------
+    SelectionUnsupported
+        If the adapter's `episodes` takes no `select` keyword.
+    """
+
+    if "select" not in inspect.signature(adapter.episodes).parameters:
+        raise SelectionUnsupported(
+            f"{path}: the {name} adapter can't select episodes; "
+            "--episodes reads LeRobot v2 and v3 datasets"
+        )
+    return cast(SelectingAdapter, adapter)
 
 
 def _episode_number(episode_id: str) -> int | None:
@@ -451,6 +560,8 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: Literal[True] = True,
 ) -> Report: ...
 
@@ -468,6 +579,8 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: bool,
 ) -> Report | StreamedReport: ...
 
@@ -484,6 +597,8 @@ def run(
     config: RunConfiguration | None = None,
     producer: Producer | None = None,
     run_info: RunInfo | None = None,
+    select: EpisodeSelection | None = None,
+    files: FileSelection | None = None,
     keep_episodes: bool = True,
 ) -> Report | StreamedReport:
     """Grade `root` end to end: walk, select an adapter, grade each episode as read.
@@ -511,6 +626,16 @@ def run(
         under the built-in `numeric-core` scope.
     producer, run_info : Producer, RunInfo or None
         Provenance to record on the report, when the caller built it.
+    select : EpisodeSelection or None
+        Grade only the episodes whose `episode_index` it holds.
+        Each source's adapter must take a `select` keyword.
+        The declared-count gap and `episode_count_mismatch` are not checked,
+        since a selection loads fewer episodes than the source declares;
+        selected ids no source holds are named and counted as unresolved.
+    files : FileSelection or None
+        Grade only the files under `root` its patterns keep, and record it
+        as `inventory.files`. A folder an adapter claims with some of its files
+        left out raises `FilterSplitsDataset`.
     keep_episodes : bool
         Return a `Report` holding every graded episode.
         Unset, a `StreamedReport` holds the graded episodes as compressed JSON.
@@ -530,6 +655,10 @@ def run(
         on a candidate.
     MappingOverrideError
         If an override matched no stream anywhere in the run.
+    SelectionUnsupported
+        If `select` is given and a source's adapter can't select episodes.
+    FilterSplitsDataset
+        If `files` leaves out some of the files of a folder an adapter claims.
     """
 
     start = perf_counter()
@@ -537,7 +666,12 @@ def run(
 
     # Step 1: split what discovery found into candidates to analyse
     # and files it already skipped with a reason.
-    found = walk_folder(root)
+    file_filter = (
+        FileFilter(include=tuple(files.include), exclude=tuple(files.exclude))
+        if files is not None
+        else None
+    )
+    found = walk_folder(root, file_filter)
     candidates = [item for item in found if isinstance(item, SourceCandidate)]
     skipped: list[SkippedSource] = [
         item for item in found if isinstance(item, SkippedSource)
@@ -580,6 +714,11 @@ def run(
     )
     matched_channels: set[tuple[str | None, str, int | None]] = set()
     unresolved_episodes = 0
+    # Set when an open range like `5:` matched no episode of a source,
+    # so how many selected episodes are missing is unknown.
+    open_range_unmatched = False
+    # Under `select`, each source's graded episodes plus the ids it lacks.
+    selected_expected = 0
     refused_sources: list[str] = []
     # Set when a source's episode index and its data disagree on its episodes.
     counts_disagree = False
@@ -609,6 +748,19 @@ def run(
                 SkippedSource(path=candidate.path, reason=SkipReason.NO_ADAPTER)
             )
             continue
+
+        # Before describe(), which may already read a remote file.
+        if candidate.filtered_inside:
+            raise FilterSplitsDataset(
+                f"{candidate.path}: the {selection.name} adapter reads this folder "
+                f"as one dataset, and {file_filter} leaves out some of its files; "
+                "match all of its files or none, or select episodes with --episodes"
+            )
+        selecting = (
+            _check_selectable(candidate.path, selection.name, selection.adapter)
+            if select is not None
+            else None
+        )
 
         # Step 4: describe() before reading, so whatever it declares reaches
         # the policy before any of this candidate's episodes are graded.
@@ -652,10 +804,22 @@ def run(
         camera_check: CameraIndexCheck | None = None
         # Kept as dict keys, so each feature is named once and in order.
         unsized: dict[str, None] = {}
+        # Per feature, first seen first: its declared width and every stored width
+        # that differs, and how many graded episodes store one.
+        widths: dict[str, tuple[int, set[int]]] = {}
+        width_episodes: Counter[str] = Counter()
+        non_text_episodes = 0
+        non_text_example: str | None = None
         reader: Iterator[Episode] | None = None
+        # Under `select`, the `episode_index` of every episode the source yielded.
+        found_indices: set[int] = set()
         with use_tier(tier):
             try:
-                reader = iter(selection.adapter.episodes(candidate.path))
+                reader = iter(
+                    selecting.episodes(candidate.path, select=select)
+                    if selecting is not None
+                    else selection.adapter.episodes(candidate.path)
+                )
             except AdapterRefusal as exc:
                 refusal = exc
         try:
@@ -669,6 +833,10 @@ def run(
                         refusal = exc
                         break
                 loaded += 1
+                if select is not None:
+                    number = _episode_number(raw.id)
+                    if number is not None:
+                        found_indices.add(number)
 
                 # Step 6: an adapter's name for a recording is local to the file it
                 # read, so re-mint it against the walked root to keep it unique
@@ -719,6 +887,15 @@ def run(
                 seen |= fields
                 matched |= fields & by_feature.keys()
                 repeated_labels.update(dict.fromkeys(_repeated_channel_labels(episode)))
+                if episode.element_count_check is not None:
+                    mismatched = episode.element_count_check.mismatched_widths()
+                    for feature, (expected, found) in mismatched.items():
+                        widths.setdefault(feature, (expected, set()))[1].update(found)
+                    width_episodes.update(mismatched.keys())
+                if episode.non_text_tasks:
+                    non_text_episodes += 1
+                    if non_text_example is None:
+                        non_text_example = episode.non_text_tasks[0]
                 [episode] = resolve_episodes(
                     [episode],
                     dictionary=dictionary,
@@ -745,6 +922,19 @@ def run(
             close = getattr(reader, "close", None)
             if close is not None:
                 close()
+        if select is not None:
+            missing = select.missing(found_indices)
+            unresolved_episodes += select.missing_count(found_indices)
+            selected_expected += loaded + select.missing_count(found_indices)
+            if missing:
+                inventory_notes.append(
+                    f"{candidate.path}: selected episodes not found: "
+                    + ", ".join(missing)
+                )
+            open_range_unmatched |= any(item.endswith(":") for item in missing)
+            info = info.model_copy(
+                update={"selection": SourceSelection(graded=loaded, missing=missing)}
+            )
         datasets.append(info)
         # A directory an adapter selected belongs to that adapter whatever
         # the read produced — episodes, none, or a refusal. Offering its
@@ -767,7 +957,8 @@ def run(
         # those episodes exist somewhere and have no identities here, so they
         # are counted as unresolved rather than silently dropped from the
         # denominator. More loaded than declared is noted, not a gap.
-        if info.episode_count is not None:
+        # A selection loads fewer than declared by design, so it skips this.
+        if select is None and info.episode_count is not None:
             if info.episode_count > loaded:
                 unresolved_episodes += info.episode_count - loaded
                 inventory_notes.append(
@@ -794,6 +985,24 @@ def run(
             )
             for feature in unsized
         )
+        dataset_warnings.extend(
+            DatasetWarning(
+                code="channel_width_mismatch",
+                message=_width_mismatch_message(
+                    candidate.path, feature, expected, found, width_episodes[feature]
+                ),
+            )
+            for feature, (expected, found) in widths.items()
+        )
+        if non_text_example is not None:
+            dataset_warnings.append(
+                DatasetWarning(
+                    code="task_not_text",
+                    message=_non_text_task_message(
+                        candidate.path, non_text_episodes, non_text_example
+                    ),
+                )
+            )
         # The counts are only whole after a full read, and only an adapter that
         # locates each episode's rows can tell metadata and data apart.
         # A declared total that disagrees alone is a stale count, worth a warning;
@@ -803,8 +1012,10 @@ def run(
         declared_disagrees = declared is not None and (
             declared != in_metadata or declared != in_data
         )
+        # A selection sees only some of the source's episodes.
         if (
-            refusal is None
+            select is None
+            and refusal is None
             and located_any
             and (index_and_data_disagree or declared_disagrees)
         ):
@@ -842,7 +1053,9 @@ def run(
     # Step 7: assemble the report from every episode graded.
     logger.info("graded %d episode(s); %d unresolved", len(builder), len(unresolved))
     expected = (
-        sum(d.episode_count for d in datasets if d.episode_count is not None)
+        selected_expected
+        if select is not None
+        else sum(d.episode_count for d in datasets if d.episode_count is not None)
         if any(d.episode_count is not None for d in datasets)
         else None
     )
@@ -859,8 +1072,11 @@ def run(
         complete=unresolved_episodes == 0
         and not refused_sources
         and not failed
-        and not counts_disagree,
+        and not counts_disagree
+        and not open_range_unmatched,
         notes=inventory_notes,
+        selection=None if select is None else str(select),
+        files=files,
     )
     if run_info is not None:
         run_info = run_info.model_copy(

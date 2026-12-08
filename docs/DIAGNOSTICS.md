@@ -9,16 +9,29 @@ This table describes implemented and tested scope, not a promise of detector acc
 | Capability | Initial supported inputs | Evidence / limits | Control coverage |
 |---|---|---|---|
 | Stream-pair timing | Canonical streams from supported adapters | Exact pair/scope declarations; valid native axes; capture claim requires producer evidence | Offsets, integer epochs, unknown clocks/units, resets, explicit event drift |
+| Paired tracking (default) | Eager numeric action channels with a same-named position state channel in the same table | Name pairing; no lag, unit conversion or validation; absolute-position assumption | Effort/velocity name reuse, missing and ambiguous counterparts, delta/rate commands, unit mismatch, threshold boundary, pooling |
 | Command response | Eager numeric channels, explicit absolute/delta/rate semantics | Validated units/frames/identity; declared response horizon; no fitted repair | Delay, delta baseline, property mismatch, review-only gate |
 | Dimensionless motion | Validated continuous/angle position | Finite contiguous regular segments; explicit angle period; limit evidence | Time/amplitude scaling, quiet hold, invalid samples, local limit support |
 | Visual audit | LeRobot `VideoPayload`, including shared file segments; compatible custom bounded payloads | Optional PyAV; sample and decoder budgets distinct; no eager fallback | Real encoded shared-file segment, budget/pixel limits, missing decoder, partial failure, static scene |
 | Training windows | Eager numeric/Boolean modalities; bounded decoded video evidence | Declared grid, pairing, no interpolation/padding; missing media evidence unknown | Boundaries, null context, budgets, required decoded frames, sufficiency |
-| Cohort analysis | Explicit compatible task/robot cohorts on one source grid | Fixed normalization/binning, finite-row disclosure, comparison budgets | Duplicates, dimensionality, raw/pass split, corruption, reviewed phases, session uncertainty |
+| Cohort analysis | Explicit compatible task/robot cohorts on one source grid | Fixed normalization/binning, finite-row disclosure, comparison budgets | Duplicates, dimensionality, raw/pass split, corruption, reviewed phases, session uncertainty, peer outlier rank, bound extension, action divergence |
 | Validation summary | Externally labelled episode/session outcomes | Draft only, no accepted manifest or independence inference | Duplicate/split leakage, review versus blocking counts |
 
-All new diagnostics are optional. Default measurements are report-only. Explicit policy thresholds may request review; these diagnostics cannot automatically block. Existing calibrated core metrics keep their established behavior.
+All new diagnostics are optional, except paired tracking. Default measurements are report-only. Explicit policy thresholds may request review; these diagnostics cannot automatically block. Existing calibrated core metrics keep their established behavior.
 
 Generic embedded-image decoding, physical FK/Jacobian models, learned transition residuals, automatic timestamp/channel repair and automatic data removal are not implemented. Numerical diagnostics do not certify visual quality.
+
+## Paired tracking (default)
+
+Every grade that reads payloads measures how closely each action channel follows its command. No bundle or diagnostic plan is needed.
+
+- **Pairing.** An action channel (taxonomy `action.*`) pairs with the one position state channel (taxonomy `proprio.*`, quantity `position`) that has the same channel name and comes from the same source table. Effort and velocity channels that reuse the name are not candidates.
+- **Formula.** `mean |action - state|` over the rows where both values are finite, matched on source row, with no lag. The error is in the channels' native units: no unit is claimed or converted. Each result also gives the p95 and maximum absolute error, the mean signed error (action minus state), the matched rows, and the action rows with no finite state on the same row (`unmatched_samples`). Paired results count toward no required capability: `action_consistency` still needs explicit, validated tracking.
+- **Threshold.** The default policy sets `diagnostic_reviews.paired_tracking_max_mean_abs_error: 0.05`, an uncalibrated candidate. An episode whose mean for any pair is above it goes to review, in the `consistency` family. A policy file without the key, or with it set to `null`, reports only. Paired tracking never blocks and changes no quality score. An episode it sends to review no longer counts as a pass, and, as with any review, `readiness.score` is then undefined.
+- **Results.** Each episode gets one `kind: tracking` result per action channel, with id `paired:<feature>[<index>]`. The dataset gets one report-only result per pair: the mean pooled over matched rows, the episodes and those sent to review, the worst episode, and whether the pooled mean is over the threshold. A result asking for review and each dataset result carry up to 200 evenly strided samples, which the HTML draws as a command response preview.
+- **Skipped pairs.** An action channel that can't be paired is skipped with its reason: no position state channel of that name in the table, more than one, a declared `delta`/`rate` command or a non-position quantity, or declared units that differ.
+
+The comparison assumes the action is an absolute position target. On a dataset whose actions are deltas or velocities under the state's names, with nothing declaring them so, it reports a large error. The metadata tier skips paired tracking, and a report on a dataset without action channels has no `diagnostics` section.
 
 ## Configuration and decisions
 
@@ -32,7 +45,7 @@ kalanos inspect audit.json --episode 'recording::episode_000000'
 kalanos compare previous.json audit.json --report comparison.json
 ```
 
-`numeric` installs NumPy for motion/cohort analysis; `video` also installs PyAV. Missing optional dependencies produce unavailable evidence, never a successful check. They make an episode unknown when the affected capability is required, unless a blocking finding takes precedence. Requesting a report-only diagnostic alone does not add that capability to requirements. The metadata tier records requested payload diagnostics as skipped. Defaults remain the existing numeric audit when no diagnostic plan is supplied.
+`numeric` installs NumPy for motion/cohort analysis; `video` also installs PyAV. Missing optional dependencies produce unavailable evidence, never a successful check. They make an episode unknown when the affected capability is required, unless a blocking finding takes precedence. Requesting a report-only diagnostic alone does not add that capability to requirements. The metadata tier records requested payload diagnostics as skipped. Defaults remain the existing numeric audit when no diagnostic plan is supplied, plus paired tracking, the stated exception.
 
 The four existing responsibilities remain separate:
 
@@ -43,7 +56,7 @@ The four existing responsibilities remain separate:
 
 The plan is included in the execution identity, and review thresholds in the policy identity. Changes therefore invalidate comparisons/calibration relying on the previous configuration. All analysis implementation changes also invalidate existing detector identities, including otherwise unchanged metrics.
 
-There are **no universal new fault thresholds**. All diagnostic results default to report-only. An explicit diagnostic review policy can produce a review finding which enters the existing, single eligibility calculation without changing the quality score. Version 1 of these new diagnostics has no automatic statistical blocking path, including when a manifest exists for another detector. Existing core calibration and deterministic blocking continue to apply normally.
+There are **no universal new fault thresholds**, except the paired tracking threshold in the default policy. All other diagnostic results default to report-only. An explicit diagnostic review policy can produce a review finding which enters the existing, single eligibility calculation without changing the quality score. Version 1 of these new diagnostics has no automatic statistical blocking path, including when a manifest exists for another detector. Existing core calibration and deterministic blocking continue to apply normally.
 
 For example, construct a deployment policy from the default policy, then save it as YAML and reference it from the bundle's `policy.path`:
 
@@ -70,7 +83,7 @@ These numbers illustrate configuration only; they are not validated operating th
 
 ## Stream selection and clock evidence
 
-A selector contains the original `feature` field, optional original channel `index`, exact `instance` (null means the uninstanced stream), and optional exact `source_path`. Ambiguous or missing selectors abstain. Do not infer channel identity from a display name or vector length.
+A selector contains the original `feature` field, optional original channel `index`, exact `instance` (null means the uninstanced stream), and optional exact `source_path`. Ambiguous or missing selectors abstain. Do not infer channel identity from a display name or vector length. Paired tracking is the stated exception: it pairs channels by name, and reports a discrepancy candidate, never a validated comparison.
 
 Resolved streams, including cameras without scalar channels, retain the adapter source's `source_identity`. This is the exact source scope to use in clock relations; it is also present on graded streams. Directly constructed streams without a resolved identity fall back to their channel scope or source path.
 
@@ -174,6 +187,47 @@ Measurements include fixed-bin occupancy/entropy, constant features, effective d
 Raw finite and passing-only summaries remain separate. Nonfinite rows are excluded and counted; affected trajectories are excluded from interpolation-based similarity. Phase fractions require reviewed, nonoverlapping source-row labels; unlabelled samples remain counted. Low velocity does not imply contact.
 
 At least three explicitly declared independent sessions enable a reproducible session-mean percentile bootstrap with recorded seed/resamples. Otherwise uncertainty is unavailable. These approximate descriptive intervals do not prove independence or validate detector false-positive rates. Pair-comparison budgets record the unexamined pair count and partial result status.
+
+`peer_comparison` compares each episode with the rest of its cohort, in three measures:
+
+- `outlier_rank`, out of `cohort_size`: 1 is the largest `robust_mean_distance`, in `MAD` (median absolute deviations of the episode means from the cohort median), with ties ordered by episode id. When no feature varies across the cohort, no episode is ranked and the distance gives the reason.
+- `normalization_dimensions_affected`, in `dimensions`: the features and actions whose cohort-wide minimum or maximum, in native units, this episode alone sets. Each listed dimension names the channel, the side, the episode's value and the bound the other episodes reach. A tie with another episode extends nothing.
+- `action_divergence`, in `range fraction` (fractions of each declared `lower`/`upper` range): for each of an episode's rows, the root mean square difference between its actions and the mean action of the `divergence_neighbors` nearest rows of other episodes by normalized features, averaged over the episode. Among equally near rows, the lower episode id and source row come first, so the order of `episode_ids` changes no value. Its `window` is the longest run of the episode's rows above the 95th percentile of every row's divergence in the cohort, as `start_s`, `end_s` and `source_rows`.
+
+Four `CohortSpec` fields drive it:
+
+| Field | Default | What it sets |
+|---|---|---|
+| `actions` | none | Action channels, as `CohortFeature` entries. They may sit in another stream than `features`, but must share its source rows and relative times, or the cohort is unavailable. Without them, `action_divergence` is unavailable: `cohort declares no action features`. |
+| `min_peer_episodes` | 5 | The fewest episodes with a finite feature row for peer comparison and `cohort_outliers` distances. Below it, `peer_comparison` is unavailable with the count in its reason. A value set above the listed episodes is rejected. |
+| `divergence_rows` | 256 | The most rows, evenly strided, each episode contributes to action divergence. |
+| `divergence_neighbors` | 5 | The nearest peer rows each row's action is compared with. |
+
+`divergence_neighbors` and the 95th-percentile window are uncalibrated candidates. A cohort whose episodes declare no task cannot be checked for a task mismatch. A measure that cannot run gives a reason in place of its value, never 0. The results are report-only: an unusual episode, such as one that reaches an alternate goal, is something to inspect, not a defect, and its decision, the score and readiness do not change.
+
+The cohort below covers five episodes of `lerobot/svla_so101_pickplace` (revision `f641879e`), graded from a folder named `svla_so101_pickplace`. Its adapter puts joints 0-4 and the gripper in separate streams, so it compares the joints alone. Each `lower`/`upper` is the channel's minimum and maximum in the dataset's `meta/stats.json`, and each `unit` must equal the unit the channel's binding validates for `cohort`, since the dataset declares none.
+
+```yaml
+diagnostics:
+  cohorts:
+    - id: pickplace
+      episode_ids:
+        - svla_so101_pickplace::episode_000000
+        - svla_so101_pickplace::episode_000001
+        - svla_so101_pickplace::episode_000002
+        - svla_so101_pickplace::episode_000003
+        - svla_so101_pickplace::episode_000004
+      robot_configuration: SO-101 follower
+      task: pink lego brick into the transparent box
+      evidence: one dataset revision, one task
+      similarity_rmse: 0.02
+      features:
+        - {channel: {feature: observation.state, index: 0}, unit: percent, lower: -92.65, upper: 88.10}
+        # ... indices 1-4
+      actions:
+        - {channel: {feature: action, index: 0}, unit: percent, lower: -93.46, upper: 88.01}
+        # ... indices 1-4
+```
 
 This is a purpose-built cohort runner; general third-party dataset-metric plugin execution is not introduced. The legacy `behavioral_diversity` requirement is not silently interpreted as satisfied by descriptive cohort statistics. There is no universal sufficient-diversity threshold.
 

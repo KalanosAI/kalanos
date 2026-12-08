@@ -47,7 +47,8 @@ from kalanos.analysis.models.domain import (
 from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
-from kalanos.analysis.models.report import AnalysedEpisode
+from kalanos.analysis.models.report import AnalysedEpisode, PayloadStatus
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import assemble_report
 from kalanos.api import grade
 from kalanos.assets.dictionary import load_default_dictionary
@@ -2516,6 +2517,37 @@ def test_a_short_row_blocks_its_episode(tmp_path):
     assert field["frames"][0]["message"].endswith("expected 3, found 2")
 
 
+def test_a_short_row_leaves_its_feature_unassessed(tmp_path):
+    """Verify one short row leaves its episode's feature unassessed, and no other."""
+
+    root = _short_row_dataset(tmp_path / "lerobot_v3_tiny")
+    frame = pl.read_parquet(str(root / "data" / "chunk-000" / "file-000.parquet"))
+    short_episode = f"episode_{frame.row(1, named=True)['episode_index']:06d}"
+
+    report = grade(root)
+
+    assert len(report.episodes) == 2
+    for episode in report.episodes:
+        [position] = [s for s in episode.streams if s.source_field == "ee.position"]
+        if episode.id.endswith(short_episode):
+            assert position.evaluation.payload == PayloadStatus.SHAPE_MISMATCH
+            assert (
+                position.evaluation.reason
+                == "ee.position declares 3 values per frame, stores 2"
+            )
+            assert position.channels == []
+        else:
+            assert position.evaluation.payload == PayloadStatus.COMPUTED
+            assert len(position.channels) == 3
+    [warning] = [
+        w for w in report.dataset_warnings if w.code == "channel_width_mismatch"
+    ]
+    assert warning.message.endswith(
+        "ee.position declares 3 values per frame and stores 2 "
+        "in 1 episode; its channels were not graded."
+    )
+
+
 def test_the_element_count_check_is_skipped_at_the_metadata_tier(tmp_path):
     """Verify a metadata-tier read leaves `element_count_check` unset."""
 
@@ -2681,3 +2713,26 @@ def test_an_empty_data_parquet_is_refused_as_an_invalid_footer(tmp_path):
     assert [e.reason for e in caught.value.as_unresolved_all()] == [
         "invalid Parquet footer"
     ] * 2
+
+
+def test_a_selection_yields_only_its_episodes_and_scans_no_other_data(monkeypatch):
+    """Verify `select` reads episode 1 alone, without the data-only inventory scan.
+
+    Its video payload covers only episode 1's window of the shared mp4,
+    so a remote read fetches the byte ranges of that window.
+    """
+
+    def refuse(*args, **kwargs):
+        pytest.fail("a selected read scanned every data file")
+
+    monkeypatch.setattr(v3, "read_episode_rows", refuse)
+
+    episodes = list(
+        LeRobotV3Adapter().episodes(LEROBOT_FIXTURE, select=EpisodeSelection.parse("1"))
+    )
+
+    assert [e.id for e in episodes] == ["episode_000001"]
+    (stream,) = [s for s in episodes[0].streams if s.kind == Kind.VIDEO]
+    assert isinstance(stream.payload, video.VideoPayload)
+    assert stream.payload.start_s == pytest.approx(0.266667, abs=1e-6)
+    assert stream.payload.end_s == pytest.approx(0.466667, abs=1e-6)

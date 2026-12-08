@@ -12,7 +12,11 @@ from collections import Counter
 import yaml
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
-from kalanos.analysis.coverage import coverage_lines
+from kalanos.analysis.coverage import (
+    coverage_lines,
+    file_selection_lines,
+    selection_lines,
+)
 from kalanos.analysis.diagnostics.previews import tracking_preview
 from kalanos.analysis.diagnostics.runner import diagnostic_lines
 
@@ -319,6 +323,8 @@ def render_html(report: Report) -> str:
     return template.render(
         report=report,
         coverage_lines=coverage_lines(report.coverage)
+        + file_selection_lines(report)
+        + selection_lines(report)
         + diagnostic_lines(report.diagnostics),
         episode_findings=_episode_finding_counts(report.findings),
         stream_findings=_stream_finding_counts(report.findings),

@@ -11,7 +11,7 @@ Seventeen metrics measure camera footage:
 - corrupt_frame_pct counts the sampled frames that are blank or decoder noise,
   from each one's native luminance, and blocks through the contract route;
 - frozen_frame_pct reads that many windows of about 1 s of consecutive frames,
-  and needs an action stream in the same episode;
+  reading windows that touch as one, and needs an action stream in the same episode;
 - still_scene_pct reads the change of every frame against the frame 1 s earlier,
   under a full scan only;
 - frame_count_vs_timebase, pts_defect_pct and max_gap_s share one packet probe,
@@ -875,6 +875,8 @@ def _layout(
     Frozen frames read `vision_samples` evenly spaced windows,
     each two minimum freeze runs long (about 1 s),
     or the whole stream when the windows would cover it.
+    Windows that touch are read as one window,
+    so the pair of frames across their edge is compared too.
     Blur and exposure measure `vision_samples` evenly spaced frames,
     each inside a window, so one decode serves all three.
     Under `full_frame_scan`, exposure and freezes read every frame,
@@ -911,7 +913,7 @@ def _layout(
     starts = [round(k * (n - length) / (count - 1)) for k in range(count)]
     offsets = [round(k * (length - 1) / (count - 1)) for k in range(count)]
     return (
-        [(start, start + length) for start in starts],
+        _merge([(start, start + length) for start in starts], n),
         [start + offset for start, offset in zip(starts, offsets, strict=True)],
     )
 
@@ -3196,6 +3198,43 @@ def _action_deltas(ctx: StreamContext) -> "list[tuple[np.ndarray, np.ndarray]]":
     return actions
 
 
+def _candidate_runs(
+    diffs: "list[tuple[int, np.ndarray]]", eps: float
+) -> list[tuple[int, int]]:
+    """Find every frozen run, before the duration and action-motion rules.
+
+    A run is a maximal stretch of differences below `eps` inside one window.
+    Runs never join across windows,
+    since the pair between two windows was never compared.
+    A NaN difference, a pair with a blank frame, is never frozen.
+
+    Parameters
+    ----------
+    diffs : list of tuple of (int, numpy.ndarray)
+        Each window's first frame position and its neighbour differences;
+        difference j lies between frames start + j and start + j + 1.
+    eps : float
+        The difference below which a pair repeats.
+
+    Returns
+    -------
+    list of tuple of (int, int)
+        Inclusive `(first, last)` stream positions, ascending:
+        `first` is the frame that repeats and `last` its last repeat.
+    """
+
+    numpy = load_numpy()
+    assert numpy is not None
+
+    runs: list[tuple[int, int]] = []
+    for start, window_diffs in diffs:
+        frozen = numpy.concatenate(([False], window_diffs < eps, [False]))
+        edges = numpy.flatnonzero(frozen[1:] != frozen[:-1])
+        for j0, j1_end in zip(edges[::2], edges[1::2], strict=True):
+            runs.append((start + int(j0), start + int(j1_end)))
+    return runs
+
+
 def _moves_over(
     actions: "list[tuple[np.ndarray, np.ndarray]]", t_start: float, t_end: float
 ) -> bool:
@@ -3288,22 +3327,18 @@ def frozen_frame_pct(ctx: StreamContext) -> MetricResult:
     )
 
     # Step 5: find each window's frozen runs, and keep the ones the robot moves over.
-    # Transition j of a window starting at s lies between frames s + j and s + j + 1.
     counted: list[tuple[int, int]] = []
     idle = 0
-    for start, window_diffs in frames.diffs:
-        frozen = numpy.concatenate(([False], window_diffs < eps, [False]))
-        edges = numpy.flatnonzero(frozen[1:] != frozen[:-1])
-        for j0, j1_end in zip(edges[::2], edges[1::2], strict=True):
-            run = int(j1_end - j0)
-            if run < min_run:
-                continue
-            t_start = float(timestamps[start + j0])
-            t_end = float(timestamps[min(start + j1_end, n - 1)])
-            if _moves_over(actions, t_start, t_end):
-                counted.append((start + int(j0) + 1, run))
-            else:
-                idle += 1
+    for first, last in _candidate_runs(frames.diffs, eps):
+        run = last - first
+        if run < min_run:
+            continue
+        t_start = float(timestamps[first])
+        t_end = float(timestamps[min(last, n - 1)])
+        if _moves_over(actions, t_start, t_end):
+            counted.append((first + 1, run))
+        else:
+            idle += 1
 
     read = frames.n_read
     repeated = sum(run for _index, run in counted)

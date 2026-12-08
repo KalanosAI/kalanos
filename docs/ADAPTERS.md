@@ -8,7 +8,7 @@ An adapter teaches Kalanos to read a format. It is the main extension point, and
 
 **An adapter reads files and produces episodes.** It does not apply thresholds, decide whether the data is good, or drop a field it fails to recognise. A column it cannot resolve becomes a stream typed `unmapped.<name>`, which reaches the report and tells the user a sensor was there. Drop it silently and the user loses a sensor without noticing. The `source_field` an adapter sets is what a user's `--map` override matches, so make it the name the source file uses.
 
-**Task instructions are optional, and exactly two states count.** If the format stores the natural-language instruction each episode was recorded under, set `Episode.tasks` to that episode's list of strings, blank ones included. Leave it `None` when the dataset carries no instruction for *any* episode, so the annotation metric reads it as not applicable rather than as every episode missing one. `kalanos.analysis.inference.tasks` holds the shared rule: `as_task_list` normalises what a source stored, and `dataset_tasks` returns `None` unless at least one episode has a non-blank instruction. Decide it from the whole dataset, not the sampled episodes.
+**Task instructions are optional, and exactly two states count.** If the format stores the natural-language instruction each episode was recorded under, set `Episode.tasks` to that episode's list of strings, blank ones included. Leave it `None` when the dataset carries no instruction for *any* episode, so the annotation metric reads it as not applicable rather than as every episode missing one. `kalanos.analysis.inference.tasks` holds the shared rule: `as_task_list` normalises what a source stored and keeps text only, `non_text_tasks` lists the values it left out, and `dataset_tasks` returns `None` unless at least one episode has a non-blank instruction. Set `Episode.non_text_tasks` from `non_text_tasks`, so the pipeline can warn about the values that were not read as instructions. Decide it from the whole dataset, not the sampled episodes.
 
 **Labels come from the data.** Set `Episode.labels` to each string field that holds one non-blank value across the episode, keyed by the field's name in the source, such as the target a scripted motion was recorded for. Read them from the episode's own data: a format's metadata attributes hold configuration, and stay out. Grading reads labels to tell episodes apart. The report has no field for them, but the `identical_motion_across_labels` warning quotes up to 10 shared values, each shortened to 80 characters, so don't emit a secret as a label. `kalanos.analysis.inference.labels` holds the shared rule: `constant_label` takes a field's values, and `frame_labels` reads the string columns of a polars frame.
 
@@ -64,6 +64,12 @@ class Adapter(Protocol):
 `describe` exists so `kalanos inspect` can say what is in a dataset without paying to read it, and so facts the format declares reach the policy without being inferred. A declared frame rate is a better target for a rate metric than one derived from the timestamps being checked.
 
 `episodes` yields rather than returns, because a dataset can be larger than memory and `--sample` has to be able to stop early.
+
+### Grading a selection of episodes
+
+`kalanos grade --episodes` needs an optional `select` keyword on `episodes`: `episodes(path, sample=None, select=None)`. It is not part of the protocol, so an adapter without it still conforms, and `--episodes` on a path it reads exits 2 naming the adapter.
+
+Under `select`, an `EpisodeSelection`, yield only the episodes whose `episode_index` it holds, and skip reading the others' files. Each yielded id ends in its `episode_index` (`episode_000005`), since the run names the selected ids it never saw from those trailing digits.
 
 ## Confidence
 

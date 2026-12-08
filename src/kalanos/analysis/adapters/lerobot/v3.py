@@ -67,7 +67,11 @@ from kalanos.analysis.adapters.video import VideoPayload
 
 # Internal
 from kalanos.analysis.execution import reads_numeric_payloads
-from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
+from kalanos.analysis.inference.tasks import (
+    as_task_list,
+    dataset_tasks,
+    non_text_tasks,
+)
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
 from kalanos.analysis.models.domain import (
     CameraIndexCheck,
@@ -80,6 +84,7 @@ from kalanos.analysis.models.domain import (
     Stream,
     TimestampDtype,
 )
+from kalanos.analysis.models.selection import EpisodeSelection
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀▀░█░█░█▀▄░█▀█░▀█▀░▀█▀░█▀█░█▀█
@@ -455,7 +460,12 @@ class LeRobotV3Adapter(LeRobotAdapter):
 
         return describe_from_info(self.name, path, read_info(path))
 
-    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
+    def episodes(
+        self,
+        path: UPath,
+        sample: int | None = None,
+        select: EpisodeSelection | None = None,
+    ) -> Iterator[Episode]:
         """Yield one Episode per row of the episode index, then the data-only ones.
 
         Parameters
@@ -466,6 +476,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
             When given, stop after this many episodes.
             A sampled read yields no data-only episode,
             since it cannot see the whole inventory.
+        select : EpisodeSelection or None
+            When given, only the rows whose `episode_index` it holds are read,
+            before `sample` applies. Like a sampled read, a selected one yields
+            no data-only episode, and reads no data file that no selected row names
+            unless a selected episode's rows are missing from the file its row names.
 
         Yields
         ------
@@ -547,18 +562,19 @@ class LeRobotV3Adapter(LeRobotAdapter):
             # Each row of the episode index lists its task instructions, when the
             # dataset records any; read for every episode, not just the sampled ones,
             # since whether the dataset carries instructions at all is a dataset fact.
-            task_map = (
-                dataset_tasks(
-                    {
-                        row[_INDEX_ROW]: as_task_list(row["tasks"])
-                        for row in episode_index.select(_INDEX_ROW, "tasks").iter_rows(
-                            named=True
-                        )
-                    }
-                )
+            task_rows = (
+                list(episode_index.select(_INDEX_ROW, "tasks").iter_rows(named=True))
                 if "tasks" in episode_index.columns
-                else None
+                else []
             )
+            task_map = dataset_tasks(
+                {row[_INDEX_ROW]: as_task_list(row["tasks"]) for row in task_rows}
+            )
+            non_text = {
+                row[_INDEX_ROW]: dropped
+                for row in task_rows
+                if (dropped := non_text_tasks(row["tasks"]))
+            }
         except AdapterRefusal:
             raise
         except Exception as exc:
@@ -628,7 +644,11 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 return f"row{row[_INDEX_ROW]:06d}_episode_{row['episode_index']:06d}"
             return f"episode_{row['episode_index']:06d}"
 
+        # Only a read of every row sees the whole inventory.
+        full_read = sample is None and select is None
         row_iter = episode_index.iter_rows(named=True)
+        if select is not None:
+            row_iter = (row for row in row_iter if row["episode_index"] in select)
         if sample is not None:
             row_iter = itertools.islice(row_iter, sample)
 
@@ -675,6 +695,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                     tasks=None
                     if task_map is None
                     else task_map.get(row[_INDEX_ROW], []),
+                    non_text_tasks=non_text.get(row[_INDEX_ROW], []),
                     split=split_of(info, row["episode_index"]),
                     schema_check=None,
                     layout_check=missing_layout,
@@ -713,7 +734,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                             )
                         )
                     cached_path = data_path
-                    if sample is None and data_path not in read_paths:
+                    if full_read and data_path not in read_paths:
                         read_paths.add(data_path)
                         for idx, rows in (
                             cached_frame.group_by("episode_index").len().iter_rows()
@@ -825,6 +846,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 id=episode_id(row),
                 streams=streams,
                 tasks=None if task_map is None else task_map.get(row[_INDEX_ROW], []),
+                non_text_tasks=non_text.get(row[_INDEX_ROW], []),
                 labels=labels,
                 split=split_of(info, row["episode_index"]),
                 schema_check=cached_check,
@@ -836,7 +858,7 @@ class LeRobotV3Adapter(LeRobotAdapter):
                 unsized_features=plan.unsized,
             )
 
-        if sample is not None:
+        if not full_read:
             return
         try:
             if located is not None:

@@ -27,11 +27,13 @@ from kalanos.analysis.models.eligibility import (
     SufficiencyCheck,
     SufficiencyStatus,
 )
+from kalanos.analysis.models.file_filter import FileFilter
 from kalanos.analysis.models.metrics import Level
 from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
 from kalanos.analysis.models.scoring import MetricRollup
+from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.card.sections import _under_root
 from kalanos.analysis.reporting.families import (
@@ -39,7 +41,7 @@ from kalanos.analysis.reporting.families import (
     format_low_episodes,
     format_lowest,
 )
-from kalanos.api import grade
+from kalanos.api import _grade, grade
 
 # Local
 from helpers import (
@@ -853,6 +855,56 @@ def test_an_undeclared_channel_count_warning_gets_a_channel_count_row(csv_report
     assert not any(row.strip().startswith("channel count") for row in unwarned)
 
 
+def test_a_width_mismatch_warning_gets_a_channel_width_row(csv_report):
+    """Verify a feature stored at another width renders as its own coverage row."""
+
+    message = (
+        "/data/ds: action declares 7 values per frame and stores 12 in 4 episodes; "
+        "its channels were not graded."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="channel_width_mismatch", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("channel width").strip()
+        for row in rows
+        if row.strip().startswith("channel width")
+    ] == [message]
+    assert not any(row.strip().startswith("channel width") for row in unwarned)
+
+
+def test_a_non_text_task_warning_gets_an_instructions_row(csv_report):
+    """Verify task values that are not text render as an instructions row."""
+
+    message = (
+        "/data/ds: 4 episodes store a task as a non-text value, such as 0; "
+        "it was not read as an instruction."
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [DatasetWarning(code="task_not_text", message=message)]
+        }
+    )
+
+    rows = _section(render_terminal(warned, width=200), "Coverage")
+    unwarned = _section(render_terminal(csv_report, width=200), "Coverage")
+
+    assert [
+        row.strip().removeprefix("instructions").strip()
+        for row in rows
+        if row.strip().startswith("instructions")
+    ] == [message]
+    assert not any(row.strip().startswith("instructions") for row in unwarned)
+
+
 def test_an_identical_motion_warning_gets_an_identical_motion_row(csv_report):
     """Verify identical motion across labels renders as its own coverage row."""
 
@@ -964,3 +1016,59 @@ def test_a_task_label_warning_gets_a_task_labels_row(csv_report):
         if row.strip().startswith("task labels")
     ] == [message]
     assert not any(row.strip().startswith("task labels") for row in unwarned)
+
+
+def test_a_selected_run_shows_its_selection_out_of_the_declared_episodes():
+    """Verify the `selection` row gives graded of declared episodes, then which."""
+
+    report = _grade(
+        LEROBOT_FIXTURE, episodes=EpisodeSelection.parse("1"), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    row = _row(render_terminal(report), "selection")
+
+    assert row == "1 of 2 episodes - 1"
+
+
+def test_a_selection_with_ids_not_found_names_them():
+    """Verify the `selection` row ends with the selected ids the dataset lacks."""
+
+    report = _grade(
+        LEROBOT_FIXTURE, episodes=EpisodeSelection.parse("1:3"), keep_episodes=True
+    )
+    assert isinstance(report, Report)
+
+    assert _row(render_terminal(report), "selection").endswith("not found: 2:3")
+
+
+def test_a_full_run_has_no_selection_row(csv_report):
+    """Verify a run without `--episodes` shows no `selection` row."""
+
+    with pytest.raises(AssertionError, match="no 'selection' row"):
+        _row(render_terminal(csv_report), "selection")
+
+
+def test_a_filtered_run_shows_its_files_out_of_every_file(tmp_path):
+    """Verify the `files` row gives matched of all files, then the patterns."""
+
+    for name in ("run_a.csv", "run_b.csv", "day1/x_a.csv", "calib/c_a.csv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(CSV_FIXTURE.read_bytes())
+    report = _grade(
+        tmp_path,
+        files=FileFilter.parse(["*_a.csv"], ["**/calib/*"]),
+        keep_episodes=True,
+    )
+    assert isinstance(report, Report)
+
+    row = _row(render_terminal(report), "files")
+
+    assert row == "2 of 4 files - include *_a.csv - exclude **/calib/*"
+
+
+def test_a_full_run_has_no_files_row(csv_report):
+    """Verify a run without `--include`/`--exclude` shows no `files` row."""
+
+    with pytest.raises(AssertionError, match="no 'files' row"):
+        _row(render_terminal(csv_report), "files")

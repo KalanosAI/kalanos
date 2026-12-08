@@ -23,7 +23,13 @@ from upath import UPath
 from kalanos.analysis.discovery.source import enforce_limits, resolve_source
 from kalanos.analysis.hosts import direct_location
 from kalanos.analysis.models.discovery import SourceInfo, SourceLimits
-from kalanos.analysis.models.errors import SourceTooLarge, SourceUnavailable
+from kalanos.analysis.models.errors import (
+    NoFilesMatched,
+    SourceTooLarge,
+    SourceUnavailable,
+)
+from kalanos.analysis.models.file_filter import FileFilter
+from kalanos.analysis.models.provenance import FileSelection
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -89,7 +95,7 @@ def test_a_hugging_face_reference_resolves_to_one_pinned_commit(
 ):
     """One run reads one snapshot, even if the repo is pushed while it runs."""
 
-    root, source = resolve_source(typed)
+    root, source, _ = resolve_source(typed)
 
     assert fake_hub == [(repo, revision)]
     assert str(root).startswith(f"hf://datasets/{repo}@{SHA}")
@@ -136,9 +142,70 @@ def test_a_local_root_is_described_by_its_files(tmp_path):
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "b.csv").write_text("123")
 
-    _, source = resolve_source(tmp_path)
+    _, source, _ = resolve_source(tmp_path)
 
     assert (source.protocol, source.size_bytes, source.file_count) == ("file", 8, 2)
+
+
+def test_a_filter_totals_only_the_matched_local_files(tmp_path):
+    """Verify size and count cover the matched files.
+
+    The selection counts the matched and the left-out files.
+    """
+
+    (tmp_path / "a.csv").write_text("12345")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.csv").write_text("123")
+    (tmp_path / "sub" / "c.txt").write_text("1")
+
+    _, source, files = resolve_source(tmp_path, FileFilter(include=("sub/*.csv",)))
+
+    assert (source.size_bytes, source.file_count) == (3, 1)
+    assert files == FileSelection(include=["sub/*.csv"], matched=1, left_out=2)
+
+
+def test_a_filter_on_a_single_file_matches_its_name(tmp_path):
+    """Verify a one-file input is matched by its file name."""
+
+    (tmp_path / "run_a.csv").write_text("12345")
+
+    _, source, files = resolve_source(
+        tmp_path / "run_a.csv", FileFilter(include=("*_a.csv",))
+    )
+
+    assert source.file_count == 1
+    assert files is not None and files.matched == 1
+
+
+@pytest.mark.parametrize(
+    ("typed", "pattern", "size"),
+    [
+        ("hf://datasets/lerobot/pusht", "data/**", 90),
+        ("hf://datasets/lerobot/pusht@abc123/meta", "info.json", 10),
+        ("hf://datasets/lerobot/pusht@abc123/meta/info.json", "info.json", 10),
+    ],
+)
+def test_a_filter_matches_hugging_face_paths_under_the_root(
+    fake_hub, typed, pattern, size
+):
+    """Verify a hosted file is matched by its path under the root.
+
+    The path carries no repository prefix and no leading `/`.
+    """
+
+    _, source, files = resolve_source(typed, FileFilter(include=(pattern,)))
+
+    assert (source.size_bytes, source.file_count) == (size, 1)
+    assert files is not None and files.matched == 1
+
+
+def test_a_filter_matching_no_file_is_refused(tmp_path):
+    """Verify patterns that keep nothing raise NoFilesMatched, naming them."""
+
+    (tmp_path / "a.csv").write_text("12345")
+
+    with pytest.raises(NoFilesMatched, match=r"no file matches --include \*.mcap"):
+        resolve_source(tmp_path, FileFilter(include=("*.mcap",)))
 
 
 def test_a_missing_local_path_is_unavailable(tmp_path):

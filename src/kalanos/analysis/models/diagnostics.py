@@ -34,7 +34,16 @@ class StrictModel(BaseModel):
 
 
 class DiagnosticReviewPolicy(StrictModel):
-    """Review thresholds belong to decision policy, separate from execution facts."""
+    """Review thresholds belong to decision policy, separate from execution facts.
+
+    Attributes
+    ----------
+    paired_tracking_max_mean_abs_error : float or None
+        Compared with each paired command/state channel's per-episode
+        mean absolute error, in the channels' native units.
+        Above it, the episode goes to review.
+        `None` keeps paired tracking report-only.
+    """
 
     timing_max_unmatched_fraction: dict[str, Annotated[float, Field(ge=0, le=1)]] = (
         Field(default_factory=dict)
@@ -46,6 +55,7 @@ class DiagnosticReviewPolicy(StrictModel):
     vision_min_blur_score: float | None = Field(default=None, ge=0)
     review_video_integrity: bool = False
     review_motion_limits: bool = False
+    paired_tracking_max_mean_abs_error: float | None = Field(default=None, gt=0)
 
 
 class Selector(StrictModel):
@@ -254,7 +264,23 @@ class PhaseLabel(StrictModel):
 
 
 class CohortSpec(StrictModel):
-    """An explicit comparable task/robot cohort, not automatic task discovery."""
+    """An explicit comparable task/robot cohort, not automatic task discovery.
+
+    Attributes
+    ----------
+    actions : list[CohortFeature]
+        Action channels compared between peers at similar feature states.
+        They may come from another stream than `features`,
+        but must share its source rows and relative times.
+    min_peer_episodes : int
+        The fewest episodes with a finite feature row
+        for which peer comparison and outlier distances are computed.
+    divergence_rows : int
+        The most source rows, taken with an even stride,
+        each episode contributes to action divergence.
+    divergence_neighbors : int
+        How many nearest peer rows an episode's action is compared against.
+    """
 
     id: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
     episode_ids: list[str] = Field(min_length=2)
@@ -273,6 +299,10 @@ class CohortSpec(StrictModel):
     bootstrap_resamples: int = Field(default=1000, ge=100, le=10000)
     bootstrap_seed: int = Field(default=0, ge=0)
     phase_labels: list[PhaseLabel] = Field(default_factory=list)
+    actions: list[CohortFeature] = Field(default_factory=list)
+    min_peer_episodes: int = Field(default=5, ge=3)
+    divergence_rows: int = Field(default=256, ge=8, le=4096)
+    divergence_neighbors: int = Field(default=5, ge=1, le=50)
 
     @model_validator(mode="after")
     def unique_members(self) -> "CohortSpec":
@@ -281,6 +311,15 @@ class CohortSpec(StrictModel):
             raise ValueError("cohort episode ids must be unique")
         if len(self.episode_ids) > self.max_episodes:
             raise ValueError("cohort exceeds max_episodes")
+        # The default stays valid on a smaller cohort and reports peer comparison
+        # unavailable; only a size the user chose can never be reached.
+        # A reloaded report's plan sets every field,
+        # so `model_fields_set` cannot tell a chosen value from the default.
+        default = type(self).model_fields["min_peer_episodes"].default
+        if self.min_peer_episodes != default and self.min_peer_episodes > len(
+            self.episode_ids
+        ):
+            raise ValueError("min_peer_episodes exceeds the cohort's listed episodes")
         if self.sessions and set(self.sessions) != set(self.episode_ids):
             raise ValueError("session mapping must cover every cohort member exactly")
         if any(not name.strip() for name in self.sessions.values()):

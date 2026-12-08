@@ -1,8 +1,39 @@
 # Report schema
 
-This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition and the 8.3.0 additions below.
+This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions and the 8.4.0 additions below.
 
 Report loading rejects duplicate episode IDs and reconciles each status count against episode decisions, adding identified failures and unresolved inventory to unknown. A published eligible share must match those counts; an omitted share remains readable. Diagnostic window counts also reconcile with the recorded window statuses and explicit unexamined-budget unknowns. Valid report shapes are unchanged; contradictory summaries are rejected rather than silently repaired.
+
+## Added in 8.4.0
+
+| Field | Type | What it is |
+|---|---|---|
+| `inventory.selection` | `str` or `null` | The `kalanos grade --episodes` value the run graded, normalised: items sorted and merged, `:10` written `0:10`. `null` for a run over every episode. Under a selection, `inventory.expected` counts the selected episodes graded plus the selected ids not found, and selected ids not found count toward `inventory.unresolved`. |
+| `datasets[].selection` | `SourceSelection` or `null` | What a selected run graded from that source. `null` for a run over every episode. |
+| `SourceSelection.graded` | `int` | Episodes the source yielded from the selection. |
+| `SourceSelection.missing` | `list[str]` | Selected ids the source does not hold, as `N` or `A:B`. An open range `A:` with no episode found in it is listed as `A:`; it adds nothing to `inventory.unresolved` but leaves `inventory.complete` `false`. |
+| `inventory.files` | `FileSelection` or `null` | The `kalanos grade --include`/`--exclude` patterns the run applied, with the files under the input they matched and left out. `null` for a run over every file. |
+| `FileSelection.include` | `list[str]` | The `--include` patterns, as typed. Empty when only `--exclude` was given. |
+| `FileSelection.exclude` | `list[str]` | The `--exclude` patterns, as typed. |
+| `FileSelection.matched` | `int` | Files under the input the patterns kept. Includes hidden files the patterns keep, which discovery still skips as hidden. |
+| `FileSelection.left_out` | `int` | Files under the input the patterns left out, hidden ones included. None of them was read, and none is listed in `skipped`. |
+| `skipped[].reason` | `"symlink_not_filtered"` | Takes a new value: under `--include`/`--exclude`, a symlink to a directory outside any hidden folder, wherever the patterns point. Its files can't be listed, so they can't be matched against the patterns, and it is not graded. Without a filter it is graded as before. |
+| `run.source.scope` | `"matched"` | Takes a new value: a `--hash-source` digest under `--include`/`--exclude`, covering every file the patterns kept, read or not. `kalanos compare` treats it as a different source from a `complete` digest of the same input. |
+| `CohortSpec.actions` | `list[CohortFeature]` | Action channels compared between peers. They share the features' source rows and relative times. Defaults to none. |
+| `CohortSpec.min_peer_episodes` | `int` | The fewest episodes with a finite row for peer comparison and for `cohort_outliers` distances, which used a fixed 5. Defaults to 5, at least 3. |
+| `CohortSpec.divergence_rows` | `int` | The most evenly strided rows per episode in action divergence. Defaults to 256, from 8 to 4096. |
+| `CohortSpec.divergence_neighbors` | `int` | The nearest peer rows each row's action is compared with. Defaults to 5, from 1 to 50. |
+| `DiagnosticResult.measurements["peer_comparison"]` on a `cohort` result | object | `availability` (`computed` or `unavailable`), `reason`, `cohort_size`, and `episodes`, most unusual first, each with `episode_id`, `outlier_rank`, `robust_mean_distance` (`MAD`), `normalization_dimensions_affected` (`dimensions`, listing each extended `channel`, `side`, `value`, `peers_bound` and `unit`) and `action_divergence` (`range fraction`, with its `window`). Each value is `null` with a `reason` when it cannot be computed. Report-only. |
+| `episodes[].metrics["task_instruction_generic"]` | `MetricResult` | Report-only: 1 when any non-blank task instruction of the episode is a placeholder such as `n/a` or a single word such as `Hold`, else 0, with `unit` `flag`. `evidence.n_tasks` counts the non-blank instructions and `evidence.generic` lists each generic one as `{instruction, rule}`, `rule` being `placeholder` or `one_word`. `not_applicable` with `evidence.reason` when the dataset carries no instruction or the episode only blank ones. Feeds no score. |
+| `StreamEvaluation.payload` | `"shape_mismatch"` | Takes a new value: a feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and `reason` names both widths, as in `action declares 7 values per frame, stores 12`. |
+| `DatasetWarning.code` | `"channel_width_mismatch"` | Takes a new value: a series feature stores another number of values per frame than its shape declares, in at least one frame. Its channels were not graded, and the message names the source, the feature, the declared width, the stored widths and the episode count. Feeds no score. |
+| `DatasetWarning.code` | `"task_not_text"` | Takes a new value: some episodes store a task as a non-text value, such as an integer task id. It was not read as an instruction, and the message counts those episodes and gives one value. Feeds no score. |
+
+A selected run does not raise `episode_count_mismatch`, and does not count the source's other declared episodes as unresolved.
+
+Under `--include`/`--exclude`, `source.size_bytes` and `source.file_count` count the matched files only, and a `--hash-source` digest covers the matched files only, under the `matched` scope.
+
+An 8.3.0 report loads unchanged: `inventory.selection`, `datasets[].selection` and `inventory.files` are `null`, its cohort specifications take the defaults, its cohort results have no `peer_comparison`, its episodes have no `task_instruction_generic`, and it holds no `channel_width_mismatch` or `task_not_text` warning and no `shape_mismatch` payload status. The new fields change a plan's identity, so `kalanos compare` rejects an 8.3.0 cohort report against an 8.4.0 one as a changed plan.
 
 ## Added in 8.3.0
 
@@ -199,7 +230,7 @@ A 7.0.0 report loads with `family_weights`, `duplicates`, every `metrics` and ev
 | Field | What it is |
 |---|---|
 | `episodes[].eligibility` | `status`, `scope_id`, `policy_id`, `reasons[]` (each with `id`, `kind`, `status`, `consequence`, `route`, `detail`), `review_findings`. Required on every episode. |
-| `episodes[].streams[].evaluation` | `payload` (`computed`, `not_required`, `missing_input`, `skipped`, `error`), `reason`, `n_channels_declared`, `n_channels_graded`. Under `numeric-core` a stream with channels whose payload is `missing_input`, `skipped` or `error` makes the episode `unknown` — one stream's pass never covers another stream that was not read. |
+| `episodes[].streams[].evaluation` | `payload` (`computed`, `not_required`, `missing_input`, `skipped`, `error`, `shape_mismatch`), `reason`, `n_channels_declared`, `n_channels_graded`. Under `numeric-core` a stream with channels whose payload is `missing_input`, `skipped`, `error` or `shape_mismatch` makes the episode `unknown` — one stream's pass never covers another stream that was not read. |
 | `episodes[].streams[].frames` | A camera stream's shared read: rows requested, examined and missing, the sample plan and its parameters, and per frame its presentation time, shape, blur, clipped share and, for evidence frames, `luma_sha256`. `null` for a stream not read as camera footage. |
 | `findings[].consequence` | `block`, `review` or `report_only`. |
 | `findings[].route` | `contract` or `statistical` when `consequence` is `block`. |

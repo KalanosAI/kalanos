@@ -49,6 +49,25 @@ def _write_demos(
             group.create_dataset(key, data=np.asarray(timestamps, dtype=dtype))
 
 
+def _write_flat_object_demos(path, groups):
+    """Write three 20 Hz demos, each group in `groups` holding an all-zero `object`."""
+
+    t = np.arange(100) * 0.05
+    sines = np.stack(
+        [np.sin(2 * np.pi * 0.5 * t + phase) for phase in range(7)], axis=1
+    )
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        data.attrs["control_freq"] = 20.0
+        for index in range(3):
+            group = data.create_group(f"demo_{index}")
+            group.create_dataset("actions", data=sines)
+            for name in groups:
+                sub = group.create_group(name)
+                sub.create_dataset("robot0_joint_pos", data=sines)
+                sub.create_dataset("object", data=np.zeros((100, 10)))
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -422,6 +441,107 @@ def test_robomimic_keys_resolve_to_their_types(tmp_path):
         "robot0_eef_quat": "proprio.ee_pose",
         "robot0_gripper_qpos": "proprio.gripper_width",
     }
+
+
+def test_next_obs_groups_are_not_read(tmp_path):
+    """Verify `next_obs` is skipped and `obs` datasets keep their own names."""
+
+    path = tmp_path / "next_obs.hdf5"
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name in ("demo_0", "demo_1"):
+            group = data.create_group(name)
+            group.create_dataset("actions", data=np.zeros((5, 7)))
+            for obs_name in ("obs", "next_obs"):
+                obs = group.create_group(obs_name)
+                obs.create_dataset("robot0_joint_pos", data=np.zeros((5, 7)))
+                obs.create_dataset("object", data=np.zeros((5, 10)))
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert len(episodes) == 2
+    for episode in episodes:
+        fields = sorted(s.source_field for s in episode.streams)
+        assert fields == ["actions", "object", "robot0_joint_pos"]
+
+
+def test_a_whole_file_with_obs_and_next_obs_is_one_episode(tmp_path):
+    """Verify a whole file's `obs` and `next_obs` groups are not two episodes."""
+
+    path = tmp_path / "whole_file.hdf5"
+    with h5py.File(str(path), "w") as store:
+        store.create_dataset("actions", data=np.zeros((5, 2)))
+        store.create_group("obs").create_dataset("x", data=np.zeros(5))
+        store.create_group("next_obs").create_dataset("x", data=np.zeros(5))
+
+    [episode] = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert episode.id == "root"
+    assert sorted(s.source_field for s in episode.streams) == ["actions", "x"]
+
+
+def test_repeated_dataset_names_are_named_by_their_group_path(tmp_path):
+    """Verify same-name datasets in one episode are named by their group path."""
+
+    path = tmp_path / "two_arms.hdf5"
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name in ("demo_0", "demo_1"):
+            group = data.create_group(name)
+            group.create_dataset("actions", data=np.zeros((5, 7)))
+            group.create_group("left").create_dataset(
+                "robot0_joint_pos", data=np.zeros((5, 7))
+            )
+            group.create_group("right").create_dataset(
+                "robot0_joint_pos", data=np.zeros((5, 7))
+            )
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert len(episodes) == 2
+    for episode in episodes:
+        types = {s.source_field: s.taxonomy_type for s in episode.streams}
+        assert set(types) == {
+            "actions",
+            "left/robot0_joint_pos",
+            "right/robot0_joint_pos",
+        }
+        assert types["left/robot0_joint_pos"] == "proprio.joint_position"
+        assert types["right/robot0_joint_pos"] == "proprio.joint_position"
+
+
+def test_obs_and_next_obs_pairs_grade_without_duplicate_finding_ids(tmp_path):
+    """Verify `obs` and `next_obs` pairs grade with unique finding ids."""
+
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "pairs.hdf5"
+    _write_flat_object_demos(path, ("obs", "next_obs"))
+
+    report = grade(path)
+
+    assert [f for f in report.findings if f.source_field == "object"]
+    ids = [f.id for f in report.findings]
+    assert len(ids) == len(set(ids))
+
+
+def test_same_name_datasets_in_two_groups_raise_separate_findings(tmp_path):
+    """Verify same-name datasets in two groups each raise their own findings."""
+
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "left_right.hdf5"
+    _write_flat_object_demos(path, ("left", "right"))
+
+    report = grade(path)
+
+    fields: dict[str, set[str | None]] = {}
+    for finding in report.findings:
+        fields.setdefault(finding.episode_id, set()).add(finding.source_field)
+    assert len(fields) == 3
+    assert all({"left/object", "right/object"} <= found for found in fields.values())
+    ids = [f.id for f in report.findings]
+    assert len(ids) == len(set(ids))
 
 
 def test_smooth_joint_motion_raises_no_motion_finding(tmp_path):

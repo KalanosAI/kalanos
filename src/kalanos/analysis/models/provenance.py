@@ -70,6 +70,7 @@ class HashScope(str, Enum):
     METADATA = "metadata"  # Manifest/metadata files only; media bytes not read
     CONSUMED = "consumed"  # Every input byte this run actually read
     COMPLETE = "complete"  # Every file under the source, read or not
+    MATCHED  = "matched"   # Every file --include/--exclude kept, read or not
     # fmt: on
 
 
@@ -195,6 +196,28 @@ class FailedEpisode(BaseModel):
     reason: str
 
 
+class FileSelection(BaseModel):
+    """The files `--include` and `--exclude` let a run grade.
+
+    Attributes
+    ----------
+    include : list[str]
+        The `--include` patterns, as typed.
+        Empty keeps every file no `--exclude` pattern matches.
+    exclude : list[str]
+        The `--exclude` patterns, as typed.
+    matched : int
+        Files under the input the patterns kept.
+    left_out : int
+        Files under the input the patterns left out. None of them was read.
+    """
+
+    include: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    matched: int = Field(ge=0)
+    left_out: int = Field(ge=0)
+
+
 class Inventory(BaseModel):
     """Which episodes the run expected, loaded and failed.
 
@@ -224,6 +247,13 @@ class Inventory(BaseModel):
     notes : list[str]
         Anything odd about the accounting, e.g. more episodes loaded than
         declared, or a source whose episode index and data disagree.
+    selection : str or None
+        The `--episodes` text the run graded, normalised (`:10` reads `0:10`);
+        `None` for a run over every episode. Under a selection, `expected` counts
+        the selected episodes graded plus the selected ids not found.
+    files : FileSelection or None
+        The `--include`/`--exclude` patterns the run applied, with the files under
+        the input they matched and left out. `None` for a run over every file.
     """
 
     expected: int | None = None
@@ -233,6 +263,8 @@ class Inventory(BaseModel):
     refused_sources: list[str] = Field(default_factory=list)
     complete: bool = True
     notes: list[str] = Field(default_factory=list)
+    selection: str | None = None
+    files: FileSelection | None = None
 
     @model_validator(mode="after")
     def _gap_means_incomplete(self) -> "Inventory":

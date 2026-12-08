@@ -202,6 +202,42 @@ def with_repeated_gripper(source: UPath, root: Path) -> Path:
     return root
 
 
+def with_action(source: UPath, root: Path, offsets: Sequence[float]) -> Path:
+    """Copy a LeRobot fixture with an `action` column offset from `observation.state`.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot v3 fixture to copy; its `observation.state` is a fixed-width array.
+    root : Path
+        Where to put the copy. It must not exist yet.
+    offsets : Sequence[float]
+        Added to each `observation.state` channel to make its action,
+        one per channel.
+
+    Returns
+    -------
+    Path
+        The copy's root. Its `action` has the state's names, shape and dtype.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    state = info["features"]["observation.state"]
+    info["features"]["action"] = dict(state)
+    info_path.write_text(json.dumps(info))
+    for data in (root / "data").rglob("*.parquet"):
+        frame = pl.read_parquet(data)
+        dtype = frame.schema["observation.state"]
+        shift = pl.Series([list(offsets)] * frame.height).cast(dtype)
+        frame = frame.with_columns(
+            (pl.col("observation.state") + shift).cast(dtype).alias("action")
+        )
+        frame.write_parquet(data)
+    return root
+
+
 def with_variable_length_velocity(
     source: UPath, root: Path, *, named: bool = True
 ) -> Path:
@@ -229,6 +265,33 @@ def with_variable_length_velocity(
     info["features"]["observation.velocity"]["shape"] = [-1]
     if not named:
         del info["features"]["observation.velocity"]["names"]
+    info_path.write_text(json.dumps(info))
+    return root
+
+
+def with_narrowed_velocity(source: UPath, root: Path) -> Path:
+    """Copy a LeRobot fixture whose `observation.velocity` declares 4 of its 6 values.
+
+    Parameters
+    ----------
+    source : UPath
+        The LeRobot fixture to copy; its `observation.velocity` stores 6 values.
+    root : Path
+        Where to put the copy. It must not exist yet.
+
+    Returns
+    -------
+    Path
+        The copy's root. Its `observation.velocity` declares shape `[4]` and its first
+        4 names, while every frame still stores 6 values.
+    """
+
+    shutil.copytree(str(source), root)
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    velocity = info["features"]["observation.velocity"]
+    velocity["shape"] = [4]
+    velocity["names"] = velocity["names"][:4]
     info_path.write_text(json.dumps(info))
     return root
 

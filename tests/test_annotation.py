@@ -1,5 +1,6 @@
 """Verifies task instructions end to end: how adapters read them, the dataset
-rule that decides whether they apply, and the `task_instruction_missing` metric.
+rule that decides whether they apply, and the `task_instruction_missing` and
+`task_instruction_generic` metrics.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -22,11 +23,20 @@ from upath import UPath
 from kalanos.analysis.adapters.hdf5 import Hdf5Adapter
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.lerobot.v3 import LeRobotV3Adapter
-from kalanos.analysis.inference.tasks import as_task_list, dataset_tasks
-from kalanos.analysis.metrics.annotation import task_instruction_missing
+from kalanos.analysis.inference.tasks import (
+    as_task_list,
+    dataset_tasks,
+    non_text_tasks,
+)
+from kalanos.analysis.metrics.annotation import (
+    task_instruction_generic,
+    task_instruction_missing,
+)
+from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.domain import Episode
 from kalanos.analysis.models.eligibility import Consequence, EligibilityStatus
 from kalanos.analysis.models.metrics import EpisodeContext, MetricStatus
+from kalanos.analysis.reporting.render import render_html
 from kalanos.assets.policy import load_policy
 
 
@@ -48,6 +58,14 @@ def _flag(tasks):
     """Run the metric on an episode carrying `tasks`."""
 
     return task_instruction_missing(
+        EpisodeContext(episode=Episode(id="e", tasks=tasks))
+    )
+
+
+def _generic(tasks):
+    """Run the generic-instruction metric on an episode carrying `tasks`."""
+
+    return task_instruction_generic(
         EpisodeContext(episode=Episode(id="e", tasks=tasks))
     )
 
@@ -93,6 +111,31 @@ def _missing_and_present(report):
     missing = sorted(i for i, flag in flags.items() if flag == 1.0)
     present = sorted(i for i, flag in flags.items() if flag == 0.0)
     return missing, present
+
+
+def _not_text_warning(report):
+    """The report's one `task_not_text` dataset warning."""
+
+    [warning] = [w for w in report.dataset_warnings if w.code == "task_not_text"]
+    return warning
+
+
+def _assert_numeric_tasks_are_not_instructions(root):
+    """Grade `root`, whose 2 episodes store the task `0`, and check what it reports."""
+
+    from kalanos.api import grade  # local: keeps these tests import-light
+
+    report = grade(UPath(root))
+
+    assert len(report.episodes) == 2
+    assert _not_text_warning(report).message.endswith(
+        "2 episodes store a task as a non-text value, such as 0; "
+        "it was not read as an instruction."
+    )
+    for episode in report.episodes:
+        assert episode.tasks is None
+        generic = episode.metrics.get("task_instruction_generic")
+        assert generic is None or generic.availability is not Availability.COMPUTED
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -144,6 +187,72 @@ def test_stored_instructions_normalise_to_strings(raw, expected):
     """Strings, bytes and lists or arrays of either all become a list of str."""
 
     assert as_task_list(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "text", "non_text"),
+    [
+        ([0], [], ["0"]),
+        (["a", 1], ["a"], ["1"]),
+        (b"x", ["x"], []),
+        (np.array(["a"]), ["a"], []),
+        (np.int64(3), [], ["3"]),
+        (np.array("stack the cups"), ["stack the cups"], []),
+    ],
+)
+def test_as_task_list_keeps_text_only(raw, text, non_text):
+    """A value that is not text is left out of the instructions and listed apart."""
+
+    assert as_task_list(raw) == text
+    assert non_text_tasks(raw) == non_text
+
+
+def test_a_lerobot_v2_numeric_task_is_not_an_instruction(tmp_path):
+    """A v2 episode whose `tasks` is `[0]` has no instruction and raises a warning."""
+
+    root = tmp_path / "v2"
+    shutil.copytree(_FIXTURES / "lerobot_v2_1_tiny", root)
+    path = root / "meta" / "episodes.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines() if line]
+    for record in records:
+        record["tasks"] = [0]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    episodes = list(LeRobotV2Adapter().episodes(UPath(root)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [(None, ["0"])] * 2
+    _assert_numeric_tasks_are_not_instructions(root)
+
+
+def test_a_lerobot_v3_numeric_task_is_not_an_instruction(tmp_path):
+    """A v3 episode whose `tasks` column holds `[0]` has no instruction."""
+
+    root = tmp_path / "v3"
+    shutil.copytree(_FIXTURES / "lerobot_v3_tiny", root)
+    [meta] = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    frame = pl.read_parquet(meta)
+    frame.with_columns(
+        pl.Series("tasks", [[0]] * frame.height, dtype=pl.List(pl.Int64))
+    ).write_parquet(meta)
+
+    episodes = list(LeRobotV3Adapter().episodes(UPath(root)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [(None, ["0"])] * 2
+    _assert_numeric_tasks_are_not_instructions(root)
+
+
+def test_hdf5_lists_an_integer_task_attribute_apart(tmp_path):
+    """An integer `task` attribute is not an instruction; the text ones still are."""
+
+    path = tmp_path / "demos.hdf5"
+    _write_hdf5(path, ["open the drawer", 7])
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [(e.tasks, e.non_text_tasks) for e in episodes] == [
+        (["open the drawer"], []),
+        ([], ["7"]),
+    ]
 
 
 def test_the_dataset_rule_keeps_instructions_only_when_some_are_non_blank():
@@ -415,3 +524,111 @@ def test_no_instructions_raise_no_not_assessed_warning(tmp_path, tasks):
     report = _grade_hdf5(tmp_path, tasks)
 
     assert _label_warnings(report) == []
+
+
+def test_generic_instruction_flags_hold():
+    """A one-word instruction such as `Hold` tells a policy too little."""
+
+    result = _generic(["Hold"])
+
+    assert result.value == 1.0
+    assert result.unit == "flag"
+    assert result.status == MetricStatus.REPORT_ONLY
+    assert result.evidence["generic"] == [{"instruction": "Hold", "rule": "one_word"}]
+    assert "window_s" not in result.evidence
+
+
+def test_specific_instruction_is_not_generic():
+    """An instruction naming an action and an object is not flagged."""
+
+    result = _generic(["Pick up the red cube"])
+
+    assert result.value == 0.0
+    assert result.evidence["generic"] == []
+
+
+@pytest.mark.parametrize(
+    ("task", "rule"),
+    [
+        ("  Do the   task. ", "placeholder"),
+        ("Do the task .", "placeholder"),
+        ("...", "placeholder"),
+        ("N/A", "placeholder"),
+        ("none", "placeholder"),
+        ("pick.", "one_word"),
+        ("Fold towel", None),
+        ("Open the drawer", None),
+    ],
+)
+def test_generic_rule(task, rule):
+    """Placeholders match after normalising; one word is generic, two are not."""
+
+    result = _generic([task])
+
+    if rule is None:
+        assert result.value == 0.0
+        assert result.evidence["generic"] == []
+    else:
+        assert result.value == 1.0
+        assert result.evidence["generic"] == [{"instruction": task, "rule": rule}]
+
+
+def test_any_generic_instruction_flags_the_episode():
+    """One generic instruction among several flags the episode and is listed alone."""
+
+    result = _generic(["Pick up the red cube", "Hold"])
+
+    assert result.value == 1.0
+    assert result.evidence["n_tasks"] == 2
+    assert result.evidence["generic"] == [{"instruction": "Hold", "rule": "one_word"}]
+
+
+@pytest.mark.parametrize("tasks", [None, [], ["", "   "]])
+def test_generic_unavailable_never_zero(tasks):
+    """With no non-blank instruction there is nothing to judge, so no value."""
+
+    result = _generic(tasks)
+
+    assert result.value is None
+    assert result.availability is Availability.UNAVAILABLE
+    assert result.evidence["reason"]
+
+
+def test_generic_instruction_report_only_end_to_end(tmp_path):
+    """The default grade shows the flag per episode and decides nothing on it."""
+
+    report = _grade_hdf5(tmp_path, ["Hold", "Pick up the red cube", ""])
+
+    by_task = {tuple(e.tasks or ()): e for e in report.episodes}
+    hold = by_task[("Hold",)]
+    specific = by_task[("Pick up the red cube",)]
+    [blank] = [e for e in report.episodes if e not in (hold, specific)]
+    assert hold.metrics["task_instruction_generic"].value == 1.0
+    assert specific.metrics["task_instruction_generic"].value == 0.0
+    assert blank.metrics["task_instruction_generic"].value is None
+    assert blank.metrics["task_instruction_missing"].value == 1.0
+
+    assert not any(
+        f.metric_id == "annotation.task_instruction_generic" for f in report.findings
+    )
+    assert not any("task_instruction_generic" in key for key in report.score.metrics)
+    for episode in report.episodes:
+        assert episode.eligibility is not None
+        assert not any(
+            "task_instruction_generic" in reason.id
+            or "task_instruction_generic" in reason.detail
+            for reason in episode.eligibility.reasons
+        )
+
+    dumped = {e["id"]: e for e in report.model_dump(mode="json")["episodes"]}
+    for episode, value, unit in [
+        (hold, 1.0, "flag"),
+        (specific, 0.0, "flag"),
+        (blank, None, None),
+    ]:
+        result = dumped[episode.id]["metrics"]["task_instruction_generic"]
+        assert (result["value"], result["unit"]) == (value, unit)
+
+    html = render_html(report)
+    assert "task_instruction_generic: 1 flag" in html
+    assert "task_instruction_generic: — (" in html
