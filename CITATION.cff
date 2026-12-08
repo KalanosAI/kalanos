@@ -13,8 +13,8 @@ abstract: >-
 authors:
   - name: "Kalanos AI"
     website: "https://kalanos.ai"
-version: "0.10.4"
-date-released: "2026-12-02"
+version: "0.11.0"
+date-released: "2026-12-08"
 license: Apache-2.0
 url: "https://kalanos.ai"
 repository-code: "https://github.com/KalanosAI/kalanos"
