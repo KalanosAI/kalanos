@@ -256,6 +256,27 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
     )
 
 
+def _quantisation_step(values: pl.Series) -> float:
+    """Smallest nonzero change between consecutive finite values of a channel.
+
+    Parameters
+    ----------
+    values : pl.Series
+        A Float64 series in source order; nulls and non-finite values are skipped.
+
+    Returns
+    -------
+    float
+        The smallest positive absolute difference,
+        or `0.0` when the finite values never change.
+    """
+
+    present = values.drop_nulls()
+    steps = present.filter(present.is_finite()).diff().abs()
+    step = steps.filter(steps > 0).min()
+    return float(step) if isinstance(step, float) else 0.0
+
+
 @metric(
     level=Level.CHANNEL,
     family=Family.INTEGRITY,
@@ -264,6 +285,9 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
 )
 def spike_pct(ctx: ChannelContext) -> MetricResult:
     """Share of samples more than 6 standard deviations from a centred local window.
+
+    The window's standard deviation is floored at the channel's quantisation step,
+    the smallest nonzero change between consecutive samples in the episode.
 
     Parameters
     ----------
@@ -309,8 +333,14 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
     # negative just before the square root.
     other_variance = (other_mean_sq - other_mean**2).clip(lower_bound=0.0)
     other_std = other_variance.sqrt()
+    # A held quantised channel has a window spread near zero,
+    # so a one-count change would read as more than 6σ.
+    # The step also absorbs the round-off spread the running sums leave
+    # on an all-equal window.
+    step_floor = _quantisation_step(values)
+    spread = other_std.clip(lower_bound=step_floor)
 
-    scored = other_std.is_not_null() & (other_std > 0)
+    scored = spread.is_not_null() & (spread > 0)
     n_scored = int(scored.sum())
     if n_scored == 0:
         return not_applicable(
@@ -318,7 +348,7 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
         )
 
     deviation = (values - other_mean).abs()
-    is_spike = scored & (deviation > 6 * other_std)
+    is_spike = scored & (deviation > 6 * spread)
     positions = [i for i, flag in enumerate(is_spike.to_list()) if flag]
 
     return MetricResult(
@@ -333,6 +363,7 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
             "sample_indices": [indices[i] for i in positions],
             "window_samples": _SPIKE_WINDOW,
             "window_is_undecided": True,
+            "spread_floor": step_floor,
             **angle_evidence(period, n_unwrapped),
         },
     )

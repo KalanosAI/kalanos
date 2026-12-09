@@ -4,6 +4,12 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [Unreleased]
+
+### Changed
+
+- `spike_pct` now floors each window's spread at the channel's quantisation step, the smallest nonzero change between consecutive samples in the episode, and reports it in the evidence as `spread_floor`. A one-count encoder flicker on a still joint is no longer flagged as a spike, and a large spike inside a window that doesn't move at all is now scored, where that window was skipped. Windows that never change now count toward `n_scored`, so the percentage shifts on channels with long holds even where nothing is flagged. On `lerobot/aloha_static_coffee` (revision `b144896`) the channel-episodes graded warning or worse fall from 568 to 182.
+
 ## [0.11.0] - 2026-12-08
 
 Report schema 8.4.0.
