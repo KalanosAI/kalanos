@@ -23,7 +23,7 @@ from kalanos.analysis.adapters.csv import CsvAdapter
 from kalanos.analysis.adapters.hdf5 import Hdf5Adapter
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.lerobot.v3 import LeRobotV3Adapter
-from kalanos.analysis.adapters.mcap import McapAdapter
+from kalanos.analysis.adapters.mcap.adapter import McapAdapter
 from kalanos.analysis.execution import use_tier
 from kalanos.analysis.metrics.registry import run_stream_metrics
 from kalanos.analysis.models.domain import (

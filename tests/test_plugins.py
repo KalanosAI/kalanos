@@ -292,7 +292,7 @@ def test_a_load_failure_that_is_not_a_missing_module_is_reported_in_full(monkeyp
     ("module", "dependencies", "extra"),
     [
         ("kalanos.analysis.adapters.hdf5", ("h5py",), "hdf5"),
-        ("kalanos.analysis.adapters.mcap", ("mcap", "mcap_ros2"), "mcap"),
+        ("kalanos.analysis.adapters.mcap.adapter", ("mcap", "mcap_ros2"), "mcap"),
     ],
 )
 def test_an_optional_built_in_names_its_extra_when_its_dependency_is_absent(

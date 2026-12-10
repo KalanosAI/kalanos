@@ -3,6 +3,7 @@
 Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
 Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
+Image topics carry their frames lazily, decoded only when a camera check reads them.
 
 TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 """
@@ -23,6 +24,13 @@ import polars as pl
 from upath import UPath
 
 # Internal
+from kalanos.analysis.adapters.mcap.images import (
+    COMPRESSED_IMAGE,
+    IMAGE,
+    BagImagePayload,
+    image_encoding,
+    is_depth,
+)
 from kalanos.analysis.adapters.registry import adapter
 from kalanos.analysis.entry_points import MissingDependency
 from kalanos.analysis.inference.labels import constant_label
@@ -81,6 +89,9 @@ _BLOB_KINDS = {
     "sensor_msgs/msg/CompressedImage": Kind.IMAGE,
     "sensor_msgs/msg/PointCloud2": Kind.POINTS,
 }
+
+# A depth image is recognised by its encoding, whatever the topic is called.
+_DEPTH_TAXONOMY = "extero.depth"
 
 # Topics ROS 2 writes for itself, not data from the robot.
 # Matched on message type, since topic names can be remapped.
@@ -388,6 +399,7 @@ def _topic_stream(
     *,
     from_publish: bool = False,
     dtypes: dict[str, str] | None = None,
+    image_encoding: str | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
 
@@ -416,11 +428,15 @@ def _topic_stream(
         Whether `stamps_ns` came from `publish_time` rather than `log_time`.
     dtypes : dict[str, str] or None
         Each column's field type, from `_field_dtypes`; `None` states none.
+    image_encoding : str or None
+        An image topic's encoding, from its first message.
+        A depth encoding types the stream as depth, whatever the topic is called.
 
     Returns
     -------
     Stream
         One stream, its `kind` a blob kind when `schema_name` names one.
+        An image topic carries a `BagImagePayload`; a point cloud carries no payload.
     """
 
     timestamps = pl.Series(
@@ -453,8 +469,19 @@ def _topic_stream(
         transforms=[f"subtract log origin {origin_ns} ns", "ns->s"],
     )
 
+    taxonomy_type = _taxonomy_type(schema_name, topic, dictionary)
     blob_kind = _BLOB_KINDS.get(schema_name)
-    if blob_kind is not None:
+    if schema_name in (IMAGE, COMPRESSED_IMAGE):
+        kind, channels = Kind.IMAGE, []
+        payload = BagImagePayload(
+            path=source_path,
+            topic=topic,
+            schema_name=schema_name,
+            frame_count=len(stamps_ns),
+        )
+        if image_encoding is not None and is_depth(schema_name, image_encoding):
+            taxonomy_type = _DEPTH_TAXONOMY
+    elif blob_kind is not None:
         kind, payload, channels = blob_kind, None, []
     else:
         names = list(rows[0].keys())
@@ -463,7 +490,7 @@ def _topic_stream(
         kind = Kind.SERIES
 
     return Stream(
-        taxonomy_type=_taxonomy_type(schema_name, topic, dictionary),
+        taxonomy_type=taxonomy_type,
         kind=kind,
         timestamps=timestamps,
         payload=payload,
@@ -629,6 +656,8 @@ class McapAdapter:
                 # Each topic's string fields as its first message holds them,
                 # set to `None` once a later message differs or lacks the field.
                 strings_by_topic: dict[str, dict[str, str | None]] = {}
+                # Each image topic's encoding as its first message gives it.
+                encoding_by_topic: dict[str, str] = {}
 
                 for _, channel, message, decoded in reader.iter_decoded_messages(
                     topics=[topic for topic in readable if topic not in system],
@@ -638,7 +667,13 @@ class McapAdapter:
                     header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
                     log_time_by_topic[topic].append(message.log_time)
                     publish_time_by_topic[topic].append(message.publish_time)
-                    if readable[topic][0] not in _BLOB_KINDS:
+                    schema_name = readable[topic][0]
+                    if (
+                        schema_name in (IMAGE, COMPRESSED_IMAGE)
+                        and topic not in encoding_by_topic
+                    ):
+                        encoding_by_topic[topic] = image_encoding(schema_name, decoded)
+                    if schema_name not in _BLOB_KINDS:
                         rows_by_topic[topic].append(_flatten(decoded))
                         held = strings_by_topic.get(topic)
                         if held is None:
@@ -733,6 +768,7 @@ class McapAdapter:
                             path,
                             from_publish=from_publish,
                             dtypes=_field_dtypes(schema_name, schema_text),
+                            image_encoding=encoding_by_topic.get(topic),
                         )
                     )
 
