@@ -1,6 +1,7 @@
 """Verifies the MCAP adapter: one stream per topic on its own clock, the
 message-type-then-topic-name taxonomy lookup, the blob-payload path for an
-image topic, and that an undecodable channel is skipped rather than fatal.
+image topic, that an undecodable channel is skipped rather than fatal,
+and that topics ROS 2 writes for itself are left out.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -19,6 +20,8 @@ from upath import UPath
 from kalanos.analysis.adapters.mcap import McapAdapter, _field_dtypes
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.domain import Clock, Kind, Stream
+from kalanos.analysis.reporting.card import render_terminal
+from kalanos.api import grade
 from kalanos.testing import check_adapter
 
 # Local
@@ -29,26 +32,110 @@ from helpers import CSV_FIXTURE, MCAP_FIXTURE
 # ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
-_TWIST_MSGDEF = """geometry_msgs/Vector3 linear
-geometry_msgs/Vector3 angular
-================================================================================
-MSG: geometry_msgs/Vector3
-float64 x
-float64 y
-float64 z
-"""
+# A ROS 2 msgdef lists the main type's fields, then each nested type after a separator.
+_SEPARATOR = "=" * 80
+_TIME = [_SEPARATOR, "MSG: builtin_interfaces/Time", "int32 sec", "uint32 nanosec"]
+_HEADER = [
+    _SEPARATOR,
+    "MSG: std_msgs/Header",
+    "builtin_interfaces/Time stamp",
+    "string frame_id",
+]
 
-_STAMPED_MSGDEF = """std_msgs/Header header
-float64 value
-================================================================================
-MSG: std_msgs/Header
-builtin_interfaces/Time stamp
-string frame_id
-================================================================================
-MSG: builtin_interfaces/Time
-int32 sec
-uint32 nanosec
-"""
+_TWIST_MSGDEF = "\n".join(
+    [
+        "geometry_msgs/Vector3 linear",
+        "geometry_msgs/Vector3 angular",
+        _SEPARATOR,
+        "MSG: geometry_msgs/Vector3",
+        "float64 x",
+        "float64 y",
+        "float64 z",
+    ]
+)
+_STAMPED_MSGDEF = "\n".join(
+    ["std_msgs/Header header", "float64 value", *_HEADER, *_TIME]
+)
+
+# Trimmed to the fields under test, but each keeps a numeric stamp:
+# a message that flattened to nothing would be skipped without the filter.
+_LOG_MSGDEF = "\n".join(
+    [
+        "builtin_interfaces/Time stamp",
+        "uint8 level",
+        "string name",
+        "string msg",
+        "string file",
+        "string function",
+        "uint32 line",
+        *_TIME,
+    ]
+)
+_PARAMETER_EVENT_MSGDEF = "\n".join(
+    ["builtin_interfaces/Time stamp", "string node", *_TIME]
+)
+_CLOCK_MSGDEF = "\n".join(["builtin_interfaces/Time clock", *_TIME])
+# The full definition. It holds only text, so it builds no stream with or without
+# the filter, and the refusal reason is what shows the topic was skipped.
+_WRITE_SPLIT_EVENT_MSGDEF = "\n".join(["string closed_file", "string opened_file"])
+_JOINT_STATE_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "string[] name",
+        "float64[] position",
+        "float64[] velocity",
+        "float64[] effort",
+        *_HEADER,
+        *_TIME,
+    ]
+)
+_COMPRESSED_IMAGE_MSGDEF = "\n".join(
+    ["std_msgs/Header header", "string format", "uint8[] data", *_HEADER, *_TIME]
+)
+
+_STAMP = {"sec": 1, "nanosec": 0}
+
+_LOG = (
+    "rcl_interfaces/msg/Log",
+    _LOG_MSGDEF,
+    {
+        "stamp": _STAMP,
+        "level": 20,
+        "name": "talker",
+        "msg": "hello",
+        "file": "talker.cpp",
+        "function": "main",
+        "line": 42,
+    },
+)
+_PARAMETER_EVENT = (
+    "rcl_interfaces/msg/ParameterEvent",
+    _PARAMETER_EVENT_MSGDEF,
+    {"stamp": _STAMP, "node": "/talker"},
+)
+_CLOCK = ("rosgraph_msgs/msg/Clock", _CLOCK_MSGDEF, {"clock": _STAMP})
+_WRITE_SPLIT_EVENT = (
+    "rosbag2_interfaces/msg/WriteSplitEvent",
+    _WRITE_SPLIT_EVENT_MSGDEF,
+    {"closed_file": "bag_0.mcap", "opened_file": "bag_1.mcap"},
+)
+_JOINT_STATES = (
+    "/joint_states",
+    "sensor_msgs/msg/JointState",
+    _JOINT_STATE_MSGDEF,
+    {
+        "header": {"stamp": _STAMP, "frame_id": "base"},
+        "name": ["shoulder", "elbow"],
+        "position": [0.1, 0.2],
+        "velocity": [0.0, 0.0],
+        "effort": [0.0, 0.0],
+    },
+)
+
+_SYSTEM_ONLY_REASON = (
+    "no topic yielded a stream apart from ROS 2 system topics, "
+    "which are not graded: /events/write_split, /parameter_events, /rosout"
+)
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -67,6 +154,67 @@ def _episode_streams() -> dict[str, Stream]:
 
     [episode] = list(McapAdapter().episodes(MCAP_FIXTURE))
     return {stream.source_field: stream for stream in episode.streams}
+
+
+def _write_bag(
+    path, topics: list[tuple[str, str, str, dict]], empty: tuple[str, ...] = ()
+) -> None:
+    """Write an MCAP bag with three messages on each topic.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    topics : list of (str, str, str, dict)
+        Each topic as its name, message type, msgdef and message.
+    empty : tuple of str
+        Topics among `topics` registered as channels with no message.
+    """
+
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        for topic, schema_name, msgdef, message in topics:
+            schema = writer.register_msgdef(schema_name, msgdef)
+            if topic in empty:
+                # A channel with no message, as rosbag2 records an idle topic.
+                writer._writer.register_channel(
+                    topic=topic, message_encoding="cdr", schema_id=schema.id
+                )
+                continue
+            for i in range(3):
+                log_time = 2_000_000_000 + i * 10_000_000
+                writer.write_message(
+                    topic=topic,
+                    schema=schema,
+                    message=message,
+                    log_time=log_time,
+                    publish_time=log_time,
+                )
+        writer.finish()
+
+
+def _system_only_bag(path) -> None:
+    """Write a bag whose messages are all on ROS 2 system topics.
+
+    `/rosout`, `/parameter_events` and `/events/write_split` hold messages.
+    `/clock` is registered with no message, so `_SYSTEM_ONLY_REASON` leaves it out.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    """
+
+    _write_bag(
+        path,
+        [
+            ("/rosout", *_LOG),
+            ("/parameter_events", *_PARAMETER_EVENT),
+            ("/events/write_split", *_WRITE_SPLIT_EVENT),
+            ("/clock", *_CLOCK),
+        ],
+        empty=("/clock",),
+    )
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -404,3 +552,119 @@ def test_a_topic_with_one_message_gives_no_label(tmp_path):
     [episode] = list(McapAdapter().episodes(UPath(path)))
 
     assert episode.labels == {"/command.target": "blue"}
+
+
+@pytest.mark.parametrize(
+    ("schema_name", "topic", "system"),
+    [
+        ("rcl_interfaces/msg/Log", "/robot/log_out", _LOG),
+        ("rcl_interfaces/msg/ParameterEvent", "/my_params", _PARAMETER_EVENT),
+        ("rosgraph_msgs/msg/Clock", "/sim_time", _CLOCK),
+        ("rosgraph_msgs/Clock", "/clock", _CLOCK),
+    ],
+)
+def test_a_system_topic_builds_no_stream_whatever_its_name(
+    tmp_path, schema_name, topic, system
+):
+    """Verify a ROS 2 system topic is matched by message type, whatever its name."""
+
+    _, msgdef, message = system
+    path = tmp_path / "system.mcap"
+    _write_bag(path, [(topic, schema_name, msgdef, message), _JOINT_STATES])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/joint_states"]
+
+
+def test_system_topics_next_to_joint_states_leave_one_stream(tmp_path):
+    """Verify `/rosout`, `/parameter_events` and `/clock` leave only the data topic."""
+
+    path = tmp_path / "talker.mcap"
+    _write_bag(
+        path,
+        [
+            ("/rosout", *_LOG),
+            ("/parameter_events", *_PARAMETER_EVENT),
+            ("/clock", *_CLOCK),
+            _JOINT_STATES,
+        ],
+    )
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/joint_states"]
+    assert not [
+        key
+        for key in episode.labels
+        if key.startswith(("/rosout", "/parameter_events", "/clock"))
+    ]
+
+
+def test_a_bag_with_only_system_topics_is_refused_by_name(tmp_path):
+    """Verify the refusal names the system topics that held messages, and only those."""
+
+    path = tmp_path / "system_only.mcap"
+    _system_only_bag(path)
+
+    with pytest.raises(AdapterRefusal) as refusal:
+        list(McapAdapter().episodes(UPath(path)))
+
+    assert refusal.value.reason == _SYSTEM_ONLY_REASON
+
+
+def test_the_card_shows_why_a_system_only_bag_was_not_analysed(tmp_path):
+    """Verify the card's "Not analysed" section carries the system-topic reason."""
+
+    (tmp_path / "bag").mkdir()
+    _system_only_bag(tmp_path / "bag" / "system_only.mcap")
+
+    report = grade(tmp_path / "bag")
+    card = render_terminal(report, width=200, color=False)
+
+    assert any(
+        "system_only.mcap" in line
+        and "no schema: no topic yielded a stream apart from ROS 2 system topics"
+        in line
+        for line in card.splitlines()
+    )
+
+
+def test_a_bag_with_only_an_image_topic_is_still_read(tmp_path):
+    """Verify a bag holding one image topic still yields its image stream."""
+
+    path = tmp_path / "camera.mcap"
+    _write_bag(
+        path,
+        [
+            (
+                "/camera/image/compressed",
+                "sensor_msgs/msg/CompressedImage",
+                _COMPRESSED_IMAGE_MSGDEF,
+                {
+                    "header": {"stamp": _STAMP, "frame_id": "camera"},
+                    "format": "jpeg",
+                    "data": b"\xff\xd8",
+                },
+            )
+        ],
+    )
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.kind is Kind.IMAGE
+
+
+def test_a_bag_where_nothing_yields_a_stream_keeps_the_plain_reason(tmp_path):
+    """Verify a bag with no system topic keeps the plain refusal reason."""
+
+    path = tmp_path / "strings.mcap"
+    _write_bag(
+        path, [("/topic", "std_msgs/msg/String", "string data\n", {"data": "hi"})]
+    )
+
+    with pytest.raises(AdapterRefusal) as refusal:
+        list(McapAdapter().episodes(UPath(path)))
+
+    assert refusal.value.reason == "no topic yielded a stream"

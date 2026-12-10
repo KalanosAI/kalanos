@@ -2,6 +2,7 @@
 
 Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
+Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
 
 TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 """
@@ -80,6 +81,17 @@ _BLOB_KINDS = {
     "sensor_msgs/msg/CompressedImage": Kind.IMAGE,
     "sensor_msgs/msg/PointCloud2": Kind.POINTS,
 }
+
+# Topics ROS 2 writes for itself, not data from the robot.
+# Matched on message type, since topic names can be remapped.
+_SYSTEM_TYPES = frozenset(
+    {
+        "rcl_interfaces/Log",
+        "rcl_interfaces/ParameterEvent",
+        "rosgraph_msgs/Clock",
+        "rosbag2_interfaces/WriteSplitEvent",
+    }
+)
 
 # What a std_msgs/Header looks like once decoded. The stamp is the stream's clock,
 # not one of its channels, so a field of this shape is consumed rather than flattened.
@@ -550,7 +562,9 @@ class McapAdapter:
             raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
 
     def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
-        """Yield the file's one episode, its streams built from readable topics.
+        """Yield the file's one episode, its streams built from readable data topics.
+
+        ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
 
         Parameters
         ----------
@@ -569,7 +583,8 @@ class McapAdapter:
         ------
         AdapterRefusal
             If the file could not be read, held no channel this adapter can decode,
-            or no topic yielded a stream.
+            or no topic yielded a stream. When only system topics held messages,
+            the reason names them.
         """
 
         if sample is not None and sample <= 0:
@@ -588,6 +603,20 @@ class McapAdapter:
                 if summary.statistics is None:
                     raise AdapterRefusal(path, "no statistics section found")
 
+                system = {
+                    topic
+                    for topic, (schema_name, _) in readable.items()
+                    if _type_key(schema_name) in _SYSTEM_TYPES
+                }
+                counts = summary.statistics.channel_message_counts
+                system_with_messages = sorted(
+                    {
+                        channel.topic
+                        for channel in summary.channels.values()
+                        if channel.topic in system and counts.get(channel.id, 0) > 0
+                    }
+                )
+
                 dictionary = self._resolve_dictionary()
                 origin_ns = summary.statistics.message_start_time
 
@@ -602,7 +631,8 @@ class McapAdapter:
                 strings_by_topic: dict[str, dict[str, str | None]] = {}
 
                 for _, channel, message, decoded in reader.iter_decoded_messages(
-                    topics=list(readable), log_time_order=False
+                    topics=[topic for topic in readable if topic not in system],
+                    log_time_order=False,
                 ):
                     topic = channel.topic
                     header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
@@ -706,6 +736,12 @@ class McapAdapter:
                         )
                     )
 
+                if not streams and system_with_messages:
+                    raise AdapterRefusal(
+                        path,
+                        "no topic yielded a stream apart from ROS 2 system topics, "
+                        f"which are not graded: {', '.join(system_with_messages)}",
+                    )
                 if not streams:
                     raise AdapterRefusal(path, "no topic yielded a stream")
                 # A topic published once, such as a robot description or a log line,
