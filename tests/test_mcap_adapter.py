@@ -75,6 +75,9 @@ _PARAMETER_EVENT_MSGDEF = "\n".join(
     ["builtin_interfaces/Time stamp", "string node", *_TIME]
 )
 _CLOCK_MSGDEF = "\n".join(["builtin_interfaces/Time clock", *_TIME])
+# The full definition. It holds only text, so it builds no stream with or without
+# the filter, and the refusal reason is what shows the topic was skipped.
+_WRITE_SPLIT_EVENT_MSGDEF = "\n".join(["string closed_file", "string opened_file"])
 _JOINT_STATE_MSGDEF = "\n".join(
     [
         "std_msgs/Header header",
@@ -111,6 +114,11 @@ _PARAMETER_EVENT = (
     {"stamp": _STAMP, "node": "/talker"},
 )
 _CLOCK = ("rosgraph_msgs/msg/Clock", _CLOCK_MSGDEF, {"clock": _STAMP})
+_WRITE_SPLIT_EVENT = (
+    "rosbag2_interfaces/msg/WriteSplitEvent",
+    _WRITE_SPLIT_EVENT_MSGDEF,
+    {"closed_file": "bag_0.mcap", "opened_file": "bag_1.mcap"},
+)
 _JOINT_STATES = (
     "/joint_states",
     "sensor_msgs/msg/JointState",
@@ -126,7 +134,7 @@ _JOINT_STATES = (
 
 _SYSTEM_ONLY_REASON = (
     "no topic yielded a stream apart from ROS 2 system topics, "
-    "which are not graded: /parameter_events, /rosout"
+    "which are not graded: /events/write_split, /parameter_events, /rosout"
 )
 
 
@@ -186,8 +194,9 @@ def _write_bag(
 
 
 def _system_only_bag(path) -> None:
-    """Write a bag where only `/rosout` and `/parameter_events` hold messages.
+    """Write a bag whose messages are all on ROS 2 system topics.
 
+    `/rosout`, `/parameter_events` and `/events/write_split` hold messages.
     `/clock` is registered with no message, so `_SYSTEM_ONLY_REASON` leaves it out.
 
     Parameters
@@ -201,6 +210,7 @@ def _system_only_bag(path) -> None:
         [
             ("/rosout", *_LOG),
             ("/parameter_events", *_PARAMETER_EVENT),
+            ("/events/write_split", *_WRITE_SPLIT_EVENT),
             ("/clock", *_CLOCK),
         ],
         empty=("/clock",),

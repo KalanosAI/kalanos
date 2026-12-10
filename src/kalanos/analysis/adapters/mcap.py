@@ -2,7 +2,7 @@
 
 Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
-Topics ROS 2 writes for itself (logs, parameter events, simulated clock) are left out.
+Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
 
 TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 """
@@ -85,7 +85,12 @@ _BLOB_KINDS = {
 # Topics ROS 2 writes for itself, not data from the robot.
 # Matched on message type, since topic names can be remapped.
 _SYSTEM_TYPES = frozenset(
-    {"rcl_interfaces/Log", "rcl_interfaces/ParameterEvent", "rosgraph_msgs/Clock"}
+    {
+        "rcl_interfaces/Log",
+        "rcl_interfaces/ParameterEvent",
+        "rosgraph_msgs/Clock",
+        "rosbag2_interfaces/WriteSplitEvent",
+    }
 )
 
 # What a std_msgs/Header looks like once decoded. The stamp is the stream's clock,
@@ -559,7 +564,7 @@ class McapAdapter:
     def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
         """Yield the file's one episode, its streams built from readable data topics.
 
-        ROS 2 system topics (logs, parameter events, simulated clock) are not decoded.
+        ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
 
         Parameters
         ----------
