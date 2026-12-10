@@ -4,6 +4,12 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [Unreleased]
+
+### Fixed
+
+- An MCAP bag's ROS 2 log, parameter-event and clock topics are no longer graded as data, so their fields no longer raise `repeated values` findings. They are matched by message type (`rcl_interfaces/msg/Log`, `rcl_interfaces/msg/ParameterEvent`, `rosgraph_msgs/msg/Clock`), whatever the topic is named. A bag where only those topics held messages is now refused, and the card's Not analysed section shows `no topic yielded a stream apart from ROS 2 system topics, which are not graded: <topics>`, naming the ones that held messages. rosbag2's `talker.mcap` test bag got `repeated values` findings on `/rosout/level`, `/rosout/line` and `/rosout/stamp.sec`, and is now refused with `... which are not graded: /rosout`.
+
 ## [0.11.0] - 2026-12-08
 
 Report schema 8.4.0.
