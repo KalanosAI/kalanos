@@ -66,6 +66,35 @@ NO_TIMESERIES_FIXTURE = FIXTURES_DIR / "video_meta.json"
 
 _CHANNEL_SOURCE_PATH = UPath("test_integrity.csv")
 
+# ROS 2 msgdefs for the two image types, each followed by its nested types.
+_ROS2_SEPARATOR = "=" * 80
+_ROS2_HEADER = [
+    "std_msgs/Header header",
+    _ROS2_SEPARATOR,
+    "MSG: std_msgs/Header",
+    "builtin_interfaces/Time stamp",
+    "string frame_id",
+    _ROS2_SEPARATOR,
+    "MSG: builtin_interfaces/Time",
+    "int32 sec",
+    "uint32 nanosec",
+]
+IMAGE_MSGDEF = "\n".join(
+    [
+        _ROS2_HEADER[0],
+        "uint32 height",
+        "uint32 width",
+        "string encoding",
+        "uint8 is_bigendian",
+        "uint32 step",
+        "uint8[] data",
+        *_ROS2_HEADER[1:],
+    ]
+)
+COMPRESSED_IMAGE_MSGDEF = "\n".join(
+    [_ROS2_HEADER[0], "string format", "uint8[] data", *_ROS2_HEADER[1:]]
+)
+
 # The two parquet files `with_unreadable_v3_parquets` breaks, relative to the root.
 UNREADABLE_V3_PARQUETS = (
     "meta/episodes/chunk-000/file-000.parquet",
@@ -790,3 +819,80 @@ def lerobot_stats(frame: pl.DataFrame, keys: Sequence[str]) -> dict[str, dict]:
             "count": [frame.height],
         }
     return stats
+
+
+def write_image_bag(
+    path: Path,
+    schema_name: str,
+    messages: Sequence[dict],
+    topic: str = "/camera/color/image_raw",
+) -> None:
+    """Write an MCAP bag with one image topic, its messages 1/30 s apart.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    schema_name : str
+        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`.
+    messages : Sequence[dict]
+        Each message's fields other than `header`.
+    topic : str
+        The image topic's name.
+    """
+
+    from mcap_ros2.writer import Writer
+
+    msgdef = (
+        IMAGE_MSGDEF
+        if schema_name == "sensor_msgs/msg/Image"
+        else COMPRESSED_IMAGE_MSGDEF
+    )
+    with path.open("wb") as handle:
+        writer = Writer(handle)
+        schema = writer.register_msgdef(schema_name, msgdef)
+        for i, fields in enumerate(messages):
+            ns = 1_000_000_000 + i * (1_000_000_000 // 30)
+            stamp = {"sec": ns // 1_000_000_000, "nanosec": ns % 1_000_000_000}
+            writer.write_message(
+                topic=topic,
+                schema=schema,
+                message={"header": {"stamp": stamp, "frame_id": "camera"}, **fields},
+                log_time=ns,
+                publish_time=ns,
+                sequence=i,
+            )
+        writer.finish()
+
+
+def raw_image(pixels: "np.ndarray", encoding: str, padding: int = 0) -> dict:
+    """Lay out `pixels` as the fields of a `sensor_msgs/msg/Image`.
+
+    Parameters
+    ----------
+    pixels : numpy.ndarray
+        `(height, width, channels)` uint8, already in `encoding`'s channel order.
+    encoding : str
+        The message's `encoding`.
+    padding : int
+        Bytes of `0xAB` appended to each row, so `step` exceeds the row width.
+
+    Returns
+    -------
+    dict
+        `height`, `width`, `encoding`, `is_bigendian`, `step` and `data`.
+    """
+
+    import numpy
+
+    height, width, channels = pixels.shape
+    pad = numpy.full((height, padding), 0xAB, dtype=numpy.uint8)
+    rows = numpy.hstack([pixels.reshape(height, width * channels), pad])
+    return {
+        "height": height,
+        "width": width,
+        "encoding": encoding,
+        "is_bigendian": 0,
+        "step": width * channels + padding,
+        "data": rows.tobytes(),
+    }

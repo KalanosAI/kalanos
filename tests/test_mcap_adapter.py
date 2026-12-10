@@ -1,6 +1,7 @@
 """Verifies the MCAP adapter: one stream per topic on its own clock, the
-message-type-then-topic-name taxonomy lookup, the blob-payload path for an
-image topic, that an undecodable channel is skipped rather than fatal,
+message-type-then-topic-name taxonomy lookup, the lazy frame payload of an
+image topic and its depth typing, that frames decode only for a camera check,
+that an undecodable channel is skipped rather than fatal,
 and that topics ROS 2 writes for itself are left out.
 """
 
@@ -9,23 +10,41 @@ and that topics ROS 2 writes for itself are left out.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # External
+import cv2
+import numpy
 import pytest
 from mcap.reader import SeekingReader, make_reader
 from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
+from mcap_ros2.decoder import DecoderFactory
 from mcap_ros2.writer import Writer as Ros2Writer
+from typer.testing import CliRunner
 from upath import UPath
 
 # Internal
-from kalanos.analysis.adapters.mcap import McapAdapter, _field_dtypes
+from kalanos.analysis.adapters.mcap import images as mcap_images
+from kalanos.analysis.adapters.mcap.adapter import McapAdapter, _field_dtypes
+from kalanos.analysis.adapters.video import SampledFrames
+from kalanos.analysis.metrics.vision import is_camera_footage
 from kalanos.analysis.models.adapters import AdapterRefusal
+from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.domain import Clock, Kind, Stream
+from kalanos.analysis.models.metrics import MetricStatus
+from kalanos.analysis.models.provenance import ExecutionTier
+from kalanos.analysis.models.report import Report
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.api import grade
+from kalanos.cli import app
 from kalanos.testing import check_adapter
 
 # Local
-from helpers import CSV_FIXTURE, MCAP_FIXTURE
+from helpers import (
+    COMPRESSED_IMAGE_MSGDEF,
+    CSV_FIXTURE,
+    MCAP_FIXTURE,
+    raw_image,
+    write_image_bag,
+)
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -88,9 +107,6 @@ _JOINT_STATE_MSGDEF = "\n".join(
         *_HEADER,
         *_TIME,
     ]
-)
-_COMPRESSED_IMAGE_MSGDEF = "\n".join(
-    ["std_msgs/Header header", "string format", "uint8[] data", *_HEADER, *_TIME]
 )
 
 _STAMP = {"sec": 1, "nanosec": 0}
@@ -330,8 +346,8 @@ def test_a_partially_stamped_topic_falls_back_to_the_log_clock_entirely(tmp_path
     assert stream.timestamps.to_list() == pytest.approx([0.0, 0.01, 0.02])
 
 
-def test_an_image_topic_carries_timestamps_and_no_payload():
-    """Verify the image topic is a real Stream with timestamps but no channels.
+def test_an_image_topic_carries_a_lazy_frame_payload():
+    """Verify the image topic is a Stream with timestamps, frames and no channels.
 
     Its taxonomy type is `unmapped.*`, since no message-type or topic-name
     alias claims it — proving the fallback lands it in the report rather
@@ -339,12 +355,21 @@ def test_an_image_topic_carries_timestamps_and_no_payload():
     """
 
     stream = _episode_streams()["/camera/wrist/image_raw"]
+    with MCAP_FIXTURE.open("rb") as handle:
+        schema, channel, message = next(
+            make_reader(handle).iter_messages(topics=["/camera/wrist/image_raw"])
+        )
+        decode = DecoderFactory().decoder_for(channel.message_encoding, schema)
+        assert decode is not None
+        first = decode(message.data)
 
     assert stream.kind is Kind.IMAGE
-    assert stream.payload is None
+    assert isinstance(stream.payload, SampledFrames)
+    assert len(stream.payload) == 2
     assert stream.channels == []
     assert len(stream.timestamps) == 2
     assert stream.taxonomy_type.startswith("unmapped.")
+    assert stream.payload.rgb_frame(0).shape == (first.height, first.width, 3)
 
 
 def test_a_joint_state_topic_keeps_velocity_and_effort():
@@ -640,7 +665,7 @@ def test_a_bag_with_only_an_image_topic_is_still_read(tmp_path):
             (
                 "/camera/image/compressed",
                 "sensor_msgs/msg/CompressedImage",
-                _COMPRESSED_IMAGE_MSGDEF,
+                COMPRESSED_IMAGE_MSGDEF,
                 {
                     "header": {"stamp": _STAMP, "frame_id": "camera"},
                     "format": "jpeg",
@@ -668,3 +693,199 @@ def test_a_bag_where_nothing_yields_a_stream_keeps_the_plain_reason(tmp_path):
         list(McapAdapter().episodes(UPath(path)))
 
     assert refusal.value.reason == "no topic yielded a stream"
+
+
+@pytest.mark.parametrize(
+    ("schema_name", "fields"),
+    [
+        (
+            "sensor_msgs/msg/Image",
+            raw_image(numpy.zeros((4, 4, 2), dtype=numpy.uint8), "16UC1"),
+        ),
+        (
+            "sensor_msgs/msg/Image",
+            raw_image(numpy.zeros((4, 4, 4), dtype=numpy.uint8), "32FC1"),
+        ),
+        (
+            "sensor_msgs/msg/CompressedImage",
+            {"format": "16UC1; compressedDepth png", "data": b"\x89PNG"},
+        ),
+    ],
+)
+def test_a_depth_topic_is_not_camera_footage(tmp_path, schema_name, fields):
+    """Verify a depth encoding types the topic as depth, whatever its name says."""
+
+    path = tmp_path / "depth.mcap"
+    write_image_bag(path, schema_name, [fields] * 3, topic="/camera/color/image_raw")
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.taxonomy_type == "extero.depth"
+    assert not is_camera_footage(stream.kind.value, stream.taxonomy_type)
+
+
+def test_the_metadata_tier_decodes_no_image(tmp_path, monkeypatch):
+    """Verify the metadata tier decodes no frame, and the default tier does."""
+
+    decoded = []
+    decode_rgb = mcap_images.decode_rgb
+
+    def counting(schema_name, message):
+        decoded.append(schema_name)
+        return decode_rgb(schema_name, message)
+
+    monkeypatch.setattr(mcap_images, "decode_rgb", counting)
+    (tmp_path / "bag").mkdir()
+    jpeg = cv2.imencode(".jpg", numpy.full((32, 32, 3), 128, dtype=numpy.uint8))[1]
+    write_image_bag(
+        tmp_path / "bag" / "camera.mcap",
+        "sensor_msgs/msg/CompressedImage",
+        [{"format": "jpeg", "data": jpeg.tobytes()}] * 10,
+    )
+
+    grade(tmp_path / "bag", tier=ExecutionTier.METADATA)
+    assert decoded == []
+
+    grade(tmp_path / "bag")
+    assert decoded
+
+
+def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
+    """Verify a bag whose camera freezes at frame 100 grades every frame and passes.
+
+    Each frame is a colour gradient with a moving disc, so a working decoder reads clean
+    footage; a broken one would read garbage, which the corrupt-frame check flags.
+    """
+
+    n_frames, step_ns, start_ns = 300, 1_000_000_000 // 30, 1_700_000_000 * 10**9
+    rows, columns = numpy.mgrid[0:96, 0:96]
+    positions = numpy.cumsum(
+        numpy.random.default_rng(0).normal(0, 0.01, (n_frames, 3)), axis=0
+    )
+    frames = []
+    for i in range(n_frames):
+        frame = numpy.dstack(
+            [(columns * 2 + i) % 256, (rows * 2) % 256, numpy.full_like(rows, 128)]
+        ).astype(numpy.uint8)
+        cv2.circle(frame, (10 + i % 70, 48), 8, (255, 255, 255), -1)
+        frames.append(frame)
+    frames[100:] = [frames[100]] * (n_frames - 100)
+
+    (tmp_path / "bag").mkdir()
+    with (tmp_path / "bag" / "frozen_camera.mcap").open("wb") as handle:
+        writer = Ros2Writer(handle)
+        joints = writer.register_msgdef(
+            "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF
+        )
+        images = writer.register_msgdef(
+            "sensor_msgs/msg/CompressedImage", COMPRESSED_IMAGE_MSGDEF
+        )
+        for i in range(n_frames):
+            ns = start_ns + i * step_ns
+            header = {
+                "stamp": {"sec": ns // 10**9, "nanosec": ns % 10**9},
+                "frame_id": "base",
+            }
+            writer.write_message(
+                "/joint_states",
+                joints,
+                {
+                    "header": header,
+                    "name": ["a", "b", "c"],
+                    "position": positions[i].tolist(),
+                    "velocity": [],
+                    "effort": [],
+                },
+                log_time=ns,
+                publish_time=ns,
+                sequence=i,
+            )
+            writer.write_message(
+                "/camera/wrist/image_raw/compressed",
+                images,
+                {
+                    "header": header,
+                    "format": "jpeg",
+                    "data": cv2.imencode(".jpg", frames[i])[1].tobytes(),
+                },
+                log_time=ns,
+                publish_time=ns,
+                sequence=i,
+            )
+        writer.finish()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "grade",
+            str(tmp_path / "bag"),
+            "--profile",
+            "vision-imitation-v1",
+            "--tier",
+            "full",
+            "--report",
+            str(tmp_path / "r.json"),
+            "--no-color",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    report = Report.model_validate_json((tmp_path / "r.json").read_text())
+    [episode] = report.episodes
+    assert episode.coverage is not None and episode.eligibility is not None
+    camera = next(s for s in episode.streams if s.kind == "image")
+    evidence = camera.metrics["exposure_shift_pct"].evidence
+    [video_quality] = [
+        row for row in episode.coverage.capabilities if row.key == "video_quality"
+    ]
+
+    assert evidence["n_sampled"] == evidence["n_frames"] == n_frames
+    assert video_quality.computed == 1
+    assert episode.eligibility.status == "pass"
+
+
+def test_a_bag_that_fails_before_any_frame_is_not_applicable(tmp_path):
+    """Verify a topic no frame of which decodes skips the pixel checks, naming why."""
+
+    (tmp_path / "bag").mkdir()
+    bayer = raw_image(numpy.zeros((6, 8, 1), dtype=numpy.uint8), "bayer_rggb8")
+    write_image_bag(
+        tmp_path / "bag" / "camera.mcap", "sensor_msgs/msg/Image", [bayer] * 3
+    )
+
+    [episode] = grade(tmp_path / "bag").episodes
+    [camera] = episode.streams
+    sharpness = camera.metrics["sharpness_score"]
+
+    assert sharpness.status == MetricStatus.NOT_APPLICABLE
+    assert "bayer_rggb8" in sharpness.evidence["reason"]
+
+
+def test_a_bag_that_fails_after_frames_is_unavailable(tmp_path):
+    """Verify a frame that breaks after others decoded leaves the checks unavailable."""
+
+    rows, columns = numpy.mgrid[0:48, 0:64]
+    messages = [
+        {
+            "format": "jpeg",
+            "data": cv2.imencode(
+                ".jpg",
+                numpy.dstack(
+                    [(columns * 2 + i) % 256, rows * 2, numpy.full_like(rows, 128)]
+                ).astype(numpy.uint8),
+            )[1].tobytes(),
+        }
+        for i in range(30)
+    ]
+    messages.append({"format": "jpeg", "data": b"\xff\xd8\xff" + bytes(16)})
+    (tmp_path / "bag").mkdir()
+    write_image_bag(
+        tmp_path / "bag" / "camera.mcap", "sensor_msgs/msg/CompressedImage", messages
+    )
+
+    [episode] = grade(tmp_path / "bag", tier=ExecutionTier.FULL).episodes
+    [camera] = episode.streams
+    exposure = camera.metrics["exposure_shift_pct"]
+
+    assert exposure.availability == Availability.UNAVAILABLE
+    assert "frame 30" in exposure.evidence["reason"]

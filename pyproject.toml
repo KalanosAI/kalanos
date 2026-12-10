@@ -81,7 +81,7 @@ json = "kalanos.analysis.adapters.json:JsonAdapter"
 jsonl = "kalanos.analysis.adapters.jsonl:JsonlAdapter"
 lerobot_v2 = "kalanos.analysis.adapters.lerobot.v2:LeRobotV2Adapter"
 lerobot_v3 = "kalanos.analysis.adapters.lerobot.v3:LeRobotV3Adapter"
-mcap = "kalanos.analysis.adapters.mcap:McapAdapter"
+mcap = "kalanos.analysis.adapters.mcap.adapter:McapAdapter"
 
 # Metric and reporter entry points name a module, not a callable:
 # importing it runs the decorations inside, which is what registers them.

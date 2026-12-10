@@ -6,6 +6,10 @@ Before 1.0, a minor version can break the report schema or the CLI.
 
 ## [Unreleased]
 
+### Added
+
+- MCAP bags now decode camera frames for the camera checks when `kalanos[video]` is installed: `sensor_msgs/msg/CompressedImage` topics as JPEG or PNG, told apart by the image bytes whatever `format` says, and `sensor_msgs/msg/Image` topics in `rgb8`, `bgr8` and `mono8`. Frames are decoded only when a camera check reads them, so `--tier metadata` decodes none. Depth topics (`16UC1`, `32FC1`, `compressedDepth`) are recognised by their encoding and left out of the camera checks. Before, every pixel check on a bag was `not_applicable` with `the stream carries no frames`, so a camera bag graded under `vision-imitation-v1` ended `unknown`. Now `--profile vision-imitation-v1 --tier full` computes `video_quality` on it. A topic in another encoding keeps its pixel checks `not_applicable`, with a reason naming the encoding.
+
 ### Changed
 
 - `spike_pct` now floors each window's spread at the channel's quantisation step, the smallest nonzero change between consecutive samples in the episode, and reports it in the evidence as `spread_floor`. A one-count encoder flicker on a still joint is no longer flagged as a spike, and a large spike inside a window that doesn't move at all is now scored, where that window was skipped. Windows that never change now count toward `n_scored`, so the percentage shifts on channels with long holds even where nothing is flagged. On `lerobot/aloha_static_coffee` (revision `b144896`) the channel-episodes graded warning or worse fall from 568 to 182.

@@ -120,5 +120,6 @@ MCAP_TINY = McapTinySpec(
     image=McapTopic(
         topic="/camera/wrist/image_raw", msgdef=_IMAGE_MSGDEF, count=2, rate_hz=2.0
     ),
-    image_size=(2, 2),
+    # The blur score's Laplacian needs at least 3 pixels on a side.
+    image_size=(8, 8),
 )
