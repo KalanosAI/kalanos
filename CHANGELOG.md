@@ -6,8 +6,15 @@ Before 1.0, a minor version can break the report schema or the CLI.
 
 ## [Unreleased]
 
+### Changed
+
+- `spike_pct` now floors each window's spread at the channel's quantisation step, the smallest nonzero change between consecutive samples in the episode, and reports it in the evidence as `spread_floor`. A one-count encoder flicker on a still joint is no longer flagged as a spike, and a large spike inside a window that doesn't move at all is now scored, where that window was skipped. Windows that never change now count toward `n_scored`, so the percentage shifts on channels with long holds even where nothing is flagged. On `lerobot/aloha_static_coffee` (revision `b144896`) the channel-episodes graded warning or worse fall from 568 to 182.
+
 ### Fixed
 
+- An HDF5 recording that keeps its streams in sibling groups such as `action` and `state` was graded as one episode per group, and a group holding only scalars or strings, such as `additional_info/frequency`, was graded as an extra unknown episode that left the inventory incomplete. A file with `action/joint_position`, `state/joint_position` and a scalar `additional_info/frequency` graded as 3 episodes, 1 eligible and 2 unknown, and now grades as 1 episode with the id `root` and a complete inventory, its same-name datasets named by their path, as in `action/joint_position` and `state/joint_position`. Groups named `action`, `actions`, `state`, `states`, `obs`, `observation` or `observations`, in any case, are never episodes, and a group holding one of them beside fewer than two other episode groups is read as one recording.
+- Groups holding only scalars or strings never count as episodes, so adding one leaves the episode count unchanged.
+- Episode groups that hold their datasets only in subgroups, as in `data/ep0/action`, are now one episode each, where the first was split into one episode per subgroup and the others were not read.
 - An MCAP bag's ROS 2 log, parameter-event and clock topics are no longer graded as data, so their fields no longer raise `repeated values` findings. They are matched by message type (`rcl_interfaces/msg/Log`, `rcl_interfaces/msg/ParameterEvent`, `rosgraph_msgs/msg/Clock`), whatever the topic is named. A bag where only those topics held messages is now refused, and the card's Not analysed section shows `no topic yielded a stream apart from ROS 2 system topics, which are not graded: <topics>`, naming the ones that held messages. rosbag2's `talker.mcap` test bag got `repeated values` findings on `/rosout/level`, `/rosout/line` and `/rosout/stamp.sec`, and is now refused with `... which are not graded: /rosout`.
 
 ## [0.11.0] - 2026-12-08
