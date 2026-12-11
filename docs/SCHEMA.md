@@ -1,8 +1,16 @@
 # Report schema
 
-This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions and the 8.4.0 additions below.
+This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions, the 8.4.0 additions and the 8.5.0 additions below.
 
 Report loading rejects duplicate episode IDs and reconciles each status count against episode decisions, adding identified failures and unresolved inventory to unknown. A published eligible share must match those counts; an omitted share remains readable. Diagnostic window counts also reconcile with the recorded window statuses and explicit unexamined-budget unknowns. Valid report shapes are unchanged; contradictory summaries are rejected rather than silently repaired.
+
+## Added in 8.5.0
+
+| Field | Type | What it is |
+|---|---|---|
+| `DatasetWarning.code` | `"camera_not_checked"` | Takes a new value: a graded pixel check (`sharpness_score`, `exposure_shift_pct`, `corrupt_frame_pct` or `frozen_frame_pct`) was not applicable or unavailable on a camera. One warning per camera and reason. The message names the camera, the checks, how many of the graded episodes it affects and the metric's reason, as in `observation.images.up: not checked for freezes, in 2 of 2 episodes: no action stream to tell a frozen camera from an idle robot`. Feeds no score. |
+
+An 8.4.0 report loads unchanged: it holds no `camera_not_checked` warning.
 
 ## Added in 8.4.0
 

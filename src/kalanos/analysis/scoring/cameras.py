@@ -127,6 +127,15 @@ _TOO_FEW_FOOTAGE = (
     "with the same number of frames"
 )
 
+# The graded pixel checks whose absence the report names per camera.
+UNCHECKED_CAMERA_METRICS = (
+    "sharpness_score",
+    "exposure_shift_pct",
+    "corrupt_frame_pct",
+    "frozen_frame_pct",
+)
+_NOT_RUN = (Availability.NOT_APPLICABLE, Availability.UNAVAILABLE)
+
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
@@ -462,6 +471,39 @@ def camera_samples(episode: GradedEpisode) -> list[CameraSample]:
         if key not in samples:
             samples[key] = _sample(episode.id, stream)
     return list(samples.values())
+
+
+def unchecked_cameras(episode: GradedEpisode) -> list[tuple[str, str, str]]:
+    """The graded pixel checks that did not run on each camera of one episode.
+
+    Parameters
+    ----------
+    episode : GradedEpisode
+        A graded episode.
+
+    Returns
+    -------
+    list[tuple[str, str, str]]
+        One `(camera, metric, reason)` per camera stream and per metric of
+        `UNCHECKED_CAMERA_METRICS` it holds as not applicable or unavailable,
+        in stream order, then metric order. `reason` is the metric's own,
+        else `"no reason recorded"`. A metric the stream does not hold is skipped,
+        since the policy scope may not have run it.
+    """
+
+    unchecked: list[tuple[str, str, str]] = []
+    for stream in episode.streams:
+        if not is_camera_footage(stream.kind or "", stream.taxonomy_type):
+            continue
+        for name in UNCHECKED_CAMERA_METRICS:
+            result = stream.metrics.get(name)
+            if result is None or state_of(result) not in _NOT_RUN:
+                continue
+            reason = result.evidence.get("reason")
+            if not isinstance(reason, str) or not reason:
+                reason = "no reason recorded"
+            unchecked.append((camera_key(stream), name, reason))
+    return unchecked
 
 
 def group_identical_footage(

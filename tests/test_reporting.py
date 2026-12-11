@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import shutil
+from pathlib import Path
 
 # External
 import polars as pl
@@ -27,6 +28,7 @@ from kalanos.analysis.adapters.video import (
     VideoPayload,
 )
 from kalanos.analysis.metrics.results import not_applicable
+from kalanos.analysis.models.binding import RequirementsSection
 from kalanos.analysis.models.discovery import SkippedSource, SkipReason
 from kalanos.analysis.models.domain import (
     Attribution,
@@ -70,6 +72,7 @@ from kalanos.analysis.reporting import assemble
 from kalanos.analysis.reporting.assemble import (
     _CORRUPT_RUNS_SHOWN,
     ReportBuilder,
+    _camera_not_checked_warnings,
     _camera_swap_warnings,
     _corrupt_footage_warning,
     _episode_runs,
@@ -78,6 +81,7 @@ from kalanos.analysis.reporting.assemble import (
     assemble_report,
     grade_episode,
     grade_stream,
+    summarize,
 )
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.analysis.reporting.families import FAMILY_LABELS, family_scores
@@ -2066,6 +2070,59 @@ def test_viewpoint_change_warning_caps_the_runs_it_lists():
     )
 
     assert ", and 3 more runs against 99" in warning.message
+
+
+def test_camera_not_checked_warnings_group_checks_by_reason():
+    """One warning per camera and reason,
+    listing its checks in a fixed order and counting episodes once."""
+
+    graded, _ = grade_episode(
+        Episode(id="episode_0", streams=[scene_frames(30)]),
+        adapter="test",
+        adapter_confidence=1.0,
+        policy=load_default_policy(),
+        dictionary=load_default_dictionary(),
+    )
+    base = summarize(graded, RequirementsSection())
+    frozen = ("cam", "frozen_frame_pct", "no action stream to tell")
+    summaries = [
+        base.model_copy(update={"id": "episode_0", "unchecked_cameras": (frozen,)}),
+        base.model_copy(
+            update={
+                "id": "episode_1",
+                "unchecked_cameras": (frozen, ("cam2", *frozen[1:])),
+            }
+        ),
+        base.model_copy(
+            update={
+                "id": "episode_2",
+                "unchecked_cameras": (
+                    ("cam", "exposure_shift_pct", "R"),
+                    ("cam", "sharpness_score", "R"),
+                ),
+            }
+        ),
+    ]
+
+    warnings = _camera_not_checked_warnings(summaries, 3)
+
+    assert [w.code for w in warnings] == ["camera_not_checked"] * 3
+    assert [w.message for w in warnings] == [
+        "cam: not checked for freezes, in 2 of 3 episodes: no action stream to tell",
+        "cam2: not checked for freezes, in 1 of 3 episodes: no action stream to tell",
+        "cam: not checked for sharpness, brightness changes, in 1 of 3 episodes: R",
+    ]
+
+
+def test_the_html_shows_the_camera_not_checked_warning():
+    """The LeRobot fixture without actions shows its unchecked camera in the HTML."""
+
+    report = grade(LEROBOT_FIXTURE, bundle=Path("vision-imitation-v1"))
+    [warning] = [w for w in report.dataset_warnings if w.code == "camera_not_checked"]
+
+    html = render_html(report)
+
+    assert f'<p data-warning="camera_not_checked">{warning.message}</p>' in html
 
 
 def test_corrupt_footage_warning_lists_blocked_episodes(tmp_path):
