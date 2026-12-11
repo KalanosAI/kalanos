@@ -24,7 +24,8 @@ from upath import UPath
 # Internal
 from kalanos.analysis.adapters.mcap import images as mcap_images
 from kalanos.analysis.adapters.mcap.adapter import McapAdapter, _field_dtypes
-from kalanos.analysis.adapters.video import SampledFrames
+from kalanos.analysis.adapters.video import DecodeFailed, SampledFrames
+from kalanos.analysis.metrics import vision
 from kalanos.analysis.metrics.vision import is_camera_footage
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.coverage import Availability
@@ -41,6 +42,7 @@ from kalanos.testing import check_adapter
 from helpers import (
     COMPRESSED_IMAGE_MSGDEF,
     CSV_FIXTURE,
+    IMAGE_MSGDEF,
     MCAP_FIXTURE,
     raw_image,
     write_image_bag,
@@ -110,6 +112,12 @@ _JOINT_STATE_MSGDEF = "\n".join(
 )
 
 _STAMP = {"sec": 1, "nanosec": 0}
+
+_WRIST = "/camera/wrist/image_raw/compressed"
+_COMPRESSED = "sensor_msgs/msg/CompressedImage"
+
+# A JPEG start-of-image marker with nothing decodable after it.
+_CORRUPT_JPEG = {"format": "jpeg", "data": b"\xff\xd8\xff" + bytes(64)}
 
 _LOG = (
     "rcl_interfaces/msg/Log",
@@ -231,6 +239,211 @@ def _system_only_bag(path) -> None:
         ],
         empty=("/clock",),
     )
+
+
+def _moving_frames(n_frames: int) -> list[numpy.ndarray]:
+    """Draw a colour gradient with a disc moving across it, one frame per index.
+
+    Parameters
+    ----------
+    n_frames : int
+        How many frames to draw.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        Each frame as `(96, 96, 3)` uint8.
+    """
+
+    rows, columns = numpy.mgrid[0:96, 0:96]
+    frames = []
+    for i in range(n_frames):
+        frame = numpy.dstack(
+            [(columns * 2 + i) % 256, (rows * 2) % 256, numpy.full_like(rows, 128)]
+        ).astype(numpy.uint8)
+        cv2.circle(frame, (10 + i % 70, 48), 8, (255, 255, 255), -1)
+        frames.append(frame)
+    return frames
+
+
+def _jpeg(frame: numpy.ndarray) -> dict:
+    """Lay out one frame as the fields of a JPEG `sensor_msgs/msg/CompressedImage`.
+
+    Parameters
+    ----------
+    frame : numpy.ndarray
+        `(height, width, 3)` uint8.
+
+    Returns
+    -------
+    dict
+        `format` and `data`.
+    """
+
+    return {"format": "jpeg", "data": cv2.imencode(".jpg", frame)[1].tobytes()}
+
+
+def _corrupt_jpegs(n_frames: int, corrupt_at: int) -> list[dict]:
+    """Lay out `_moving_frames` as JPEG messages with one frame that cannot decode.
+
+    Parameters
+    ----------
+    n_frames : int
+        How many messages to lay out.
+    corrupt_at : int
+        The frame replaced by `_CORRUPT_JPEG`.
+
+    Returns
+    -------
+    list of dict
+        Each message's `format` and `data`.
+    """
+
+    camera = [_jpeg(frame) for frame in _moving_frames(n_frames)]
+    camera[corrupt_at] = _CORRUPT_JPEG
+    return camera
+
+
+def _write_camera_bag(
+    folder,
+    camera: list[dict],
+    schema_name: str = _COMPRESSED,
+    topic: str = _WRIST,
+    name: str = "camera.mcap",
+) -> None:
+    """Write a bag with joint states and one camera topic, both at 30 Hz.
+
+    The vision profile grades a camera only next to a joint-state stream.
+    The bag goes in `folder / "bag"`, which `_grade_bag(folder)` grades.
+
+    Parameters
+    ----------
+    folder : Path
+        The folder to create the `bag` folder in.
+    camera : list of dict
+        Each camera message's fields other than `header`, one per joint-state message.
+    schema_name : str
+        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`.
+    topic : str
+        The camera topic's name.
+    name : str
+        The bag's file name.
+    """
+
+    (folder / "bag").mkdir(parents=True)
+    step_ns, start_ns = 1_000_000_000 // 30, 1_700_000_000 * 10**9
+    positions = numpy.cumsum(
+        numpy.random.default_rng(0).normal(0, 0.01, (len(camera), 3)), axis=0
+    )
+    with (folder / "bag" / name).open("wb") as handle:
+        writer = Ros2Writer(handle)
+        joints = writer.register_msgdef(
+            "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF
+        )
+        images = writer.register_msgdef(
+            schema_name,
+            COMPRESSED_IMAGE_MSGDEF if schema_name == _COMPRESSED else IMAGE_MSGDEF,
+        )
+        for i, fields in enumerate(camera):
+            ns = start_ns + i * step_ns
+            header = {
+                "stamp": {"sec": ns // 10**9, "nanosec": ns % 10**9},
+                "frame_id": "base",
+            }
+            writer.write_message(
+                "/joint_states",
+                joints,
+                {
+                    "header": header,
+                    "name": ["a", "b", "c"],
+                    "position": positions[i].tolist(),
+                    "velocity": [],
+                    "effort": [],
+                },
+                log_time=ns,
+                publish_time=ns,
+                sequence=i,
+            )
+            writer.write_message(
+                topic,
+                images,
+                {"header": header, **fields},
+                log_time=ns,
+                publish_time=ns,
+                sequence=i,
+            )
+        writer.finish()
+
+
+def _grade_bag(tmp_path, tier: str = "full", exit_code: int | None = None) -> Report:
+    """Grade `tmp_path / "bag"` through the CLI under the vision profile.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        The folder holding the `bag` folder; the report is written next to it.
+    tier : str
+        The execution tier to grade under.
+    exit_code : int or None
+        The exit code the grade must end with; `None` accepts 0 or 1.
+
+    Returns
+    -------
+    Report
+        The report the CLI wrote.
+    """
+
+    vision.clear_cache()
+    report_path = tmp_path / "r.json"
+    result = CliRunner().invoke(
+        app,
+        [
+            "grade",
+            str(tmp_path / "bag"),
+            "--profile",
+            "vision-imitation-v1",
+            "--tier",
+            tier,
+            "--report",
+            str(report_path),
+            "--no-color",
+        ],
+    )
+    expected = (0, 1) if exit_code is None else (exit_code,)
+    assert result.exit_code in expected, result.output
+    return Report.model_validate_json(report_path.read_text())
+
+
+def _readable_findings(report: Report) -> list:
+    """Return the report's `frames_readable` findings."""
+
+    return [f for f in report.findings if f.metric_id == "vision.frames_readable"]
+
+
+def _assert_blocked_by_frame(report: Report, frame: int, topic: str = _WRIST) -> None:
+    """Assert the one episode is blocked by `frames_readable` naming `frame`.
+
+    Parameters
+    ----------
+    report : Report
+        The graded report.
+    frame : int
+        The frame the reason must name.
+    topic : str
+        The camera topic the reason must name.
+    """
+
+    assert report.gate is not None
+    [episode] = report.episodes
+    [failing] = report.gate.failing_episodes
+    [finding] = _readable_findings(report)
+
+    assert episode.eligibility is not None
+    assert episode.eligibility.status == "blocked"
+    assert any(r.endswith(".vision.frames_readable") for r in failing.reasons)
+    assert finding.evidence["stage"] == "decode"
+    assert f"{topic}: frame {frame}:" in finding.evidence["reason"]
+    assert finding.source_path
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -725,6 +938,28 @@ def test_a_depth_topic_is_not_camera_footage(tmp_path, schema_name, fields):
     assert not is_camera_footage(stream.kind.value, stream.taxonomy_type)
 
 
+def test_a_broken_depth_frame_blocks_nothing(tmp_path):
+    """Verify a depth topic stays out of frames_readable, even with a short frame."""
+
+    depth = [raw_image(numpy.zeros((4, 4, 2), dtype=numpy.uint8), "16UC1")] * 60
+    depth[30] = {**depth[30], "data": bytes(8)}
+    _write_camera_bag(
+        tmp_path,
+        depth,
+        schema_name="sensor_msgs/msg/Image",
+        topic="/camera/depth/image_raw",
+    )
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    depth_stream = next(s for s in episode.streams if s.kind == "image")
+
+    assert _readable_findings(report) == []
+    assert depth_stream.metrics["frames_readable"].status == (
+        MetricStatus.NOT_APPLICABLE
+    )
+
+
 def test_the_metadata_tier_decodes_no_image(tmp_path, monkeypatch):
     """Verify the metadata tier decodes no frame, and the default tier does."""
 
@@ -750,6 +985,9 @@ def test_the_metadata_tier_decodes_no_image(tmp_path, monkeypatch):
     grade(tmp_path / "bag")
     assert decoded
 
+    _write_camera_bag(tmp_path / "corrupt", _corrupt_jpegs(60, 30))
+    assert _readable_findings(_grade_bag(tmp_path / "corrupt", "metadata")) == []
+
 
 def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
     """Verify a bag whose camera freezes at frame 100 grades every frame and passes.
@@ -758,79 +996,14 @@ def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
     footage; a broken one would read garbage, which the corrupt-frame check flags.
     """
 
-    n_frames, step_ns, start_ns = 300, 1_000_000_000 // 30, 1_700_000_000 * 10**9
-    rows, columns = numpy.mgrid[0:96, 0:96]
-    positions = numpy.cumsum(
-        numpy.random.default_rng(0).normal(0, 0.01, (n_frames, 3)), axis=0
-    )
-    frames = []
-    for i in range(n_frames):
-        frame = numpy.dstack(
-            [(columns * 2 + i) % 256, (rows * 2) % 256, numpy.full_like(rows, 128)]
-        ).astype(numpy.uint8)
-        cv2.circle(frame, (10 + i % 70, 48), 8, (255, 255, 255), -1)
-        frames.append(frame)
+    n_frames = 300
+    frames = _moving_frames(n_frames)
     frames[100:] = [frames[100]] * (n_frames - 100)
-
-    (tmp_path / "bag").mkdir()
-    with (tmp_path / "bag" / "frozen_camera.mcap").open("wb") as handle:
-        writer = Ros2Writer(handle)
-        joints = writer.register_msgdef(
-            "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF
-        )
-        images = writer.register_msgdef(
-            "sensor_msgs/msg/CompressedImage", COMPRESSED_IMAGE_MSGDEF
-        )
-        for i in range(n_frames):
-            ns = start_ns + i * step_ns
-            header = {
-                "stamp": {"sec": ns // 10**9, "nanosec": ns % 10**9},
-                "frame_id": "base",
-            }
-            writer.write_message(
-                "/joint_states",
-                joints,
-                {
-                    "header": header,
-                    "name": ["a", "b", "c"],
-                    "position": positions[i].tolist(),
-                    "velocity": [],
-                    "effort": [],
-                },
-                log_time=ns,
-                publish_time=ns,
-                sequence=i,
-            )
-            writer.write_message(
-                "/camera/wrist/image_raw/compressed",
-                images,
-                {
-                    "header": header,
-                    "format": "jpeg",
-                    "data": cv2.imencode(".jpg", frames[i])[1].tobytes(),
-                },
-                log_time=ns,
-                publish_time=ns,
-                sequence=i,
-            )
-        writer.finish()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "grade",
-            str(tmp_path / "bag"),
-            "--profile",
-            "vision-imitation-v1",
-            "--tier",
-            "full",
-            "--report",
-            str(tmp_path / "r.json"),
-            "--no-color",
-        ],
+    _write_camera_bag(
+        tmp_path, [_jpeg(frame) for frame in frames], name="frozen_camera.mcap"
     )
-    assert result.exit_code == 0, result.output
-    report = Report.model_validate_json((tmp_path / "r.json").read_text())
+
+    report = _grade_bag(tmp_path, exit_code=0)
     [episode] = report.episodes
     assert episode.coverage is not None and episode.eligibility is not None
     camera = next(s for s in episode.streams if s.kind == "image")
@@ -846,6 +1019,7 @@ def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
     assert evidence["n_sampled"] == evidence["n_frames"] == n_frames
     assert video_quality.computed == 1
     assert episode.eligibility.status == "pass"
+    assert camera.metrics["frames_readable"].value == 1.0
     assert "/camera/wrist/image_raw/compressed" in not_checked
     assert "freezes" in not_checked and "no action stream" in not_checked
 
@@ -859,12 +1033,17 @@ def test_a_bag_that_fails_before_any_frame_is_not_applicable(tmp_path):
         tmp_path / "bag" / "camera.mcap", "sensor_msgs/msg/Image", [bayer] * 3
     )
 
-    [episode] = grade(tmp_path / "bag").episodes
+    report = grade(tmp_path / "bag")
+    [episode] = report.episodes
     [camera] = episode.streams
     sharpness = camera.metrics["sharpness_score"]
+    readable = camera.metrics["frames_readable"]
 
     assert sharpness.status == MetricStatus.NOT_APPLICABLE
     assert "bayer_rggb8" in sharpness.evidence["reason"]
+    assert readable.status == MetricStatus.NOT_APPLICABLE
+    assert "bayer_rggb8" in readable.evidence["reason"]
+    assert _readable_findings(report) == []
 
 
 def test_a_bag_that_fails_after_frames_is_unavailable(tmp_path):
@@ -895,3 +1074,91 @@ def test_a_bag_that_fails_after_frames_is_unavailable(tmp_path):
 
     assert exposure.availability == Availability.UNAVAILABLE
     assert "frame 30" in exposure.evidence["reason"]
+
+
+@pytest.mark.parametrize(("tier", "corrupt_at"), [("standard", 0), ("full", 30)])
+def test_a_corrupt_bag_frame_blocks_the_episode(tmp_path, tier, corrupt_at):
+    """Verify a JPEG frame that fails to decode blocks, naming topic and frame.
+
+    The standard tier reads only sampled frames, so its corrupt frame is the first,
+    which every read reaches, though no frame decoded before it.
+    """
+
+    _write_camera_bag(tmp_path, _corrupt_jpegs(300, corrupt_at))
+
+    _assert_blocked_by_frame(_grade_bag(tmp_path, tier, exit_code=1), corrupt_at)
+
+
+def test_a_short_raw_bag_frame_blocks(tmp_path):
+    """Verify an `rgb8` frame whose data is cut short blocks the episode."""
+
+    topic = "/camera/wrist/image_raw"
+    camera = [raw_image(frame, "rgb8") for frame in _moving_frames(60)]
+    camera[10] = {**camera[10], "data": camera[10]["data"][:100]}
+    _write_camera_bag(
+        tmp_path,
+        camera,
+        schema_name="sensor_msgs/msg/Image",
+        topic=topic,
+    )
+
+    _assert_blocked_by_frame(_grade_bag(tmp_path, exit_code=1), 10, topic)
+
+
+def test_an_undeclared_compressed_format_is_not_blocked(tmp_path):
+    """Verify a compressed format that declares neither JPEG nor PNG blocks nothing."""
+
+    _write_camera_bag(tmp_path, [{"format": "gif", "data": b"GIF89a" + bytes(64)}] * 60)
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    camera_stream = next(s for s in episode.streams if s.kind == "image")
+    sharpness = camera_stream.metrics["sharpness_score"]
+    readable = camera_stream.metrics["frames_readable"]
+
+    assert _readable_findings(report) == []
+    assert sharpness.status == MetricStatus.NOT_APPLICABLE
+    assert "gif" in sharpness.evidence["reason"]
+    assert readable.status == MetricStatus.NOT_APPLICABLE
+    assert "gif" in readable.evidence["reason"]
+
+
+def test_a_bag_that_cannot_be_read_blocks_nothing(tmp_path, monkeypatch):
+    """Verify a bag that breaks outside a frame leaves frames_readable unavailable."""
+
+    messages = mcap_images.BagImagePayload._messages
+
+    # Frame 0 decodes, then the bag read itself fails, as a file cut short would.
+    def truncated(self, keep, stop):
+        for index, decoded in messages(self, keep, stop):
+            if index > 0:
+                raise DecodeFailed(f"{self.path}: truncated")
+            yield index, decoded
+
+    monkeypatch.setattr(mcap_images.BagImagePayload, "_messages", truncated)
+    _write_camera_bag(tmp_path, [_jpeg(frame) for frame in _moving_frames(60)])
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    camera_stream = next(s for s in episode.streams if s.kind == "image")
+    readable = camera_stream.metrics["frames_readable"]
+
+    assert _readable_findings(report) == []
+    assert readable.availability == Availability.UNAVAILABLE
+    assert "truncated" in readable.evidence["reason"]
+
+
+def test_a_corrupt_frame_without_opencv_blocks_nothing(tmp_path, monkeypatch):
+    """Verify a corrupt bag graded without OpenCV skips frames_readable."""
+
+    _write_camera_bag(tmp_path, _corrupt_jpegs(60, 30))
+    monkeypatch.setattr(vision, "load_cv2", lambda: None)
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    camera_stream = next(s for s in episode.streams if s.kind == "image")
+    readable = camera_stream.metrics["frames_readable"]
+
+    assert _readable_findings(report) == []
+    assert readable.status == MetricStatus.NOT_APPLICABLE
+    assert "kalanos[video]" in readable.evidence["reason"]

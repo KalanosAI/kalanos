@@ -1,6 +1,7 @@
 """Verifies the MCAP image decoder: JPEG and PNG told apart by their bytes,
 raw `rgb8`, `bgr8` and `mono8` rows read past their padding,
-the same pixels back from every form, and an unsupported encoding named.
+the same pixels back from every form, an unsupported encoding named,
+and a frame that fails in a supported encoding told apart from one.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -21,9 +22,14 @@ from kalanos.analysis.adapters.mcap.images import (
     COMPRESSED_IMAGE,
     IMAGE,
     BagImagePayload,
+    UnsupportedImageEncoding,
     decode_rgb,
 )
-from kalanos.analysis.adapters.video import DecodeLimitReached
+from kalanos.analysis.adapters.video import (
+    DecodeFailed,
+    DecodeLimitReached,
+    FrameDecodeFailed,
+)
 
 # Local
 from helpers import raw_image, write_image_bag
@@ -170,8 +176,57 @@ def test_raw_frames_decode_with_row_padding(tmp_path, encoding):
 def test_an_unsupported_encoding_is_named(schema_name, message, named):
     """Verify a frame this decoder cannot read raises an error naming its encoding."""
 
-    with pytest.raises(ValueError, match=named):
+    with pytest.raises(UnsupportedImageEncoding, match=named):
         decode_rgb(schema_name, message)
+
+
+@pytest.mark.parametrize("declared", ["jpeg", "bgr8; jpeg compressed bgr8", "PNG"])
+def test_a_declared_jpeg_without_its_signature_is_a_corrupt_frame(declared):
+    """Verify a frame declared JPEG or PNG whose bytes are neither is corrupt."""
+
+    message = SimpleNamespace(format=declared, data=bytes(64))
+
+    with pytest.raises(ValueError, match="neither JPEG nor PNG") as raised:
+        decode_rgb(COMPRESSED_IMAGE, message)
+    assert not isinstance(raised.value, UnsupportedImageEncoding)
+
+
+def test_a_frame_that_fails_in_a_supported_encoding_raises_frame_decode_failed(
+    tmp_path,
+):
+    """Verify only a broken frame in a supported encoding is a frame defect."""
+
+    corrupt = tmp_path / "corrupt.mcap"
+    write_image_bag(
+        corrupt,
+        COMPRESSED_IMAGE,
+        [
+            {"format": "jpeg", "data": _encoded(_SMOOTH_RGB, ".jpg")},
+            {"format": "jpeg", "data": b"\xff\xd8\xff" + bytes(64)},
+        ],
+        topic=_TOPIC,
+    )
+    bayer = tmp_path / "bayer.mcap"
+    write_image_bag(
+        bayer,
+        IMAGE,
+        [raw_image(numpy.zeros((6, 8, 1), dtype=numpy.uint8), "bayer_rggb8")] * 2,
+        topic=_TOPIC,
+    )
+
+    def read(path, schema_name):
+        payload = BagImagePayload(
+            path=UPath(path), topic=_TOPIC, schema_name=schema_name, frame_count=2
+        )
+        return list(payload.gray_windows([(0, 2)], size=4))
+
+    with pytest.raises(FrameDecodeFailed) as broken:
+        read(corrupt, COMPRESSED_IMAGE)
+    with pytest.raises(DecodeFailed) as unsupported:
+        read(bayer, IMAGE)
+
+    assert _TOPIC in str(broken.value) and "frame 1" in str(broken.value)
+    assert not isinstance(unsupported.value, FrameDecodeFailed)
 
 
 def test_gray_windows_decode_only_the_windows_asked_for(tmp_path):

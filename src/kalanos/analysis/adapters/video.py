@@ -172,6 +172,13 @@ class ReadInterrupted(DecodeFailed):
     """
 
 
+class FrameDecodeFailed(DecodeFailed):
+    """Raised when one frame in an encoding the payload decodes fails to decode.
+
+    The frames around it stay readable, so the failure is a defect of that frame.
+    """
+
+
 class DecodeLimitReached(RuntimeError):
     """Raised when a read stops at `max_decode_frames` or `max_pixels`."""
 
