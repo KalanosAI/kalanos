@@ -19,7 +19,8 @@ Seventeen metrics measure camera footage:
 - camera_sync_skew_ms compares the cameras of one episode through the same probe;
 - camera_stream_present, video_format_consistency and delivery_spec_met share
   one read of the container header, and presence also takes the segment's first frame;
-  frames_readable judges the segment's packet probe and the shared decode.
+  frames_readable judges the segment's packet probe and the shared decode,
+  and, for a bag image topic, the shared decode alone.
 
 Blur and exposure each judge one episode by itself,
 and `kalanos.analysis.scoring.cameras` compares one camera across episodes.
@@ -71,6 +72,7 @@ from kalanos.analysis.adapters.video import (
     DecodeFailed,
     DecodeLimitReached,
     DecoderUnavailable,
+    FrameDecodeFailed,
     PixelLimitReached,
     ReadInterrupted,
     SampledFrames,
@@ -402,6 +404,9 @@ class _Read:
         `None` when presence must read the first frame alone.
     first_failure : DecodeFailed or DecodeLimitReached or None
         What stopped the read before the first frame, when `first` is `False`.
+    pass_failure : DecodeFailed or None
+        The decode failure that ended the shared pass, whichever consumer it stopped,
+        kept even when no frame decoded.
     """
 
     frames: "_Frames | MetricResult"
@@ -409,6 +414,7 @@ class _Read:
     cut_failure: DecodeFailed | DecodeLimitReached | None
     first: bool | None
     first_failure: DecodeFailed | DecodeLimitReached | None
+    pass_failure: DecodeFailed | None
 
 
 @dataclass(frozen=True)
@@ -1432,6 +1438,8 @@ def _pass(
         cut_failure=cut_failure,
         first=first,
         first_failure=first_failure,
+        # A decode cap says nothing about the frames, so only a decode failure is kept.
+        pass_failure=stop if isinstance(stop, DecodeFailed) else None,
     )
 
 
@@ -2883,6 +2891,9 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
     A failure outside the file, such as on the network, is `unavailable`.
     The sampled read finds only failures in the frames it reads,
     and the full tier reads every frame.
+    A stream whose frames come from somewhere other than a video file,
+    such as a bag image topic, is judged only on the frames its reads reached,
+    and only a frame in an encoding the payload decodes counts as a defect.
 
     Parameters
     ----------
@@ -2895,10 +2906,13 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
         `report_only` with 1.0 when every frame the segment's reads asked for
         demuxed and decoded, and 0.0 when the file failed in the segment,
         for the policy to regrade;
-        `not_applicable` when the stream is not backed by a video file
-        or no frame of it decoded.
+        `not_applicable` when the stream is not camera footage,
+        or, for a video file, when no frame of it decoded.
     """
 
+    # Frames outside a video file have no container to open or packets to probe.
+    if not isinstance(ctx.payload, VideoPayload):
+        return _frames_readable_without_file(ctx)
     payload = _video_file(ctx)
     if isinstance(payload, MetricResult):
         return payload
@@ -2958,6 +2972,67 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
             "camera": ctx.stream.source_field,
             "path": str(payload.path),
             "stage": stage,
+            "reason": str(defect) if defect is not None else None,
+        },
+    )
+
+
+def _frames_readable_without_file(ctx: StreamContext) -> MetricResult:
+    """Judge `frames_readable` for frames that do not come from a video file.
+
+    With no container to open or probe, only the shared decode can find a defect,
+    and only a `FrameDecodeFailed` is one:
+    a frame in an encoding the payload decodes that fails to decode,
+    the first frame included.
+    An encoding the payload cannot decode, or a source that cannot be read,
+    says nothing about the frames.
+
+    Parameters
+    ----------
+    ctx : StreamContext
+        The camera stream to check, with a payload other than a `VideoPayload`.
+
+    Returns
+    -------
+    MetricResult
+        `report_only` with 0.0 when a frame the reads reached failed to decode,
+        and 1.0 when every one of them decoded;
+        `not_applicable` or `unavailable` when the frames could not be judged.
+    """
+
+    try:
+        read = _shared_read(ctx)
+    except DecoderUnavailable as exc:
+        return not_applicable(str(exc))
+    if isinstance(read, MetricResult):
+        return read
+
+    frames_failure = read.frames.failure if isinstance(read.frames, _Frames) else None
+    # `finish` drops the failure when no frame decoded,
+    # so a corrupt frame 0 survives only in pass_failure.
+    failures = [
+        failure
+        for failure in (read.pass_failure, frames_failure, read.cut_failure)
+        if isinstance(failure, DecodeFailed)
+    ]
+    defect = next((f for f in failures if isinstance(f, FrameDecodeFailed)), None)
+    if defect is None:
+        if isinstance(read.frames, MetricResult):
+            return read.frames
+        if read.frames.stopped is not None:
+            return _stopped_result(read.frames.stopped)
+        # A read that broke outside the vision windows left some frames unjudged.
+        if failures:
+            return _stopped_result((Availability.UNAVAILABLE, str(failures[0])))
+
+    return MetricResult(
+        value=0.0 if defect is not None else 1.0,
+        unit="flag",
+        status=MetricStatus.REPORT_ONLY,
+        evidence={
+            "camera": ctx.stream.source_field,
+            "path": str(ctx.stream.source_path),
+            "stage": "decode" if defect is not None else None,
             "reason": str(defect) if defect is not None else None,
         },
     )

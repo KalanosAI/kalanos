@@ -2,6 +2,8 @@
 
 `sensor_msgs/msg/CompressedImage` decodes as JPEG or PNG, told apart by the image bytes.
 `sensor_msgs/msg/Image` decodes for `rgb8`, `bgr8` and `mono8`.
+A frame in one of these encodings that fails to decode raises `FrameDecodeFailed`,
+so the vision checks can tell it from an encoding they cannot read.
 numpy and OpenCV are loaded when a frame is decoded,
 so the module imports with `kalanos[mcap]` alone.
 """
@@ -22,6 +24,7 @@ from upath import UPath
 from kalanos.analysis.adapters.video import (
     DecodeFailed,
     DecodeLimitReached,
+    FrameDecodeFailed,
     PixelLimitReached,
 )
 from kalanos.analysis.entry_points import MissingDependency
@@ -58,10 +61,17 @@ _COMPRESSED_DEPTH = "compressedDepth"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
+# A frame whose `format` names one of these was meant to decode as JPEG or PNG.
+_DECLARED_DECODABLE = ("jpeg", "jpg", "png")
+
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
+
+
+class UnsupportedImageEncoding(ValueError):
+    """Raised for a message whose encoding or format this module does not decode."""
 
 
 @dataclass(frozen=True)
@@ -109,8 +119,10 @@ class BagImagePayload:
 
         Raises
         ------
+        FrameDecodeFailed
+            If a frame in an encoding this module decodes fails to decode.
         DecodeFailed
-            If the bag cannot be read or a frame cannot be decoded.
+            If the bag cannot be read or a frame's encoding is not supported.
         """
 
         return [
@@ -167,8 +179,10 @@ class BagImagePayload:
             If the read would pass `max_decode_frames`.
         PixelLimitReached
             If a frame in `native` holds more than `max_pixels`.
+        FrameDecodeFailed
+            If a frame in an encoding this module decodes fails to decode.
         DecodeFailed
-            If the bag cannot be read or a frame cannot be decoded.
+            If the bag cannot be read or a frame's encoding is not supported.
         """
 
         cv2 = load_cv2()
@@ -223,9 +237,11 @@ class BagImagePayload:
 
         Raises
         ------
+        FrameDecodeFailed
+            If the frame is in an encoding this module decodes and fails to decode.
         DecodeFailed
             If there is no frame at `index`, the bag cannot be read,
-            or the frame cannot be decoded.
+            or the frame's encoding is not supported.
         """
 
         if 0 <= index < self.frame_count:
@@ -302,14 +318,19 @@ class BagImagePayload:
 
         Raises
         ------
+        FrameDecodeFailed
+            If the message is in an encoding this module decodes and fails to decode.
         DecodeFailed
-            If the message holds no frame this module can decode.
+            If the message's encoding is not supported, or decoding fails otherwise.
         """
 
         try:
             return decode_rgb(self.schema_name, decoded)
-        except ValueError as exc:
+        # UnsupportedImageEncoding subclasses ValueError, so it is caught first.
+        except UnsupportedImageEncoding as exc:
             raise DecodeFailed(f"{self.topic}: frame {index}: {exc}") from exc
+        except ValueError as exc:
+            raise FrameDecodeFailed(f"{self.topic}: frame {index}: {exc}") from exc
         except Exception as exc:
             raise DecodeFailed(f"{self.path}: {exc}") from exc
 
@@ -379,9 +400,11 @@ def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
     ------
     RuntimeError
         If numpy or OpenCV is not installed.
+    UnsupportedImageEncoding
+        If the message's encoding or format is not one this module decodes;
+        the message names it.
     ValueError
-        If the message holds no frame this module can decode;
-        the message names the encoding or format.
+        If the message is in a supported encoding but its frame does not decode.
     """
 
     numpy = load_numpy()
@@ -398,8 +421,15 @@ def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
             kind = "JPEG"
         elif data.startswith(_PNG_MAGIC):
             kind = "PNG"
+        # Missing magic bytes on a frame declared as JPEG or PNG mean damaged data.
+        elif any(word in decoded.format.lower() for word in _DECLARED_DECODABLE):
+            raise ValueError(
+                f"format {decoded.format!r}: the data is neither JPEG nor PNG"
+            )
         else:
-            raise ValueError(f"format {decoded.format!r} is not JPEG or PNG")
+            raise UnsupportedImageEncoding(
+                f"format {decoded.format!r} is not JPEG or PNG"
+            )
         bgr = cv2.imdecode(numpy.frombuffer(data, dtype=numpy.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"{kind} data could not be decoded")
@@ -408,9 +438,10 @@ def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
     encoding = decoded.encoding
     channels = _RAW_CHANNELS.get(encoding)
     if channels is None:
-        raise ValueError(
+        raise UnsupportedImageEncoding(
             f"encoding {encoding!r} is not supported; rgb8, bgr8 and mono8 are"
         )
+    # The encoding is supported from here on, so a bad size is a broken frame.
     height, width, step = decoded.height, decoded.width, decoded.step
     data = bytes(decoded.data)
     if not height or not width:
