@@ -195,6 +195,9 @@ class EpisodeSummary(BaseModel):
         That last row's `frame_index`, `None` with `ends_done`.
     end_field : str or None
         The column that marks the last row, `None` with `ends_done`.
+    unchecked_cameras : tuple[tuple[str, str, str], ...]
+        Each `(camera, metric, reason)` for a graded pixel check
+        that did not run on a camera.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -216,3 +219,4 @@ class EpisodeSummary(BaseModel):
     ends_done: bool | None = None
     end_frame: int | None = None
     end_field: str | None = None
+    unchecked_cameras: tuple[tuple[str, str, str], ...] = ()

@@ -32,10 +32,10 @@ from kalanos.analysis.models.metrics import Level
 from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
-from kalanos.analysis.models.scoring import MetricRollup
+from kalanos.analysis.models.scoring import Finding, MetricRollup
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.card import render_terminal
-from kalanos.analysis.reporting.card.sections import _under_root
+from kalanos.analysis.reporting.card.sections import _under_root, card_rows
 from kalanos.analysis.reporting.families import (
     format_family_score,
     format_low_episodes,
@@ -205,6 +205,38 @@ def _review_findings(n: int) -> list[EligibilityReason]:
         )
         for i in range(n)
     ]
+
+
+def _not_checked_rows(text: str) -> list[str]:
+    """The Coverage lines of the first `not checked` row,
+    its continuation lines included.
+
+    A continuation line has an empty left cell, so it is blank where labels start.
+    """
+
+    rows = _section(text, "Coverage")
+    start = next(
+        i for i, row in enumerate(rows) if row.split()[:2] == ["not", "checked"]
+    )
+    end = start + 1
+    while end < len(rows) and rows[end][:3].isspace():
+        end += 1
+    return rows[start:end]
+
+
+def _frozen(report: Report, episode_id: str, first_run_index: int) -> Finding:
+    """A repeated-frames finding on `episode_id`,
+    whose freeze starts at `first_run_index`."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"frozen-{episode_id}",
+            "metric_id": "vision.frozen_frame_pct",
+            "family": "vision",
+            "episode_id": episode_id,
+            "evidence": {"first_run_index": first_run_index},
+        }
+    )
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -1072,3 +1104,57 @@ def test_a_full_run_has_no_files_row(csv_report):
 
     with pytest.raises(AssertionError, match="no 'files' row"):
         _row(render_terminal(csv_report), "files")
+
+
+def test_a_camera_without_actions_gets_a_not_checked_row(vision_report):
+    """The LeRobot fixture has no action stream,
+    so its camera is not checked for freezes.
+
+    The row wraps at the default width, so the reason is never cut.
+    """
+
+    assert any(w.code == "camera_not_checked" for w in vision_report.dataset_warnings)
+
+    rows = _not_checked_rows(render_terminal(vision_report))
+
+    first = rows[0].split(maxsplit=2)[2]
+    assert first.startswith("observation.images.up: not checked for freezes")
+    joined = " ".join(row.strip() for row in rows)
+    assert "no action stream to tell a frozen camera from an idle robot" in joined
+    assert len(rows) > 1
+    assert not any("..." in row for row in rows)
+
+
+def test_the_not_checked_row_renders_without_episodes(vision_report):
+    """A streamed run, which holds no episodes, still shows the row."""
+
+    text = render_terminal(
+        vision_report.model_copy(update={"episodes": []}),
+        episodes=card_rows(vision_report.episodes),
+        unmapped=frozenset(),
+    )
+
+    assert _not_checked_rows(text)
+
+
+def test_a_repeated_frames_finding_names_the_frame_its_freeze_starts_at(vision_report):
+    """One freeze names its frame, and several name the first and count the rest."""
+
+    first, second = (e.id for e in vision_report.episodes[:2])
+    one = vision_report.model_copy(
+        update={"findings": [_frozen(vision_report, first, 101)]}
+    )
+    two = vision_report.model_copy(
+        update={
+            "findings": [
+                _frozen(vision_report, first, 101),
+                _frozen(vision_report, second, 40),
+            ]
+        }
+    )
+
+    [row] = _section(render_terminal(one), "Findings")
+    assert "repeated frames from frame 101" in row
+    assert f"repeated frames from frame 101 in {first} and 1 more" in "".join(
+        _section(render_terminal(two, width=200), "Findings")
+    )

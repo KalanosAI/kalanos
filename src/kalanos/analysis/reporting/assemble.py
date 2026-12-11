@@ -100,6 +100,7 @@ from kalanos.analysis.models.summaries import EpisodeSummary
 from kalanos.analysis.reporting.card.sections import CardRow
 from kalanos.analysis.reporting.stream import StreamedReport
 from kalanos.analysis.scoring.cameras import (
+    UNCHECKED_CAMERA_METRICS,
     CameraSwap,
     FootageVariation,
     ViewpointChange,
@@ -110,6 +111,7 @@ from kalanos.analysis.scoring.cameras import (
     find_shared_footage,
     find_viewpoint_changes,
     regrade_corrupt_footage,
+    unchecked_cameras,
 )
 from kalanos.analysis.scoring.container_hints import (
     container_hints,
@@ -163,6 +165,14 @@ _INSTRUCTION_IDS_SHOWN = 10
 
 # Runs of episode numbers the corrupt-footage warning lists before it counts the rest.
 _CORRUPT_RUNS_SHOWN = 20
+
+# How the camera-not-checked warning words each check it names.
+_CHECK_WORDS = {
+    "sharpness_score": "sharpness",
+    "exposure_shift_pct": "brightness changes",
+    "corrupt_frame_pct": "corrupt frames",
+    "frozen_frame_pct": "freezes",
+}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -664,6 +674,7 @@ def summarize(
         ends_done=ends_done,
         end_frame=end_frame,
         end_field=end_field,
+        unchecked_cameras=tuple(unchecked_cameras(episode)),
     )
 
 
@@ -887,6 +898,50 @@ def _viewpoint_change_warnings(
         )
         for change in changes
     ]
+
+
+def _camera_not_checked_warnings(
+    summaries: Sequence[EpisodeSummary], n_episodes: int
+) -> list[DatasetWarning]:
+    """The warnings naming each camera whose graded pixel checks did not run, and why.
+
+    Parameters
+    ----------
+    summaries : Sequence[EpisodeSummary]
+        Every graded episode's summary.
+    n_episodes : int
+        How many episodes were graded.
+
+    Returns
+    -------
+    list[DatasetWarning]
+        One warning per camera and reason, in first-seen order, naming the checks
+        that did not run for that reason and counting the episodes where any of them
+        did not, so a dataset of many episodes gets one line per camera and reason.
+    """
+
+    groups: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
+    for summary in summaries:
+        for camera, metric, reason in summary.unchecked_cameras:
+            checks, episodes = groups.setdefault((camera, reason), (set(), set()))
+            checks.add(metric)
+            episodes.add(summary.id)
+
+    warnings: list[DatasetWarning] = []
+    for (camera, reason), (checks, episodes) in groups.items():
+        named = ", ".join(
+            _CHECK_WORDS[m] for m in UNCHECKED_CAMERA_METRICS if m in checks
+        )
+        warnings.append(
+            DatasetWarning(
+                code="camera_not_checked",
+                message=(
+                    f"{camera}: not checked for {named},"
+                    f" in {len(episodes)} of {n_episodes} episodes: {reason}"
+                ),
+            )
+        )
+    return warnings
 
 
 def _merge_shared_timelines(
@@ -1301,6 +1356,7 @@ class ReportBuilder:
                 _corrupt_footage_warning(findings, n_episodes),
                 *_camera_swap_warnings(swaps, n_episodes),
                 *_viewpoint_change_warnings(viewpoint_changes),
+                *_camera_not_checked_warnings(summaries, n_episodes),
                 *container_hints(
                     sample
                     for summary in summaries

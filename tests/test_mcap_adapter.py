@@ -839,9 +839,15 @@ def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
         row for row in episode.coverage.capabilities if row.key == "video_quality"
     ]
 
+    [not_checked] = [
+        w.message for w in report.dataset_warnings if w.code == "camera_not_checked"
+    ]
+
     assert evidence["n_sampled"] == evidence["n_frames"] == n_frames
     assert video_quality.computed == 1
     assert episode.eligibility.status == "pass"
+    assert "/camera/wrist/image_raw/compressed" in not_checked
+    assert "freezes" in not_checked and "no action stream" in not_checked
 
 
 def test_a_bag_that_fails_before_any_frame_is_not_applicable(tmp_path):
