@@ -1138,7 +1138,10 @@ def test_the_not_checked_row_renders_without_episodes(vision_report):
 
 
 def test_a_repeated_frames_finding_names_the_frame_its_freeze_starts_at(vision_report):
-    """One freeze names its frame, and several name the first and count the rest."""
+    """One freeze names its frame, and several name the first one's frame.
+
+    Both fit the default width with the consequence still shown.
+    """
 
     first, second = (e.id for e in vision_report.episodes[:2])
     one = vision_report.model_copy(
@@ -1154,7 +1157,6 @@ def test_a_repeated_frames_finding_names_the_frame_its_freeze_starts_at(vision_r
     )
 
     [row] = _section(render_terminal(one), "Findings")
-    assert "repeated frames from frame 101" in row
-    assert f"repeated frames from frame 101 in {first} and 1 more" in "".join(
-        _section(render_terminal(two, width=200), "Findings")
-    )
+    assert "repeated frames from frame 101  review" in row
+    [row] = _section(render_terminal(two), "Findings")
+    assert "2 episodes - repeated frames, first from frame 101  review" in row

@@ -750,7 +750,8 @@ def _freeze_start(members: list[Finding]) -> str:
     -------
     str
         ` from frame <i>` for the row's first repeated-frames finding with an integer
-        `first_run_index`, then ` in <episode> and <k> more` when there are several.
+        `first_run_index`, or `, first from frame <i>` when there are several,
+        since the row already counts its episodes.
         Empty when no member has one, so the plain label stays.
     """
 
@@ -762,11 +763,10 @@ def _freeze_start(members: list[Finding]) -> str:
     ]
     if not frozen:
         return ""
-    first = frozen[0]
-    text = f" from frame {first.evidence['first_run_index']}"
+    frame = frozen[0].evidence["first_run_index"]
     if len(frozen) > 1:
-        text += f" in {first.episode_id} and {len(frozen) - 1} more"
-    return text
+        return f", first from frame {frame}"
+    return f" from frame {frame}"
 
 
 def _finding_labels(members: list[Finding]) -> list[str]:
