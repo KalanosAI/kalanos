@@ -688,3 +688,47 @@ def test_streams_on_one_timestamp_column_raise_one_order_finding(tmp_path):
     assert {entry["stream"] for entry in finding.evidence["shared_by"]} == {
         stream.taxonomy_type for stream in repeated
     } - {finding.stream}
+
+
+def test_grade_detects_jsonl_when_sniff_ends_mid_character(tmp_path: Path):
+    """Grade a UTF-8 JSONL recording when a later record spans the sniff limit."""
+    path = tmp_path / "telemetry.jsonl"
+    records = (
+        b'{"t_us":1700000000000000,"gyro":[1,2,3]}\n'
+        b'{"t_us":1700000000020000,"gyro":[2,3,4]}\n'
+        b'{"t_us":1700000000040000,"gyro":[3,4,5],"note":"'
+    )
+    # Put the first byte of a two-byte UTF-8 character at offset 8191.
+    records += b"a" * (8191 - len(records))
+    path.write_bytes(records + '\u00e9"}\n'.encode())
+
+    report = _grade(path)
+
+    assert len(report.episodes) == 1
+    assert not report.skipped
+    assert any(
+        stream.taxonomy_type == "extero.imu" for stream in report.episodes[0].streams
+    )
+
+
+def test_grade_keeps_other_recordings_when_json_contains_unicode_line_separator(
+    tmp_path: Path,
+):
+    """Keep the folder report when a JSON string contains a Unicode line separator."""
+    records = [
+        {"t_us": 1700000000000000 + 20000 * i, "gyro": [i, i, i]} for i in range(3)
+    ]
+    normal = "\n".join(json.dumps(record) for record in records)
+    (tmp_path / "normal.ndjson").write_text(normal, encoding="utf-8")
+    records[0]["note"] = "\u2028"
+    unicode_note = "\n".join(
+        json.dumps(record, ensure_ascii=False) for record in records
+    )
+    (tmp_path / "unicode-note.ndjson").write_text(unicode_note, encoding="utf-8")
+
+    report = _grade(tmp_path)
+
+    assert len(report.episodes) == 1
+    assert any(
+        stream.taxonomy_type == "extero.imu" for stream in report.episodes[0].streams
+    )
