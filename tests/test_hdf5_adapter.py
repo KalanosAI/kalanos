@@ -7,6 +7,10 @@ including that a robomimic-shaped file reads correctly with no code path of its 
 # ░█░░░░█░░█▀▄░█▀▄░█▀█░█▀▄░░█░░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
+# Built-in
+import hashlib
+import json
+
 # External
 import h5py
 import numpy as np
@@ -21,6 +25,14 @@ from kalanos.testing import check_adapter
 
 # Local
 from helpers import CSV_FIXTURE, HDF5_FIXTURE
+
+
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+# robomimic Lift's `data.attrs["env_args"]`, trimmed to its top-level keys and the rate.
+_LIFT_ENV_ARGS = {"env_name": "Lift", "type": 1, "env_kwargs": {"control_freq": 20}}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -47,6 +59,25 @@ def _write_demos(
             n = len(timestamps)
             group.create_dataset("actions", data=np.zeros((n, 2), dtype=np.float32))
             group.create_dataset(key, data=np.asarray(timestamps, dtype=dtype))
+
+
+def _write_env_args_demos(path, env_args, *, timestamps=None):
+    """Write two 59-step robomimic-shaped demos, with `env_args` on `data` when given.
+
+    A dict is stored as its JSON string; a `str` or `bytes` is stored as-is.
+    """
+
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        if env_args is not None:
+            data.attrs["env_args"] = (
+                json.dumps(env_args) if isinstance(env_args, dict) else env_args
+            )
+        for name in ("demo_0", "demo_1"):
+            group = data.create_group(name)
+            group.create_dataset("actions", data=np.zeros((59, 7), dtype=np.float32))
+            if timestamps is not None:
+                group.create_dataset("timestamps", data=np.asarray(timestamps))
 
 
 def _write_flat_object_demos(path, groups):
@@ -276,6 +307,109 @@ def test_an_undeclared_rate_falls_back_to_a_synthesised_timebase(tmp_path):
         next(e for e in episodes if e.id == "data_a").streams[0].timestamps
     )
     assert first_timestamps.to_list() == [0.0, 1.0, 2.0]
+
+
+def test_robomimic_env_args_control_freq_times_untimed_demos(tmp_path):
+    """Verify untimed demos get a 20 Hz generated timebase from env_args."""
+
+    path = tmp_path / "lift.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    adapter = Hdf5Adapter()
+    info = adapter.describe(UPath(path))
+    [first, _] = list(adapter.episodes(UPath(path)))
+
+    assert info.nominal_rate_hz == pytest.approx(20.0)
+    stream = first.streams[0]
+    assert stream.timestamps.to_list()[-1] == pytest.approx(2.9)
+    assert stream.clock is Clock.RECONSTRUCTED
+    assert not stream.clock_info.certifies_acquisition
+    assert stream.clock_info.transforms == ["sample_index / 20.0 -> s"]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_recorded_timestamps_win_over_env_args(tmp_path):
+    """Verify a demo's own time dataset times it, whatever env_args declares."""
+
+    path = tmp_path / "timed.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS, timestamps=np.arange(59) * 0.1)
+
+    [first, _] = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert first.streams[0].timestamps.to_list()[-1] == pytest.approx(5.8)
+    assert first.streams[0].clock is Clock.UNKNOWN
+    assert all(s.source_field != "timestamps" for s in first.streams)
+
+
+def test_a_flat_rate_attribute_wins_over_env_args(tmp_path):
+    """Verify a flat rate attribute on the same group outranks env_args."""
+
+    path = tmp_path / "both.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    with h5py.File(str(path), "r+") as store:
+        store["data"].attrs["fps"] = 50.0
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(50.0)
+
+
+def test_env_args_on_the_container_wins_over_a_root_rate(tmp_path):
+    """Verify the episodes' parent group is searched in full before the file root."""
+
+    path = tmp_path / "root_fps.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    with h5py.File(str(path), "r+") as store:
+        store.attrs["fps"] = 50.0
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    "env_args",
+    [
+        "not json",
+        json.dumps({"env_kwargs": {}}),
+        json.dumps({"env_kwargs": {"control_freq": 0}}),
+        json.dumps({"env_kwargs": {"control_freq": -20}}),
+        json.dumps({"env_kwargs": {"control_freq": True}}),
+        json.dumps({"env_kwargs": {"control_freq": "fast"}}),
+        json.dumps({"env_kwargs": {"control_freq": 10**400}}),
+        json.dumps([1, 2]),
+        np.bytes_(b"\xff"),
+        "[" * 10_000 + "]" * 10_000,
+    ],
+    ids=[
+        "not-json",
+        "no-key",
+        "zero",
+        "negative",
+        "bool",
+        "string",
+        "overflow",
+        "list",
+        "bad-utf8",
+        "deep",
+    ],
+)
+def test_unusable_env_args_falls_back(tmp_path, env_args):
+    """Verify an env_args without a usable rate leaves the 1 Hz fallback in place."""
+
+    path = tmp_path / "bad.hdf5"
+    _write_env_args_demos(path, env_args)
+
+    adapter = Hdf5Adapter()
+    assert adapter.describe(UPath(path)).nominal_rate_hz is None
+    [first, _] = list(adapter.episodes(UPath(path)))
+    assert first.streams[0].timestamps.to_list() == [float(i) for i in range(59)]
+
+
+def test_env_args_stored_as_bytes_is_read(tmp_path):
+    """Verify an env_args stored as a fixed-length byte string is read."""
+
+    path = tmp_path / "bytes.hdf5"
+    _write_env_args_demos(path, np.bytes_(json.dumps(_LIFT_ENV_ARGS)))
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(20.0)
 
 
 def test_dataset_keys_resolve_through_the_dictionary():

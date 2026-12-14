@@ -8,7 +8,10 @@ An episode is timed from its own time dataset when it records one — a 1-D
 Isaac Lab demos often carry. It is read in seconds (its unit inferred from its step
 size), judged regular or not from its own gaps, and not graded as a channel. An
 episode without one falls back to a timebase synthesised from the declared rate,
-whose regular grid does not certify capture timing.
+whose regular grid does not certify capture timing. The declared rate is read from
+the episodes' parent group, else the file root: a numeric attribute such as `fps` or
+`control_freq`, else `env_kwargs.control_freq` inside robomimic's JSON `env_args`
+attribute.
 
 `next_obs` groups are not read: robomimic-style files store there the same
 observations as `obs`, one step later. A dataset whose name repeats within an
@@ -27,6 +30,7 @@ children is one recording, read as the whole file.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import logging
 import math
 import posixpath
@@ -118,6 +122,10 @@ _CONFIDENCE = 0.3
 _MIN_SIBLING_GROUPS = 2
 
 _RATE_ATTRS = ("fps", "control_freq", "rate_hz", "frequency_hz")
+
+# robomimic keeps its rate in a JSON string attribute, not a numeric one.
+_ENV_ARGS_ATTR = "env_args"
+_ENV_ARGS_RATE_PATH = ("env_kwargs", "control_freq")
 
 # Assumed when no rate is declared, so every stream still gets a timebase.
 # This is the timebase itself, not a fact learned from the file.
@@ -310,14 +318,74 @@ def _find_episodes(root: h5py.Group) -> _Layout | None:
     return _Layout(root, [root], whole_file=True)
 
 
+def _env_args_rate(group: h5py.Group) -> float | None:
+    """Read the rate robomimic nests in `group`'s JSON `env_args` attribute.
+
+    Parameters
+    ----------
+    group : h5py.Group
+        The group whose attributes are checked.
+
+    Returns
+    -------
+    float | None
+        `env_kwargs.control_freq` from `env_args`,
+        or None when the attribute is missing, isn't JSON, lacks that key,
+        or holds no finite positive number.
+    """
+
+    raw = group.attrs.get(_ENV_ARGS_ATTR)
+    if not isinstance(raw, (str, bytes)):
+        return None
+    try:
+        # Bad UTF-8 raises UnicodeDecodeError, a ValueError.
+        value = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, RecursionError) as exc:
+        logger.debug("%s: unreadable %r, ignoring: %s", group.name, _ENV_ARGS_ATTR, exc)
+        return None
+
+    for key in _ENV_ARGS_RATE_PATH:
+        if not isinstance(value, dict) or key not in value:
+            return None
+        value = value[key]
+    if isinstance(value, bool):
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(rate) or rate <= 0:
+        return None
+    return rate
+
+
 def _declared_rate(container: h5py.Group, root: h5py.Group) -> float | None:
-    """Read the first rate attribute declared on `container`, else on `root`."""
+    """Read the rate declared on `container`, else on `root`.
+
+    On each group, the flat attributes in `_RATE_ATTRS` are tried in order,
+    then robomimic's `env_args` at `env_kwargs.control_freq`.
+
+    Parameters
+    ----------
+    container : h5py.Group
+        The group holding the episodes.
+    root : h5py.Group
+        The file's root group.
+
+    Returns
+    -------
+    float | None
+        The first rate found, or None when neither group declares one.
+    """
 
     for group in (container, root):
         for attr_name in _RATE_ATTRS:
             value = group.attrs.get(attr_name)
             if value is not None:
                 return float(value)
+        rate = _env_args_rate(group)
+        if rate is not None:
+            return rate
     return None
 
 
