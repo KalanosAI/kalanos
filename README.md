@@ -4,7 +4,7 @@
 
 [Website](https://kalanos.ai) · [Public Audits](https://hub.kalanos.ai/?utm_source=github&utm_medium=referral&utm_campaign=grader_readme&utm_content=public_reports) · [GitHub Action](https://github.com/marketplace/actions/kalanos-robotics-dataset-audit) · [Colab Quickstart](https://colab.research.google.com/github/KalanosAI/kalanos/blob/main/notebooks/kalanos_quickstart.ipynb) · [Discussions](https://github.com/KalanosAI/kalanos/discussions)
 
-**Check your robot recordings before training.** Kalanos runs locally and shows which episodes to replay and why.
+**Catch bad robot recordings before you burn GPU hours.** Kalanos is a local, open-source robotics data quality grader for **LeRobot, HDF5, MCAP/ROS 2, CSV, and JSON**. It flags flatlined joints, clock jitter, and noisy commands where the recording supports the checks. Add video checks to flag frozen camera frames. No account or API key is needed for local audits.
 
 ## See one real finding
 
@@ -14,36 +14,31 @@
 
 [Watch the replay](https://kalanos.ai/resources/episode-replay/wetlab-cap) · [Open the full audit](https://hub.kalanos.ai/d/@kalanos/hf/wetlabrobodata/lerobot-data-cap)
 
-<sub>Source: <a href="https://huggingface.co/datasets/WetLabRoboData/lerobot-data-cap">WetLabRoboData/lerobot-data-cap</a>, episode 13. The audit was incomplete. This finding tells you where to look; it does not establish a camera fault or verify training readiness.</sub>
+<sub>Source: <a href="https://huggingface.co/datasets/WetLabRoboData/lerobot-data-cap">WetLabRoboData/lerobot-data-cap</a>, episode 13. Scope: frozen-frame check on this episode. Left-wrist footage is a replay cue; see the audit for coverage and limitations.</sub>
 
-## Check your own recordings
+## Quickstart
 
-With Python 3.10+ in a virtual environment:
+No local dataset needed. In a Python 3.10+ virtual environment, run a numeric audit on the first 10 episodes of the public LeRobot PushT dataset:
+
+```bash
+python -m pip install "kalanos[hf]"
+kalanos grade 'hf://datasets/lerobot/pusht@7628202a2180972f291ba1bc6723834921e72c19' --episodes 0:9 --profile numeric-core-v1 --report audit.html
+```
+
+![The generated audit.html for PushT, showing an expanded episode with its score, measurements, and reasons checks were unavailable](docs/assets/audit-html-preview.png)
+
+Open `audit.html` in a browser to expand episodes and inspect findings and coverage. This example fetches public data and runs locally. It checks numeric signals, not camera frames. Use `--report audit.json` for scripts and CI.
+
+### Check your own recordings
 
 ```bash
 python -m pip install kalanos
-# Include camera checks: python -m pip install "kalanos[video]"
 kalanos grade ./my_recordings --report audit.html
 ```
 
-Replace `./my_recordings` with a local dataset folder or recording file.
+Replace `./my_recordings` with your local dataset folder or recording file. For camera checks, install `"kalanos[video]"` and add `--profile vision-imitation-v1 --tier full` to the grade command. The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) shows the pinned camera example.
 
-**Example terminal output · 50 ALOHA episodes · Kalanos 0.10.0**
-
-```text
-Kalanos - aloha_sim_transfer_cube_human
-
-  Assessment  Review required
-  Episodes    50 - eligible 39 - review 11 - blocked 0 - unknown 0
-  Scope       numeric-core-v1
-  Report  audit.html
-```
-
-Open `audit.html` to inspect findings by episode. Use `--report audit.json` for scripts and CI. The excerpt is from the Colab notebook’s pinned version; results may differ with newer releases.
-
-For camera checks, install the extra above and add `--profile vision-imitation-v1 --tier full` to the grade command. The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) pins the dataset and grader used for the camera example.
-
-**No local dataset handy?** Run the numeric audit on 50 simulated ALOHA episodes in Colab.
+**Prefer a notebook?** Run the numeric audit on 50 simulated ALOHA episodes in Colab.
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/KalanosAI/kalanos/blob/main/notebooks/kalanos_quickstart.ipynb)
 
@@ -56,7 +51,7 @@ For camera checks, install the extra above and add `--profile vision-imitation-v
 - Runs on your machine. Nothing is uploaded unless you publish, and local audits need no account or API key.
 - Publishing to [hub.kalanos.ai](https://hub.kalanos.ai) is opt-in. You get a public report and a badge for the dataset card.
 
-[![Live WetLab Kalanos badge: incomplete audit, 51 pass, 9 blocked, 10 review, 1 unknown](https://hub.kalanos.ai/badge/@kalanos/hf/wetlabrobodata/lerobot-data-cap.svg)](https://hub.kalanos.ai/d/@kalanos/hf/wetlabrobodata/lerobot-data-cap)
+[![WidowX baseline Kalanos dataset audit badge: 100/100, 100 of 100 episodes passed the numeric and video checks that ran](https://hub.kalanos.ai/badge/@kalanos/hf/ayushtara/widowx_pickcube_baseline.svg?style=seal&v=0MXF6YZ7L05F4F82A07704FE1B)](https://hub.kalanos.ai/d/@kalanos/hf/ayushtara/widowx_pickcube_baseline)
 
 Kalanos reads local LeRobot datasets, CSV, and JSON out of the box. For HDF5 or MCAP/ROS 2, install `"kalanos[hdf5,mcap]"` and see [adapters](https://github.com/KalanosAI/kalanos/blob/main/docs/ADAPTERS.md). For sampled camera checks, install `"kalanos[video]"` and choose a [vision profile](https://github.com/KalanosAI/kalanos/blob/main/docs/PROFILES.md).
 
@@ -68,17 +63,31 @@ Kalanos reads local LeRobot datasets, CSV, and JSON out of the box. For HDF5 or 
 
 ## Numeric example: compare two ALOHA episodes
 
-In the [Colab quickstart](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_quickstart.ipynb), Kalanos 0.10.0 checks 50 simulated ALOHA cube-transfer demonstrations: **39 pass, 11 need review**. Start with **episode 2**: its left-waist command barely moves and has low signal-to-noise. Compare it with **episode 29**, which also moves little but passes. The chart shows where to look, not proof of a fault.
+In the [Colab quickstart](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_quickstart.ipynb), Kalanos 0.10.0 checks 50 simulated ALOHA cube-transfer demonstrations: **39 pass, 11 need review**. Start with **episode 2**: its left-waist command barely moves and has low signal-to-noise. Compare it with **episode 29**, which also moves little but passes. Use the chart to choose an episode to replay.
 
 ![Scatter plot of left-waist command movement versus signal-to-noise. Episodes to review are brown diamonds below the 15 dB line; passing episodes are green dots. Episode 2 has about −5 dB and needs review; episode 29 has about 19 dB and passes.](https://raw.githubusercontent.com/KalanosAI/kalanos/main/docs/assets/aloha-episode-review.png)
 
-<sub>One dot per episode with a measured ratio: 47 of 50. This run checks numeric signals, not cameras. An episode decision reflects the checks that ran, not task success or training performance.</sub>
+<sub>One dot per episode with a measured ratio: 47 of 50. Scope: numeric checks only.</sub>
 
 ## Go further
 
 [How decisions work](https://github.com/KalanosAI/kalanos/blob/main/docs/DECISIONS.md) · [Experiment tracking](https://github.com/KalanosAI/kalanos-tracking) · [More notebooks](https://github.com/KalanosAI/kalanos/blob/main/notebooks/README.md)
 
 [Report a bug](https://github.com/KalanosAI/kalanos/issues/new/choose) · Private feedback: [hello@kalanos.ai](mailto:hello@kalanos.ai)
+
+## Use in CI & training pipelines
+
+Add this step after checkout and after your recordings are available on the runner:
+
+```yaml
+- name: Audit robot recordings
+  uses: KalanosAI/kalanos-action@v1
+  with:
+    path: ./my_recordings
+    fail-on: blocked,review,unknown
+```
+
+The [GitHub Action](https://github.com/KalanosAI/kalanos-action) writes a JSON audit and can stop the job before training. For experiment tracking, [Kalanos Tracking](https://github.com/KalanosAI/kalanos-tracking) attaches an existing audit to a W&B, MLflow, Trackio, or TensorBoard run.
 
 ## Use Kalanos in your editor
 
