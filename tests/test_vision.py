@@ -32,7 +32,7 @@ from kalanos.analysis.adapters.video import (
     SegmentPackets,
     VideoPayload,
 )
-from kalanos.analysis.coverage import coverage_lines, vision_metric_coverage
+from kalanos.analysis.coverage import coverage_lines, state_of, vision_metric_coverage
 from kalanos.analysis.execution import use_tier
 from kalanos.analysis.metrics import vision
 from kalanos.analysis.metrics.continuity import (
@@ -378,6 +378,46 @@ def _eligibility_reasons(report) -> list[set[str]]:
         {reason.id for reason in episode.eligibility.reasons}
         for episode in report.episodes
     ]
+
+
+def _with_payload(frames: list) -> Stream:
+    """Build a 30-frame clean stream carrying `frames` instead.
+
+    Parameters
+    ----------
+    frames : list of numpy.ndarray
+        The `(height, width, 3)` uint8 frames.
+
+    Returns
+    -------
+    Stream
+        A copy of `clean_frames(frames=30)` with a `SyntheticFrames` payload.
+    """
+
+    return clean_frames(frames=30).model_copy(
+        update={"payload": SyntheticFrames(frames=frames)}
+    )
+
+
+def _gray_disc(blur: int = 1) -> Any:
+    """Draw a white disc on a diagonal gray gradient, box-blurred `blur` x `blur`.
+
+    Parameters
+    ----------
+    blur : int
+        The box blur's side; 1 leaves the frame sharp.
+
+    Returns
+    -------
+    numpy.ndarray
+        A `(96, 96)` uint8 frame, neither dark nor blank.
+    """
+
+    cv2 = pytest.importorskip("cv2")
+    rows, columns = numpy.mgrid[0:96, 0:96]
+    gray = ((columns + rows) + 30).astype(numpy.uint8)
+    cv2.circle(gray, (40, 48), 8, 255, -1)
+    return cv2.blur(gray, (blur, blur)) if blur > 1 else gray
 
 
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
@@ -2096,7 +2136,7 @@ def test_a_blank_pair_is_never_frozen():
 
 
 def test_blurring_lowers_sharpness_score():
-    """A blurred copy of sharp frames loses less of its edge energy to a re-blur."""
+    """A blurred copy of sharp frames loses less Laplacian variance to a re-blur."""
 
     stream = clean_frames(frames=30, height=64, width=64)
 
@@ -2243,6 +2283,62 @@ def test_a_flat_frame_reads_as_fully_blurred():
     )
 
     assert sharpness_score(stream_context(stream)).value == 0.0
+
+
+def test_a_frame_with_too_little_detail_reads_fully_blurred():
+    """A frame blurred past measuring scores 0, though its re-blur loss reads high."""
+
+    blurred = _gray_disc(25)
+    sharp = _gray_disc()
+    assert vision._laplacian_var(blurred) < vision._MIN_LAPLACIAN_VAR
+    assert vision._reblur_loss(blurred, vision._laplacian_var(blurred)) > 0.5
+
+    weak = sharpness_score(
+        stream_context(_with_payload([numpy.dstack([blurred] * 3)] * 30))
+    )
+    control = sharpness_score(
+        stream_context(_with_payload([numpy.dstack([sharp] * 3)] * 30))
+    )
+
+    assert weak.value == 0.0
+    assert control.value == pytest.approx(
+        vision._reblur_loss(sharp, vision._laplacian_var(sharp))
+    )
+
+
+def test_dark_and_blank_frames_are_left_out_of_sharpness():
+    """Dark and blank frames, which other metrics report, do not lower sharpness.
+
+    A stream of nothing else is scored over all its frames.
+    """
+
+    gray = _gray_disc()
+    sharp = numpy.dstack([gray] * 3)
+    black = numpy.zeros_like(sharp)
+    # Black frames are most of the summary, so only leaving them out keeps it sharp.
+    mixed = [black if i % 3 else sharp for i in range(30)]
+    ctx = stream_context(_with_payload(mixed))
+    frames = vision._frames(ctx)
+    assert not isinstance(frames, MetricResult)
+    black_summary = [i for i in frames.summary if i % 3]
+    # Black frames have no edges, so they pull the stream-wide median down.
+    every_frame = [
+        0.0 if i % 3 else vision._laplacian_var(gray) for i in frames.summary
+    ]
+
+    alone = sharpness_score(stream_context(_with_payload([sharp] * 30)))
+    result = sharpness_score(ctx)
+    dark = sharpness_score(stream_context(_with_payload([black] * 30)))
+
+    assert len(black_summary) > len(frames.summary) / 2
+    assert result.value == alone.value
+    assert result.evidence["n_skipped"] == len(black_summary)
+    assert result.evidence["laplacian_var"] == pytest.approx(
+        float(numpy.median(every_frame))
+    )
+    # A camera that is dark throughout still counts as checked for coverage.
+    assert state_of(dark) == Availability.COMPUTED
+    assert (dark.value, dark.evidence["n_skipped"]) == (0.0, 0)
 
 
 def _gray_frames(kind: str) -> list:

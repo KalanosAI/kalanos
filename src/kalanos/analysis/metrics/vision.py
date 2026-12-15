@@ -146,9 +146,14 @@ logger = logging.getLogger(__name__)
 # Small enough to convert cheaply, large enough for exposure and freeze thumbnails
 # (rda's size).
 _SAMPLE_SIZE = 128
-# Blur is the share of edge energy a further 3x3 box blur removes:
+# Blur is the share of Laplacian variance a further 3x3 box blur removes:
 # a sharp frame loses most of it, an already soft one little, whatever its content.
 _REBLUR = 3
+# Below this native Laplacian variance a frame has too little detail to measure,
+# and the re-blur loss reads its pixel noise as sharp, so it scores 0.
+# Candidate: real out-of-focus footage reads 1.9-2.5,
+# and textureless close-ups in focus read 4.9 and up.
+_MIN_LAPLACIAN_VAR = 3.0
 # The 5-point Laplacian; `_laplacian_var` builds it as a float32 kernel.
 _LAPLACIAN_KERNEL = ((0, 1, 0), (1, -4, 1), (0, 1, 0))
 
@@ -1925,11 +1930,14 @@ def _exposure(frames: _Frames) -> _Exposure:
 
 @metric(level=Level.STREAM, family=Family.VISION, label="low sharpness")
 def sharpness_score(ctx: StreamContext) -> MetricResult:
-    """Median share of the summary frames' edge energy a 3x3 box re-blur removes.
+    """Median share of the summary frames' Laplacian variance a 3x3 box re-blur removes.
 
     Higher is sharper. The summary frames are the sampled frames,
     or under a full scan `VisionSpec.summary_ratio` of the stream's frames
     plus the sampled read's.
+    Frames `dark_frame_pct` or `blank_frame_pct` would count are left out,
+    since those metrics already report them, unless every summary frame is one.
+    A frame whose native Laplacian variance is under `_MIN_LAPLACIAN_VAR` scores 0.
 
     Parameters
     ----------
@@ -1952,18 +1960,35 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     numpy = load_numpy()
     assert numpy is not None
 
-    losses = frames.loss
-    worst = min(range(len(losses)), key=losses.__getitem__)
+    # The blank and dark rules `blank_frame_pct` and `dark_frame_pct` apply.
+    kept = [
+        j
+        for j, k in enumerate(frames.summary_slots)
+        if frames.p95[k] - frames.p5[k] >= _BLANK_SPREAD
+        and frames.dark_share[k] < _EXPOSED_SHARE
+        and frames.p95[k] > _DIM_P95
+    ]
+    # A stream of only dark or blank frames is still scored,
+    # so the camera keeps counting as checked for video coverage.
+    if not kept:
+        kept = list(range(len(frames.summary)))
+    scores = [
+        0.0 if frames.laplacian[j] < _MIN_LAPLACIAN_VAR else frames.loss[j]
+        for j in kept
+    ]
+
+    worst = min(range(len(scores)), key=scores.__getitem__)
     return MetricResult(
-        value=float(numpy.median(losses)),
+        value=float(numpy.median(scores)),
         unit="fraction",
         status=MetricStatus.REPORT_ONLY,
         evidence={
-            "n_sampled": len(losses),
+            "n_sampled": len(frames.loss),
+            "n_skipped": len(frames.loss) - len(scores),
             "n_frames": len(ctx.timestamps),
             "laplacian_var": float(numpy.median(frames.laplacian)),
-            "min_loss": float(losses[worst]),
-            "worst_index": int(frames.summary[worst]),
+            "min_loss": float(scores[worst]),
+            "worst_index": int(frames.summary[kept[worst]]),
         },
     )
 

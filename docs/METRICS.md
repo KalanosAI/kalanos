@@ -260,7 +260,7 @@ Depth streams (`extero.depth`, `extero.depth_confidence`, `extero.disparity`) ar
 |---|---|---|---|---|---|
 | `frozen_frame_pct` | STREAM | an image or video stream + an `action.*` stream | % | Share of frames, among those read, that repeat their predecessor inside a run of at least 0.5 s while an action stream in the same episode moves. A pair repeats when the mean absolute difference of its 64x64 gray thumbnails (2x2 averages of the shared 128x128 decode), scaled to a contrast of 255 by the lower P95 - P5 of the two frames, is below max(0.10, 0.25 x the 10th percentile of the stream's differences); a pair with a blank frame (P95 - P5 below 5) is never frozen. Reads `--vision-samples` evenly spaced windows (10 by default) of 1 s of consecutive frames, or every frame with `--full-frame-scan`. Evidence lists each counted run's time range in seconds of the stream's own timestamps (`runs_s`), from its first repeated frame to its last. **Not applicable** without an action stream (an idle robot in a static scene would read as frozen) or with under 1 s of frames. | *calibrated: good < 0.01%, bad > 10%* |
 | `still_scene_pct` | STREAM | an image or video stream | % | Share of the stream's frames inside stretches where the picture does not move. Every `round(fps / 2)`th frame is compared with the frame `round(fps)` frames (1 s) before it, on 32x32 gray thumbnails (2x2 means of the 64x64 ones), after the median difference is removed; the change is the 98th percentile of what is left. Each reading is the median of those within 2 s either side, and needs at least 3 finite ones. A reading under 3 grey levels is still; a run of still readings is a stretch when it lasts 5 s or more, counting the second each reading looks back over. A reading with a blank frame is never still. Reads every frame, in the decode the other vision metrics share. Evidence lists each stretch's time range in seconds of the stream's own timestamps (`stretches_s`), with the longest and the count of blank readings. **Not applicable** without `--full-frame-scan`, without a frame rate, under 5 s of footage, or when the footage decodes to more frames than it has timestamps. | reported, no band |
-| `sharpness_score` | STREAM | decode | fraction | Median, over the sampled frames, of the share of the 3x3 Laplacian variance of the frame's native-resolution luminance that a further 3x3 box blur removes. Higher is sharper; a frame with no edges reads 0. | *calibrated: good > 0.74, bad < 0.55* |
+| `sharpness_score` | STREAM | decode | fraction | Median, over the sampled frames, of the share of the 3x3 Laplacian variance of the frame's native-resolution luminance that a further 3x3 box blur removes. Higher is sharper. A frame whose native Laplacian variance is under 3.0 has too little detail to measure and reads 0. Frames `dark_frame_pct` or `blank_frame_pct` count are left out, unless every summary frame is one; `n_skipped` in the evidence counts them. | *calibrated: good > 0.73, bad < 0.55* |
 | `exposure_shift_pct` | STREAM | decode | % | Share of sampled frames exposed unlike their camera's typical frame within the episode, or blank. The typical frame is the median, over the sampled frames, of the mean gray level and of the share of pixels at 250 or more. A frame is bad when it is darker or brighter (its mean moves by more than 35% of the typical mean, and at least 20 gray levels), clipped (its share of pixels at 250 or more exceeds the typical share by more than 20 points), or blank (P95 - P5 below 5, on any camera). | *calibrated: good < 10%, bad > 40%* |
 | `exposure_level` | STREAM | decode | gray level | Median, over the sampled frames, of each frame's mean gray (0-255); evidence carries the median share of pixels at or below 5 and at or above 250. | reported, no band |
 | `blank_frame_pct` | STREAM | decode | % | Share of sampled frames that are blank (P95 - P5 below 5). `exposure_shift_pct` counts these frames too; this metric counts them alone, so a camera blank throughout reads 100. | reported, no band |
@@ -322,9 +322,11 @@ The band rule:
 
 | metric | band | worst clean stream (n = 541) | median injected stream (n = 60) | benchmark benign rate | benchmark detection rate |
 |---|---|---|---|---|---|
-| `sharpness_score` | good 0.74, bad 0.55 | 0.743 (aloha `cam_left_wrist`) | 0.549 (`blur_5x5`) | 0 of 206, 135 and 50 episodes | blur: 30/30, 30/30, 120/120 |
+| `sharpness_score` | good 0.73, bad 0.55 | 0.739 (aloha `cam_right_wrist`) | 0.518 (`blur_5x5`) | 0 of 206, 135 and 50 episodes | blur: 30/30, 30/30, 120/120 |
 | `exposure_shift_pct` | good 10%, bad 40% | 10% (aloha wrist cameras) | 40% (`clip_40pct`) | 0 of 206, 135 and 50 episodes | clipped: 30/30, 0/30, 0/120 |
 | `frozen_frame_pct` | good 0.01%, bad 10% | 0% | 10% (`freeze_10pct`) | 0 of 206, 135 and 50 episodes | frozen frames: 30/30, 2/30, 120/120 |
+
+The `sharpness_score` row was re-measured with kalanos 0.11 under the Laplacian variance floor, on the same datasets, revisions and episodes, with 10 sampled frames. The worst clean stream, aloha episode 42 `cam_right_wrist`, read 0.749 before the floor and 0.739 after it, because one of its 10 frames, a close-up of the towel, reads a Laplacian variance of 2.99. The band rule moved *good* from 0.74 to 0.73. *bad* was kept at 0.55: the median `blur_5x5` stream reads 0.518, where 0.549 was measured with 0.7.0, so it still falls under it. The benchmark rates in the row are from 0.7.0 and were not re-run.
 
 Benchmark rates are per dataset, in the order pusht, cmu_stretch, aloha_static_towel, from `kalanos benchmark` with 30 sampled episodes under these bands. Four things limit them:
 
@@ -398,10 +400,23 @@ The measurements behind each metric's definition, on single datasets:
 
   | | sharp | box 3x3 | box 5x5 | box 9x9 |
   |---|---|---|---|---|
-  | cam_high | 0.813 (0.800-0.834) | 0.508 | 0.366 | 0.294 |
-  | cam_left_wrist | 0.780 (0.688-0.804) | 0.465 | 0.308 | 0.218 |
+  | cam_high | 0.816 | 0.533 | 0.462 | 0.572 |
+  | cam_left_wrist | 0.781 | 0.516 | 0.473 | 0 |
 
-  Under the calibrated band, sharp footage grades good and a 3x3 blur or worse critical. The range beside a sharp value is its minimum to maximum over the 10 frames.
+  Re-measured under the Laplacian variance floor below, on frames decoded to RGB and read as BT.601 luma, which reads higher than the first measurement on blurred frames. Sharp footage grades good, and a 3x3 or 5x5 blur critical. A 9x9 blur reads 0 on `cam_left_wrist`, where its Laplacian variance falls under the floor, but 0.572 (warning) on `cam_high`, above its own 3x3 and 5x5 readings: past about 5x5, what detail is left is increasingly pixel noise, which a re-blur removes.
+- **Laplacian variance floor.** A frame whose native Laplacian variance is under 3.0 scores 0, since past a heavy blur the re-blur loss reads the remaining pixel noise as sharp. A 300-frame camera bag of a moving disc, graded from MCAP, read:
+
+  | encoding | box 5x5 | box 9x9 | box 15x15 | box 25x25 |
+  |---|---|---|---|---|
+  | `rgb8`, without the floor | 0.615 | 0.706 | 0.836 | 0.931 |
+  | `rgb8`, with it | 0.615 | 0.702 | 0 | 0 |
+  | JPEG, without the floor | 0.598 | 0.704 | 0.828 | 0.928 |
+  | JPEG, with it | 0.598 | 0.704 | 0 | 0 |
+
+  3.0 is a candidate. Out-of-focus real footage reads 1.94 and 2.51, textureless close-ups in focus 4.9 and up, and the disc blurred 15x15 needs a floor above 2.85. Its limits:
+  - a 9x9 blur still reads higher than 5x5, and on aloha `cam_high` higher than 3x3, grading warning (0.572) where 3x3 and 5x5 grade critical;
+  - sensor noise above about 3.0 hides a heavy blur;
+  - a view with nothing in it to be sharp, such as a plain surface or a lens pressed close to an object, reads under 3.0 and so reads as blur, as does any frame of a camera that is dark throughout.
 - **Dim footage.** Re-encoded with libx264 and read in full on the same `cam_high` episode, a copy darkened to 0.2x read 5.4% frozen under a fixed difference floor and reads 0% with the contrast scaling, while a 10% freeze injected into it reads 9.6% (9.8% on the undarkened clip).
 - **Exposure follows each camera.** rda judges exposure by fixed gray levels: dark below a mean of 50, bright above 230, clipped at 20% of pixels at 250 or more, flat below a P95 - P5 of 20. Those rules marked every sampled frame of lerobot/pusht bad, because its simulator renders on a white background, and rda saw the same false blown-out results. No fixed level can separate the two: pusht frames average 249 to 250 with 74% to 84% of pixels at 255, where lerobot/cmu_stretch frames brightened 4x average 229 to 241 with 74% to 78%. So each frame is compared with its own camera instead, and pusht and cmu_stretch both read 0% on every episode. Overexposing, dimming to 0.4x or blacking out 4 of 10 sampled frames reads 40% on both. Contrast is not compared: it follows what is in view, and a third of clean pusht frames hold half the typical spread.
 - **Known limit.** Within one episode, a camera exposed the same way in most sampled frames is its own typical frame, so `exposure_shift_pct` reads it clean unless its frames are blank. Across episodes, a camera exposed one way in every episode gets a descriptive trait, and a single episode unlike its camera is flagged once the camera has 5 episodes. Below that, the per-episode limit still holds. A camera dark or dim throughout shows in `dark_frame_pct`, which judges each frame by itself.
@@ -570,7 +585,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `mean_jerk_norm` | default | 0.1 | 0.5 | candidate · low confidence · **report-only** (see *Jerk metrics are report-only*) |
 | `max_abs_jerk` | default | 0.1 | 0.5 | candidate · low confidence · **report-only** (see *Jerk metrics are report-only*) |
 | `hf_vibration_ratio` | default | 0.1 | 0.3 | candidate · low confidence |
-| `sharpness_score` | default | 0.74 | 0.55 | calibrated (see *Calibration*) · higher is better |
+| `sharpness_score` | default | 0.73 | 0.55 | calibrated (see *Calibration*) · higher is better |
 | `frame_count_vs_timebase` | default | 1% | 5% | candidate |
 | `camera_stream_present` | default | 1 | 0.5 | contract · higher is better |
 | `frames_readable` | default | 1 | 0.5 | contract · higher is better |

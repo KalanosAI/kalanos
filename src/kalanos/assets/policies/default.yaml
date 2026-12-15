@@ -51,7 +51,7 @@ metrics:
     higher_is_better: true
     thresholds:
       default:
-        good: 0.74
+        good: 0.73
         bad: 0.55
 
   # Calibrated on pusht, cmu_stretch and aloha_static_towel: good at the worst clean camera stream, bad at the median stream with 40% of its frames clipped.
