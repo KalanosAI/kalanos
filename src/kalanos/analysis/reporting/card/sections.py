@@ -738,13 +738,15 @@ def needs_attention(report: Report, ctx: CardContext) -> list[Text]:
     return lines
 
 
-def _freeze_start(members: list[Finding]) -> str:
+def _freeze_start(members: list[Finding], times: bool = True) -> str:
     """Say where the freezes among one Findings row's members start.
 
     Parameters
     ----------
     members : list[Finding]
         Every finding of the row, in report order.
+    times : bool
+        Whether to add the first run's time range when the evidence gives it.
 
     Returns
     -------
@@ -752,6 +754,8 @@ def _freeze_start(members: list[Finding]) -> str:
         ` from frame <i>` for the row's first repeated-frames finding with an integer
         `first_run_index`, or `, first from frame <i>` when there are several,
         since the row already counts its episodes.
+        Either ends in ` at <start>-<end> s` when `times` is set
+        and that finding's `runs_s` gives its first run's time range.
         Empty when no member has one, so the plain label stays.
     """
 
@@ -763,19 +767,34 @@ def _freeze_start(members: list[Finding]) -> str:
     ]
     if not frozen:
         return ""
-    frame = frozen[0].evidence["first_run_index"]
+    evidence = frozen[0].evidence
+    where = f"frame {evidence['first_run_index']}"
+    # Reports written before run times were recorded have no `runs_s`.
+    runs = evidence.get("runs_s")
+    if (
+        times
+        and isinstance(runs, list)
+        and runs
+        and isinstance(runs[0], list)
+        and len(runs[0]) == 2
+        and all(isinstance(t, int | float) and not isinstance(t, bool) for t in runs[0])
+    ):
+        start, end = runs[0]
+        where += f" at {start:.2f}-{end:.2f} s"
     if len(frozen) > 1:
-        return f", first from frame {frame}"
-    return f" from frame {frame}"
+        return f", first from {where}"
+    return f" from {where}"
 
 
-def _finding_labels(members: list[Finding]) -> list[str]:
+def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     """Name what one Findings row's members found, each label once.
 
     Parameters
     ----------
     members : list[Finding]
         Every finding of the row, in report order.
+    times : bool
+        Whether the repeated-frames label carries its freeze's time range.
 
     Returns
     -------
@@ -785,7 +804,7 @@ def _finding_labels(members: list[Finding]) -> list[str]:
     """
 
     # Computed once per row, since a row can hold a finding per episode.
-    freeze = _freeze_start(members)
+    freeze = _freeze_start(members, times)
     return _distinct(
         [
             metric_label(f.metric_id.removeprefix(f"{f.family}."))
@@ -826,22 +845,45 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
                 source,
                 consequence,
                 len({f.episode_id for f in members}),
-                _finding_labels(members),
+                members,
             )
             for (source, consequence), members in groups.items()
         ),
         key=lambda row: (_CONSEQUENCE_ORDER.index(row[1]), -row[2], row[0]),
     )
 
-    sep, pairs = ctx.theme.sep, []
-    for source, consequence, n_episodes, labels in rows[:_MAX_ROWS]:
+    sep = ctx.theme.sep
+
+    def right(n_episodes: int, labels: list[str], consequence: Consequence) -> Text:
         noun = "episode" if n_episodes == 1 else "episodes"
-        right = Text(f"{n_episodes} {noun} {sep} {', '.join(labels)}  ")
-        right.append(
+        cell = Text(f"{n_episodes} {noun} {sep} {', '.join(labels)}  ")
+        cell.append(
             consequence.value.replace("_", "-"),
             style=ctx.theme.style(_CONSEQUENCE_ROLE[consequence]),
         )
-        pairs.append((source, right))
+        return cell
+
+    shown = rows[:_MAX_ROWS]
+    cells = [
+        right(n_episodes, _finding_labels(members), consequence)
+        for _, consequence, n_episodes, members in shown
+    ]
+    # A long topic name and a late freeze can push the consequence off the line.
+    # The freeze's time then goes, since the report keeps it in `runs_s`.
+    width = _right_width(
+        [(row[0], cell) for row, cell in zip(shown, cells, strict=True)], ctx
+    )
+    pairs: list[tuple[Cell, Cell]] = [
+        (
+            source,
+            cell
+            if cell.cell_len <= width
+            else right(n_episodes, _finding_labels(members, times=False), consequence),
+        )
+        for cell, (source, consequence, n_episodes, members) in zip(
+            cells, shown, strict=True
+        )
+    ]
 
     lines = _rows(pairs, ctx)
     hidden = len({row[0] for row in rows[_MAX_ROWS:]})

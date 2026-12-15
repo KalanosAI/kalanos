@@ -3357,6 +3357,8 @@ def frozen_frame_pct(ctx: StreamContext) -> MetricResult:
         `report_only` in percent, with each counted run as a support interval,
         or `not_applicable` when the stream cannot be sampled,
         has no action stream beside it, or holds too few frames to show a freeze.
+        The evidence lists each counted run's time range in seconds as `runs_s`,
+        from its first repeated frame to its last.
     """
 
     # Step 1: the camera, and the actions that tell a freeze from an idle robot.
@@ -3427,6 +3429,13 @@ def frozen_frame_pct(ctx: StreamContext) -> MetricResult:
         "n_idle_runs": idle,
         "longest_run_s": float(longest / fps),
         "first_run_index": counted[0][0] if counted else None,
+        "runs_s": [
+            [
+                round(float(timestamps[index]), 3),
+                round(float(timestamps[min(index + run - 1, n - 1)]), 3),
+            ]
+            for index, run in counted
+        ],
         "eps": float(eps),
         "n_blank_pairs": n_blank,
     }

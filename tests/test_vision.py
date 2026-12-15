@@ -2065,6 +2065,7 @@ def test_isolated_duplicates_do_not_count():
     )
 
     assert result.value == 0
+    assert result.evidence["runs_s"] == []
 
 
 def test_a_dim_camera_is_not_read_as_frozen():
@@ -3201,16 +3202,20 @@ def test_exposure_shift_locates_its_bad_frames():
 
 
 def test_frozen_frames_locate_their_runs():
-    """A counted freeze is supported by exactly the frames that repeat."""
+    """A counted freeze is supported by exactly the frames that repeat,
+    and its time range runs from the first of them to the last."""
 
     frames = freeze_frames(clean_frames(frames=1000), start=220, length=20)
+    ctx = stream_context(frames, episode_streams=[_moving_actions(1000)])
+    timestamps = ctx.timestamps.to_numpy()
 
-    result = frozen_frame_pct(
-        stream_context(frames, episode_streams=[_moving_actions(1000)])
-    )
+    result = frozen_frame_pct(ctx)
 
     assert [(i.start, i.end_exclusive) for i in result.support.intervals] == [
         (220, 240)
+    ]
+    assert result.evidence["runs_s"] == [
+        [round(float(timestamps[220]), 3), round(float(timestamps[239]), 3)]
     ]
 
 

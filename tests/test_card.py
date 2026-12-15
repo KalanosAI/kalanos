@@ -224,17 +224,26 @@ def _not_checked_rows(text: str) -> list[str]:
     return rows[start:end]
 
 
-def _frozen(report: Report, episode_id: str, first_run_index: int) -> Finding:
+def _frozen(
+    report: Report,
+    episode_id: str,
+    first_run_index: int,
+    runs_s: list | None = None,
+) -> Finding:
     """A repeated-frames finding on `episode_id`,
-    whose freeze starts at `first_run_index`."""
+    whose freeze starts at `first_run_index`,
+    with its runs' time ranges when `runs_s` is given."""
 
+    evidence: dict = {"first_run_index": first_run_index}
+    if runs_s is not None:
+        evidence["runs_s"] = runs_s
     return report.findings[0].model_copy(
         update={
             "id": f"frozen-{episode_id}",
             "metric_id": "vision.frozen_frame_pct",
             "family": "vision",
             "episode_id": episode_id,
-            "evidence": {"first_run_index": first_run_index},
+            "evidence": evidence,
         }
     )
 
@@ -1138,25 +1147,66 @@ def test_the_not_checked_row_renders_without_episodes(vision_report):
 
 
 def test_a_repeated_frames_finding_names_the_frame_its_freeze_starts_at(vision_report):
-    """One freeze names its frame, and several name the first one's frame.
+    """One freeze names its frame and time range,
+    and several name the first one's.
 
     Both fit the default width with the consequence still shown.
     """
 
     first, second = (e.id for e in vision_report.episodes[:2])
+    runs_s = [[3.367, 4.333]]
     one = vision_report.model_copy(
-        update={"findings": [_frozen(vision_report, first, 101)]}
+        update={"findings": [_frozen(vision_report, first, 101, runs_s)]}
     )
     two = vision_report.model_copy(
         update={
             "findings": [
-                _frozen(vision_report, first, 101),
+                _frozen(vision_report, first, 101, runs_s),
                 _frozen(vision_report, second, 40),
             ]
         }
     )
 
     [row] = _section(render_terminal(one), "Findings")
-    assert "repeated frames from frame 101  review" in row
+    assert "repeated frames from frame 101 at 3.37-4.33 s  review" in row
     [row] = _section(render_terminal(two), "Findings")
-    assert "2 episodes - repeated frames, first from frame 101  review" in row
+    assert (
+        "2 episodes - repeated frames, first from frame 101 at 3.37-4.33 s  review"
+        in row
+    )
+
+
+def test_a_repeated_frames_row_too_wide_for_its_time_keeps_the_consequence(
+    vision_report,
+):
+    """A row one cell too narrow for the freeze's time drops the time,
+    so the frame and the consequence stay whole."""
+
+    first, second = (e.id for e in vision_report.episodes[:2])
+    report = vision_report.model_copy(
+        update={
+            "findings": [
+                _frozen(vision_report, first, 12345, [[411.5, 412.467]]),
+                _frozen(vision_report, second, 40),
+            ]
+        }
+    )
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert "first from frame 12345 at 411.50-412.47 s  review" in wide
+
+    [row] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert row.endswith("repeated frames, first from frame 12345  review")
+
+
+def test_a_repeated_frames_finding_without_run_times_names_only_its_frame(
+    vision_report,
+):
+    """A finding from a report written before run times keeps the frame alone."""
+
+    first = vision_report.episodes[0].id
+    report = vision_report.model_copy(
+        update={"findings": [_frozen(vision_report, first, 101)]}
+    )
+
+    [row] = _section(render_terminal(report), "Findings")
+    assert "repeated frames from frame 101  review" in row
