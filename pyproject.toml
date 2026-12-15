@@ -1,7 +1,7 @@
 [project]
 name = "kalanos"
 version = "0.11.0"
-description = "Grade robot training data before you train on it: a 0-100 readiness score, the blocking episodes to exclude, and the evidence behind every finding, for LeRobot, HDF5, MCAP, CSV and JSON recordings"
+description = "Validate robotics datasets before policy training. Audit LeRobot, HDF5, ROS 2 MCAP, CSV, and JSON recordings locally and see which episodes to replay and why."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -10,14 +10,14 @@ authors = [{ name = "Kalanos AI" }]
 keywords = [
     "robotics",
     "data-quality",
-    "dataset",
+    "dataset-validation",
     "lerobot",
     "imitation-learning",
     "robot-learning",
     "hdf5",
     "mcap",
     "ros2",
-    "sensor-data",
+    "robotics-data-quality",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
