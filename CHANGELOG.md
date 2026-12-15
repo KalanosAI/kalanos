@@ -4,6 +4,13 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [0.11.1] - 2026-12-15
+
+### Changed
+
+- Clarified the PyPI summary and keywords for robotics dataset validation.
+- Updated the README quickstart, sample audit report, and adapter and profile documentation.
+
 ## [0.11.0] - 2026-12-08
 
 Report schema 8.4.0.
@@ -479,6 +486,7 @@ Every episode now gets one decision, and the readiness score, the gate and the e
 
 Initial public release.
 
+[0.11.1]: https://github.com/KalanosAI/kalanos/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/KalanosAI/kalanos/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/KalanosAI/kalanos/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/KalanosAI/kalanos/compare/v0.10.2...v0.10.3
