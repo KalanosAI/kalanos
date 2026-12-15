@@ -375,6 +375,70 @@ def _write_camera_bag(
         writer.finish()
 
 
+def _write_cameras_bag(folder, cameras: dict[str, list[dict]]) -> None:
+    """Write a bag with joint states, a moving `/cmd_vel` and several cameras.
+
+    Every topic is at 30 Hz, one message per index at the same log time.
+    `/cmd_vel` moves throughout, so `frozen_frame_pct` has the action stream it needs.
+    It goes in `folder / "bag" / "cameras.mcap"`, which `_grade_bag(folder)` grades.
+
+    Parameters
+    ----------
+    folder : Path
+        The folder to create the `bag` folder in.
+    cameras : dict of str to list of dict
+        Each JPEG camera topic's messages, fields other than `header`,
+        all of the same length.
+    """
+
+    (folder / "bag").mkdir(parents=True)
+    n_messages = len(next(iter(cameras.values())))
+    step_ns, start_ns = 1_000_000_000 // 30, 1_700_000_000 * 10**9
+    rng = numpy.random.default_rng(0)
+    positions = numpy.cumsum(rng.normal(0, 0.01, (n_messages, 3)), axis=0)
+    speeds = rng.normal(size=n_messages)
+    with (folder / "bag" / "cameras.mcap").open("wb") as handle:
+        writer = Ros2Writer(handle)
+        joints = writer.register_msgdef(
+            "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF
+        )
+        twist = writer.register_msgdef("geometry_msgs/msg/Twist", _TWIST_MSGDEF)
+        images = writer.register_msgdef(_COMPRESSED, COMPRESSED_IMAGE_MSGDEF)
+        for i in range(n_messages):
+            ns = start_ns + i * step_ns
+            header = {
+                "stamp": {"sec": ns // 10**9, "nanosec": ns % 10**9},
+                "frame_id": "base",
+            }
+            times = {"log_time": ns, "publish_time": ns, "sequence": i}
+            writer.write_message(
+                "/joint_states",
+                joints,
+                {
+                    "header": header,
+                    "name": ["a", "b", "c"],
+                    "position": positions[i].tolist(),
+                    "velocity": [],
+                    "effort": [],
+                },
+                **times,
+            )
+            writer.write_message(
+                "/cmd_vel",
+                twist,
+                {
+                    "linear": {"x": float(speeds[i]), "y": 0.0, "z": 0.0},
+                    "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+                },
+                **times,
+            )
+            for topic, messages in cameras.items():
+                writer.write_message(
+                    topic, images, {"header": header, **messages[i]}, **times
+                )
+        writer.finish()
+
+
 def _grade_bag(tmp_path, tier: str = "full", exit_code: int | None = None) -> Report:
     """Grade `tmp_path / "bag"` through the CLI under the vision profile.
 
@@ -1022,6 +1086,50 @@ def test_a_frozen_camera_bag_passes_the_vision_profile(tmp_path):
     assert camera.metrics["frames_readable"].value == 1.0
     assert "/camera/wrist/image_raw/compressed" in not_checked
     assert "freezes" in not_checked and "no action stream" in not_checked
+
+
+def test_only_the_frozen_and_the_blurred_camera_are_flagged(tmp_path):
+    """Verify a freeze and a blur are each flagged on their own camera topic only.
+
+    The wrist camera repeats frame 100 over frames 101 to 130, and the front camera
+    is blurred throughout, so each topic must carry exactly its own finding,
+    with the freeze located at its frames and seconds.
+    """
+
+    wrist_topic, front_topic = _WRIST, "/camera/front/image_raw/compressed"
+    frames = _moving_frames(300)
+    frozen = list(frames)
+    frozen[101:131] = [frames[100]] * 30
+    _write_cameras_bag(
+        tmp_path,
+        {
+            wrist_topic: [_jpeg(frame) for frame in frozen],
+            front_topic: [_jpeg(cv2.blur(frame, (5, 5))) for frame in frames],
+        },
+    )
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    cameras = {s.taxonomy_type: s for s in episode.streams if s.kind == "image"}
+    wrist = cameras[f"unmapped.{wrist_topic}"]
+    front = cameras[f"unmapped.{front_topic}"]
+    [freeze] = [f for f in report.findings if f.metric_id == "vision.frozen_frame_pct"]
+    [blur] = [f for f in report.findings if f.metric_id == "vision.sharpness_score"]
+
+    assert freeze.stream == wrist.taxonomy_type
+    assert freeze.evidence["runs_s"] == [[3.367, 4.333]]
+    assert [(i.start, i.end_exclusive) for i in freeze.support.intervals] == [
+        (101, 131)
+    ]
+    assert blur.stream == front.taxonomy_type
+    assert front.metrics["frozen_frame_pct"].evidence["n_runs"] == 0
+    assert wrist.metrics["sharpness_score"].status == "good"
+    assert freeze.source_path is not None and freeze.source_path.endswith(
+        "cameras.mcap"
+    )
+    assert blur.source_path is not None and blur.source_path.endswith("cameras.mcap")
+    assert episode.eligibility is not None
+    assert episode.eligibility.status == "review"
 
 
 def test_a_bag_that_fails_before_any_frame_is_not_applicable(tmp_path):
