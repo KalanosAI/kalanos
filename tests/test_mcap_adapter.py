@@ -1132,6 +1132,40 @@ def test_only_the_frozen_and_the_blurred_camera_are_flagged(tmp_path):
     assert episode.eligibility.status == "review"
 
 
+@pytest.mark.parametrize(
+    ("schema_name", "encode"),
+    [
+        ("sensor_msgs/msg/Image", lambda frame: raw_image(frame, "rgb8")),
+        (_COMPRESSED, _jpeg),
+    ],
+    ids=["rgb8", "jpeg"],
+)
+def test_heavier_blur_never_scores_sharper(tmp_path, schema_name, encode):
+    """Verify each heavier box blur grades warning or worse and scores no sharper.
+
+    Past a 5x5 blur the disc frames keep almost no detail,
+    and the re-blur loss of the pixel noise left reads as high as a sharp frame's.
+    """
+
+    frames = _moving_frames(300)
+    results = []
+    for size in (5, 15, 25):
+        folder = tmp_path / str(size)
+        _write_camera_bag(
+            folder,
+            [encode(cv2.blur(frame, (size, size))) for frame in frames],
+            schema_name=schema_name,
+        )
+        [episode] = _grade_bag(folder).episodes
+        [camera] = [s for s in episode.streams if s.kind == "image"]
+        results.append(camera.metrics["sharpness_score"])
+
+    assert all(r.status in ("warning", "critical") for r in results), results
+    values = [r.value for r in results]
+    assert all(v is not None for v in values)
+    assert values == sorted(values, reverse=True)
+
+
 def test_a_bag_that_fails_before_any_frame_is_not_applicable(tmp_path):
     """Verify a topic no frame of which decodes skips the pixel checks, naming why."""
 
