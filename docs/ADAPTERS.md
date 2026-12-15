@@ -1,4 +1,4 @@
-# Adapters
+# Robotics dataset adapters for LeRobot, HDF5, and MCAP/ROS 2
 
 The `Adapter` protocol, plugin discovery, selection by confidence, the contract suite, the `kalanos new adapter` scaffold, and eight built-in adapters all exist: `csv`, `delimited`, `json` and `jsonl` (text tables, all via `TabularAdapter`); `lerobot_v2` and `lerobot_v3` (LeRobot dataset directories); and `hdf5` and `mcap` (each behind its own extra). A third-party format installs as a package through the same entry points, with no privileged path. What is *not* yet wired is loading a single-file adapter from `--plugin` or the plugin directory — that remains the target shape, noted where it appears below.
 
