@@ -90,6 +90,15 @@ _BLOB_KINDS = {
     "sensor_msgs/msg/PointCloud2": Kind.POINTS,
 }
 
+# Some recorders leave the `msg` folder out of a type name.
+# Other types keep the spelling the bag uses, because the dictionary matches on it:
+# renaming `sensor_msgs/JointState` would type velocity and effort as joint position.
+_SHORT_BLOB_NAMES: dict[str, str] = {
+    "sensor_msgs/Image": IMAGE,
+    "sensor_msgs/CompressedImage": COMPRESSED_IMAGE,
+    "sensor_msgs/PointCloud2": "sensor_msgs/msg/PointCloud2",
+}
+
 # A depth image is recognised by its encoding, whatever the topic is called.
 _DEPTH_TAXONOMY = "extero.depth"
 
@@ -138,6 +147,7 @@ def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
     Everything else — a channel not encoded as CDR, or backed by a schema not
     encoded as ros2msg — is dropped and logged at debug:
     a protobuf topic sitting beside a ROS 2 one is ordinary, not a fault.
+    An image or point cloud type is returned in its `pkg/msg/Name` spelling.
     """
 
     readable: dict[str, tuple[str, str]] = {}
@@ -156,7 +166,10 @@ def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
             )
             continue
         # The text only fills `source_dtype`, so bad bytes must not refuse the file.
-        readable[channel.topic] = (schema.name, schema.data.decode(errors="replace"))
+        readable[channel.topic] = (
+            _SHORT_BLOB_NAMES.get(schema.name, schema.name),
+            schema.data.decode(errors="replace"),
+        )
     return readable
 
 
