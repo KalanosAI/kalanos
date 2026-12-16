@@ -110,6 +110,27 @@ _JOINT_STATE_MSGDEF = "\n".join(
         *_TIME,
     ]
 )
+_POINT_CLOUD_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "uint32 height",
+        "uint32 width",
+        "sensor_msgs/PointField[] fields",
+        "bool is_bigendian",
+        "uint32 point_step",
+        "uint32 row_step",
+        "uint8[] data",
+        "bool is_dense",
+        *_HEADER,
+        *_TIME,
+        _SEPARATOR,
+        "MSG: sensor_msgs/PointField",
+        "string name",
+        "uint32 offset",
+        "uint8 datatype",
+        "uint32 count",
+    ]
+)
 
 _STAMP = {"sec": 1, "nanosec": 0}
 
@@ -323,7 +344,8 @@ def _write_camera_bag(
     camera : list of dict
         Each camera message's fields other than `header`, one per joint-state message.
     schema_name : str
-        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`.
+        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`,
+        with or without the `msg/`.
     topic : str
         The camera topic's name.
     name : str
@@ -342,7 +364,7 @@ def _write_camera_bag(
         )
         images = writer.register_msgdef(
             schema_name,
-            COMPRESSED_IMAGE_MSGDEF if schema_name == _COMPRESSED else IMAGE_MSGDEF,
+            IMAGE_MSGDEF if schema_name.endswith("/Image") else COMPRESSED_IMAGE_MSGDEF,
         )
         for i, fields in enumerate(camera):
             ns = start_ns + i * step_ns
@@ -958,6 +980,56 @@ def test_a_bag_with_only_an_image_topic_is_still_read(tmp_path):
     assert stream.kind is Kind.IMAGE
 
 
+@pytest.mark.parametrize(
+    ("schema_name", "lay_out"),
+    [
+        ("sensor_msgs/Image", lambda frame: raw_image(frame, "rgb8")),
+        ("sensor_msgs/CompressedImage", _jpeg),
+    ],
+)
+def test_a_camera_type_without_the_msg_folder_is_graded(tmp_path, schema_name, lay_out):
+    """Verify a camera topic typed without `msg/` has its frames examined."""
+
+    frames = [lay_out(frame) for frame in _moving_frames(60)]
+    _write_camera_bag(tmp_path, frames, schema_name=schema_name)
+
+    report = _grade_bag(tmp_path)
+    [episode] = report.episodes
+    camera = next(s for s in episode.streams if s.source_field == _WRIST)
+
+    assert [c.source_field for c in report.cameras] == [_WRIST]
+    assert camera.metrics["frames_readable"].value == 1.0
+    assert camera.metrics["exposure_shift_pct"].evidence["n_frames"] == 60
+
+
+@pytest.mark.parametrize(
+    "schema_name", ["sensor_msgs/msg/PointCloud2", "sensor_msgs/PointCloud2"]
+)
+def test_a_point_cloud_carries_no_channels(tmp_path, schema_name):
+    """Verify a point cloud's layout fields are not read as signals."""
+
+    path = tmp_path / "lidar.mcap"
+    message = {
+        "header": {"stamp": _STAMP, "frame_id": "lidar"},
+        "height": 1,
+        "width": 1,
+        "fields": [{"name": "x", "offset": 0, "datatype": 7, "count": 1}],
+        "is_bigendian": False,
+        "point_step": 4,
+        "row_step": 4,
+        "data": bytes(4),
+        "is_dense": True,
+    }
+    _write_bag(path, [("/points", schema_name, _POINT_CLOUD_MSGDEF, message)])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.kind is Kind.POINTS
+    assert stream.channels == []
+    assert stream.payload is None
+
+
 def test_a_bag_where_nothing_yields_a_stream_keeps_the_plain_reason(tmp_path):
     """Verify a bag with no system topic keeps the plain refusal reason."""
 
@@ -985,6 +1057,14 @@ def test_a_bag_where_nothing_yields_a_stream_keeps_the_plain_reason(tmp_path):
         ),
         (
             "sensor_msgs/msg/CompressedImage",
+            {"format": "16UC1; compressedDepth png", "data": b"\x89PNG"},
+        ),
+        (
+            "sensor_msgs/Image",
+            raw_image(numpy.zeros((4, 4, 2), dtype=numpy.uint8), "16UC1"),
+        ),
+        (
+            "sensor_msgs/CompressedImage",
             {"format": "16UC1; compressedDepth png", "data": b"\x89PNG"},
         ),
     ],

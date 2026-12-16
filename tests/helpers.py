@@ -834,7 +834,8 @@ def write_image_bag(
     path : Path
         Where to write the bag.
     schema_name : str
-        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`.
+        `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage`,
+        with or without the `msg/`.
     messages : Sequence[dict]
         Each message's fields other than `header`.
     topic : str
@@ -843,11 +844,7 @@ def write_image_bag(
 
     from mcap_ros2.writer import Writer
 
-    msgdef = (
-        IMAGE_MSGDEF
-        if schema_name == "sensor_msgs/msg/Image"
-        else COMPRESSED_IMAGE_MSGDEF
-    )
+    msgdef = IMAGE_MSGDEF if schema_name.endswith("/Image") else COMPRESSED_IMAGE_MSGDEF
     with path.open("wb") as handle:
         writer = Writer(handle)
         schema = writer.register_msgdef(schema_name, msgdef)
