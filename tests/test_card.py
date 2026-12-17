@@ -724,6 +724,32 @@ def test_not_analysed_stacks_the_reason_when_a_row_does_not_fit(csv_report):
     assert rows[1].startswith("    no schema")
 
 
+def test_not_analysed_lists_untimed_json_after_refusals_and_before_other_skips(
+    csv_report,
+):
+    root = UPath("/datasets/bags")
+    refused = UnresolvedSource(
+        path=root / "cut.mcap", schema_so_far=SourceSchema(), reason="truncated"
+    )
+    skipped = [
+        SkippedSource(path=root / f"{n}/metadata.yaml", reason=SkipReason.NO_ADAPTER)
+        for n in range(3)
+    ]
+    skipped.append(
+        SkippedSource(path=root / "episode.json", reason=SkipReason.NO_TIME_AXIS)
+    )
+    report = csv_report.model_copy(
+        update={"root": root, "unresolved": [refused], "skipped": skipped}
+    )
+    rows = _section(render_terminal(report), "Not analysed")
+
+    assert [row.split() for row in rows[:3]] == [
+        ["cut.mcap", "no", "schema:", "truncated"],
+        ["episode.json", "no", "time", "axis"],
+        ["0/metadata.yaml", "no", "adapter"],
+    ]
+
+
 def test_the_footer_points_at_the_report_only_when_one_was_written(csv_report):
     written = render_terminal(csv_report, report_path="x/report.json").splitlines()
     unwritten = render_terminal(csv_report).splitlines()

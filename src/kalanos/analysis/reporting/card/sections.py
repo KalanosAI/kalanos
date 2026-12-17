@@ -1141,7 +1141,8 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
 def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
     """The source files that never reached grading, and why.
 
-    Refused files come first, then skipped ones, then hidden entries,
+    Refused files come first, then JSON files with no time axis,
+    then other skipped files, then hidden entries,
     so a run with many hidden entries still shows what was refused.
     The path column is as wide as the longest path shown.
     When a row would not fit on one line, every row puts its reason on a line of
@@ -1165,7 +1166,8 @@ def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
         (_under_root(item.path, report.root), f"no schema: {item.reason}")
         for item in report.unresolved
     ]
-    skipped = sorted(report.skipped, key=lambda item: item.reason is SkipReason.HIDDEN)
+    order = {SkipReason.NO_TIME_AXIS: 0, SkipReason.HIDDEN: 2}
+    skipped = sorted(report.skipped, key=lambda item: order.get(item.reason, 1))
     sources += [
         (_under_root(item.path, report.root), item.reason.value.replace("_", " "))
         for item in skipped

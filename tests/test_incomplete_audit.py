@@ -22,11 +22,15 @@ from kalanos.analysis import pipeline
 from kalanos.analysis.adapters.lerobot.v3 import LeRobotV3Adapter
 from kalanos.analysis.adapters.select import Selection, select_adapter
 from kalanos.analysis.models.adapters import AdapterRefusal, DatasetInfo
+from kalanos.analysis.models.discovery import SkipReason
 from kalanos.analysis.models.domain import Episode
 from kalanos.analysis.models.provenance import Inventory
 from kalanos.api import grade
 from kalanos.assets.policy import load_policy
 from kalanos.cli import app
+
+# Local
+from helpers import MCAP_FIXTURE
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -35,6 +39,11 @@ from kalanos.cli import app
 
 TINY_V3 = Path(__file__).parent / "fixtures" / "lerobot_v3_tiny"
 NO_TIME_CSV = "a,b\n1,2\n3,4\n"
+TIMED_CSV = "timestamp,x\n" + "".join(f"{i / 10},{i}\n" for i in range(20))
+EPISODE_JSON = json.dumps({"episode_id": 3, "task": "pick up the cup"}, indent=2)
+TRUNCATED_JSON = EPISODE_JSON[:-5]
+TIMED_JSON = json.dumps([{"timestamp": i / 10, "x": i} for i in range(20)], indent=2)
+COLUMN_JSON = json.dumps({"timestamps": [0.0, 0.1, 0.2], "qpos": [1, 2, 3]}, indent=2)
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -130,6 +139,36 @@ def _truncated_tiny(tmp_path: Path) -> Path:
     shutil.copytree(TINY_V3, copy)
     _keep_episodes(copy, 1)
     return copy
+
+
+def _folder(tmp_path: Path, files: dict[str, str | bytes]) -> Path:
+    """A folder holding `files`, each name mapped to its content."""
+
+    folder = tmp_path / "recordings"
+    folder.mkdir()
+    for name, content in files.items():
+        data = content.encode() if isinstance(content, str) else content
+        (folder / name).write_bytes(data)
+    return folder
+
+
+def _bag() -> bytes:
+    """The tiny MCAP fixture's bytes."""
+
+    return MCAP_FIXTURE.read_bytes()
+
+
+def _truncated_bag() -> bytes:
+    """An MCAP file cut off inside its first records, which the reader refuses."""
+
+    return _bag()[:64]
+
+
+def _refused_names(report) -> list[str]:
+    """The file names the inventory counts as refused, in name order."""
+
+    assert report.inventory is not None
+    return sorted(Path(source).name for source in report.inventory.refused_sources)
 
 
 def _run_with(adapter, path: Path):
@@ -457,3 +496,95 @@ def test_distinct_ids_record_no_failed_episode():
     inv = grade(TINY_V3).inventory
     assert inv is not None
     assert inv.failed == [] and inv.complete is True
+
+
+# A JSON file with no time axis beside a graded bag is skipped, not refused
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        pytest.param("a_episode.json", EPISODE_JSON, id="read before the bag"),
+        pytest.param("z_episode.json", EPISODE_JSON, id="read after the bag"),
+        # A recording Kalanos can't time is skipped too: the rule's accepted cost.
+        pytest.param("qpos.json", COLUMN_JSON, id="column-style recording"),
+    ],
+)
+def test_an_untimed_json_beside_a_graded_bag_leaves_the_inventory_complete(
+    tmp_path, name, content
+):
+    folder = _folder(tmp_path, {"bag.mcap": _bag(), name: content})
+    report = grade(folder)
+    assert [episode.adapter for episode in report.episodes] == ["mcap"]
+    assert _refused_names(report) == []
+    assert report.inventory is not None and report.inventory.complete is True
+    assert report.run is not None and report.run.completion.value == "complete"
+    assert report.unresolved == []
+    assert [(s.path.name, s.reason) for s in report.skipped] == [
+        (name, SkipReason.NO_TIME_AXIS)
+    ]
+    assert CliRunner().invoke(app, ["grade", str(folder)]).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("files", "refused"),
+    [
+        pytest.param(
+            {
+                "bag.mcap": _bag(),
+                "cut.mcap": _truncated_bag(),
+                "episode.json": EPISODE_JSON,
+            },
+            ["cut.mcap"],
+            id="a refused bag beside a graded one",
+        ),
+        pytest.param(
+            {"cut.mcap": _truncated_bag(), "episode.json": EPISODE_JSON},
+            ["cut.mcap", "episode.json"],
+            id="no bag graded",
+        ),
+        pytest.param(
+            {"bag.mcap": _bag(), "broken.json": TRUNCATED_JSON},
+            ["broken.json"],
+            id="a JSON file that does not parse",
+        ),
+        pytest.param(
+            {
+                "bag.mcap": _bag(),
+                "episode.json": EPISODE_JSON,
+                "rows.json": TIMED_JSON,
+            },
+            ["episode.json"],
+            id="a JSON recording graded too",
+        ),
+        pytest.param(
+            {"a.json": EPISODE_JSON, "b.json": COLUMN_JSON},
+            ["a.json", "b.json"],
+            id="only untimed JSON",
+        ),
+        pytest.param(
+            {"run.csv": TIMED_CSV, "episode.json": EPISODE_JSON},
+            ["episode.json"],
+            id="a CSV recording and no bag",
+        ),
+        pytest.param(
+            {"bag.mcap": _bag(), "no_time.csv": NO_TIME_CSV},
+            ["no_time.csv"],
+            id="an untimed CSV",
+        ),
+        pytest.param(
+            {"bag.mcap": _bag(), "episode.jsonl": json.dumps({"episode_id": 3})},
+            ["episode.jsonl"],
+            id="an untimed one-record JSONL",
+        ),
+    ],
+)
+def test_other_refusals_still_leave_the_inventory_incomplete(tmp_path, files, refused):
+    folder = _folder(tmp_path, files)
+    report = grade(folder)
+    assert _refused_names(report) == refused
+    assert sorted(item.path.name for item in report.unresolved) == refused
+    assert report.inventory is not None and report.inventory.complete is False
+    result = CliRunner().invoke(app, ["grade", str(folder)])
+    assert isinstance(result.exception, SystemExit)
+    assert result.exit_code == 1
