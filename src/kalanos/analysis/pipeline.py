@@ -73,7 +73,7 @@ from kalanos.analysis.models.provenance import (
     RunInfo,
 )
 from kalanos.analysis.models.report import AnalysedEpisode, DatasetWarning, Report
-from kalanos.analysis.models.schema import UnresolvedSource
+from kalanos.analysis.models.schema import RefusalCode, UnresolvedSource
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
 from kalanos.analysis.reporting.stream import StreamedReport
@@ -535,6 +535,34 @@ def _inventory_mismatch_message(
     return f"{message} Episodes {listed} have no index entry."
 
 
+def _json_beside_bags(
+    untimed_json: list[UPath], graded_adapters: set[str]
+) -> list[UPath]:
+    """Pick the untimed JSON files that are not a gap in the inventory.
+
+    A folder of bags often holds small JSON files that describe the recordings.
+    Once a bag is graded, a JSON file with no time axis is taken for one of those.
+    A graded JSON file switches this off: the folder then keeps recordings in JSON,
+    so an untimed one may be a recording too.
+
+    Parameters
+    ----------
+    untimed_json : list[UPath]
+        `.json` files the `json` adapter refused for want of a time axis.
+    graded_adapters : set[str]
+        Names of the adapters that graded at least one episode, over the whole run.
+
+    Returns
+    -------
+    list[UPath]
+        The files to report as skipped, or none when the rule does not hold.
+    """
+
+    if "mcap" not in graded_adapters or "json" in graded_adapters:
+        return []
+    return untimed_json
+
+
 def _lies_under(path: UPath, claimed_root: UPath) -> bool:
     """Check whether `path` sits inside `claimed_root`, itself excluded."""
 
@@ -720,6 +748,9 @@ def run(
     # Under `select`, each source's graded episodes plus the ids it lacks.
     selected_expected = 0
     refused_sources: list[str] = []
+    graded_adapters: set[str] = set()
+    # Paths alone: a kept refusal's traceback would hold its file's parsed data.
+    untimed_json: list[UPath] = []
     # Set when a source's episode index and its data disagree on its episodes.
     counts_disagree = False
     graded_ids: set[str] = set()
@@ -953,6 +984,13 @@ def run(
             # A refused source is not one failed episode: the episodes it did
             # not yield are a gap of unknown size unless it declared a count.
             refused_sources.append(str(candidate.path))
+            # The adapter bids on content, so it can read a `.jsonl` or `.txt` too.
+            if (
+                selection.name == "json"
+                and candidate.path.suffix.lower() == ".json"
+                and refusal.code is RefusalCode.NO_TIME_INDEX
+            ):
+                untimed_json.append(candidate.path)
         # A declared count the adapter did not deliver is an inventory gap:
         # those episodes exist somewhere and have no identities here, so they
         # are counted as unresolved rather than silently dropped from the
@@ -1036,6 +1074,7 @@ def run(
             )
         if not loaded:
             continue
+        graded_adapters.add(selection.name)
         logger.info("%s: analysed by %s", candidate.path, selection.name)
 
     unmatched = [o for o in overrides if o.feature not in matched]
@@ -1049,6 +1088,18 @@ def run(
         )
         for feature, label, indices in repeated_labels
     )
+
+    # Files are read in path order and a bag can come after its JSON files,
+    # so this waits until every file has been read.
+    beside_bags = _json_beside_bags(untimed_json, graded_adapters)
+    if beside_bags:
+        moved = {str(path) for path in beside_bags}
+        unresolved = [item for item in unresolved if str(item.path) not in moved]
+        refused_sources = [item for item in refused_sources if item not in moved]
+        skipped.extend(
+            SkippedSource(path=path, reason=SkipReason.NO_TIME_AXIS)
+            for path in beside_bags
+        )
 
     # Step 7: assemble the report from every episode graded.
     logger.info("graded %d episode(s); %d unresolved", len(builder), len(unresolved))
