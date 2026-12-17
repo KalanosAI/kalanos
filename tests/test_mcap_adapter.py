@@ -23,18 +23,26 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters.mcap import images as mcap_images
-from kalanos.analysis.adapters.mcap.adapter import McapAdapter, _field_dtypes
+from kalanos.analysis.adapters.mcap.adapter import (
+    McapAdapter,
+    _field_dtypes,
+    _long_type_name,
+)
 from kalanos.analysis.adapters.video import DecodeFailed, SampledFrames
+from kalanos.analysis.bindings import resolve_stream, typed_views
 from kalanos.analysis.metrics import vision
 from kalanos.analysis.metrics.vision import is_camera_footage
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.coverage import Availability
+from kalanos.analysis.models.dictionary import Dictionary
 from kalanos.analysis.models.domain import Clock, Kind, Stream
+from kalanos.analysis.models.mapping import MappingOverride, OverrideOrigin
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.analysis.models.report import Report
 from kalanos.analysis.reporting.card import render_terminal
 from kalanos.api import grade
+from kalanos.assets.dictionary import load_default_dictionary
 from kalanos.cli import app
 from kalanos.testing import check_adapter
 
@@ -684,6 +692,113 @@ def test_a_joint_state_topic_keeps_velocity_and_effort():
         "effort_0",
         "effort_1",
     ]
+
+
+@pytest.mark.parametrize(
+    "schema_name", ["sensor_msgs/msg/JointState", "sensor_msgs/JointState"]
+)
+def test_joint_state_channels_are_typed_by_their_message_field(tmp_path, schema_name):
+    """Verify each field gets its own type, in both spellings and on any topic name."""
+
+    _, _, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    _write_bag(path, [("/foo", schema_name, msgdef, message)])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+    views = typed_views(resolve_stream(stream, dictionary=load_default_dictionary()))
+
+    assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
+        "proprio.joint_position": ["position_0", "position_1"],
+        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
+        "proprio.joint_torque": ["effort_0", "effort_1"],
+    }
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_a_map_on_a_joint_state_topic_retypes_its_position_only(tmp_path, alias):
+    """Verify `--map` reaches position whether or not the dictionary types the topic."""
+
+    raw = load_default_dictionary().model_dump()
+    if not alias:
+        aliases = raw["entries"]["proprio.joint_position"]["aliases"]
+        aliases.remove("sensor_msgs/msg/JointState")
+    dictionary = Dictionary.model_validate(raw)
+    _, _, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    _write_bag(path, [("/foo", "sensor_msgs/msg/JointState", msgdef, message)])
+    override = MappingOverride(
+        feature="/foo",
+        taxonomy_type="action.joint_position_command",
+        origin=OverrideOrigin.ARGUMENT,
+    )
+
+    [episode] = list(McapAdapter(dictionary=dictionary).episodes(UPath(path)))
+    [stream] = episode.streams
+    views = typed_views(
+        resolve_stream(stream, dictionary=dictionary, override=override)
+    )
+
+    assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
+        "action.joint_position_command": ["position_0", "position_1"],
+        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
+        "proprio.joint_torque": ["effort_0", "effort_1"],
+    }
+
+
+@pytest.mark.parametrize("folder", ["msg/", ""])
+@pytest.mark.parametrize(
+    ("package", "name", "taxonomy_type"),
+    [
+        ("sensor_msgs", "JointState", "proprio.joint_position"),
+        ("sensor_msgs", "Imu", "extero.imu"),
+        ("sensor_msgs", "BatteryState", "proprio.battery_power"),
+        ("nav_msgs", "Odometry", "derived.odometry"),
+        ("geometry_msgs", "WrenchStamped", "proprio.ee_wrench"),
+    ],
+)
+def test_a_message_type_resolves_in_both_spellings(
+    tmp_path, folder, package, name, taxonomy_type
+):
+    """Verify a type named without `msg/` is typed like its full spelling."""
+
+    path = tmp_path / "sensor.mcap"
+    message = {"header": {"stamp": _STAMP, "frame_id": ""}, "value": 1.0}
+    _write_bag(path, [("/foo", f"{package}/{folder}{name}", _STAMPED_MSGDEF, message)])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.taxonomy_type for s in episode.streams] == [taxonomy_type]
+
+
+def test_a_custom_alias_in_the_short_spelling_still_types_a_topic(tmp_path):
+    """Verify a dictionary alias written `pkg/Name` matches a topic of that type."""
+
+    raw = load_default_dictionary().model_dump()
+    raw["entries"]["proprio.ee_wrench"]["aliases"].append("my_pkg/Force")
+    dictionary = Dictionary.model_validate(raw)
+    path = tmp_path / "force.mcap"
+    message = {"header": {"stamp": _STAMP, "frame_id": ""}, "value": 1.0}
+    _write_bag(path, [("/foo", "my_pkg/Force", _STAMPED_MSGDEF, message)])
+
+    [episode] = list(McapAdapter(dictionary=dictionary).episodes(UPath(path)))
+
+    assert [s.taxonomy_type for s in episode.streams] == ["proprio.ee_wrench"]
+
+
+@pytest.mark.parametrize(
+    ("type_name", "expected"),
+    [
+        ("sensor_msgs/Imu", "sensor_msgs/msg/Imu"),
+        ("sensor_msgs/msg/Imu", "sensor_msgs/msg/Imu"),
+        ("std_srvs/srv/Trigger", "std_srvs/srv/Trigger"),
+        ("Imu", "Imu"),
+    ],
+)
+def test_only_a_two_part_type_name_gains_the_msg_folder(type_name, expected):
+    """Verify a service type and a name without a package are left as they are."""
+
+    assert _long_type_name(type_name) == expected
 
 
 def test_a_nested_message_flattens_to_axis_channels():
