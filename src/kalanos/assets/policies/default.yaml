@@ -413,12 +413,12 @@ metrics:
   # No bound decided; docs/METRICS.md marks it to define.
   motion.still_drift: {weight: 1}
 
-  # Candidate (low confidence): deliberate motion lives below ~5 Hz, so a large
-  # share of torque energy above 20 Hz is mechanical. Bounds unconfirmed against
-  # real recordings — validate before treating these as decided.
+  # Report-only: an arm that holds still has no low-frequency motion to divide by,
+  # so its sensor noise reads as vibration. The band is a candidate (low confidence).
   motion.hf_vibration_ratio:
     weight: 2
     core: true
+    report_only: true
     thresholds:
       default:
         good: 0.1

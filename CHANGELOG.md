@@ -16,6 +16,7 @@ Before 1.0, a minor version can break the report schema or the CLI.
 ### Changed
 
 - `spike_pct` now floors each window's spread at the channel's quantisation step, the smallest nonzero change between consecutive samples in the episode, and reports it in the evidence as `spread_floor`. A one-count encoder flicker on a still joint is no longer flagged as a spike, and a large spike inside a window that doesn't move at all is now scored, where that window was skipped. Windows that never change now count toward `n_scored`, so the percentage shifts on channels with long holds even where nothing is flagged. On `lerobot/aloha_static_coffee` (revision `b144896`) the channel-episodes graded warning or worse fall from 568 to 182.
+- `hf_vibration_ratio` is now reported and no longer graded. It divides a torque signal's spectral energy above 20 Hz by its total spectral energy, and an arm that holds still has almost no low-frequency torque to divide by, so its sensor noise scored as a fault. It was the only graded motion metric in the default policy, so reports no longer have a Motion score, and datasets with a torque stream sampled above 40 Hz can score higher.
 
 ### Fixed
 

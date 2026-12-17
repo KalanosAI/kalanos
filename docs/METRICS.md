@@ -158,7 +158,7 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 | `vel_saturation_pct` | CHANNEL | `proprio.joint_velocity` + declared max | % | How often a joint ran above 90% of maximum velocity. A saturated joint clips, so the recording shows something other than what was commanded. | good < 1%; shipped metric measures against the channel's own observed maximum and stays report-only until a declared limit is supplied |
 | `limit_proximity_pct` | CHANNEL | `proprio.joint_position` + declared limits | % | Percentage of time a joint spent above 95% of its allowed range. | range adherence 99.8%; shipped metric measures against the channel's own observed range and stays report-only until declared limits are supplied |
 | `still_drift` | STREAM | `proprio.joint_position` | unit | How far joint readings wander when the recording ends with the robot holding still. Skipped automatically when it does not end static, because motion is not drift. | *to define* |
-| `hf_vibration_ratio` | CHANNEL | `proprio.joint_torque` | fraction | Share of the torque signal's energy above 20 Hz. Deliberate motion lives below about 5 Hz; energy above that is mechanical. | *candidate: good < 0.1, bad > 0.3* |
+| `hf_vibration_ratio` | CHANNEL | `proprio.joint_torque` | fraction | Share of the torque signal's spectral energy above 20 Hz. Deliberate motion lives below about 5 Hz; spectral energy above that is mechanical. | **report-only**; *candidate: good < 0.1, bad > 0.3* |
 | `p99_torque`, `max_torque`, `mean_torque` | CHANNEL | `proprio.joint_torque` | N·m | 99th percentile, peak and mean of absolute torque. | **report-only, always.** What counts as high depends entirely on the robot and the task |
 | `energy_proxy` | EPISODE | torque + velocity | J (robot units) | Sum of \|torque × velocity\| over time, roughly the mechanical work done. Two runs of one task should land close; an outlier used the robot differently. | report-only |
 | `idle_lead_s` | EPISODE | `proprio.joint_position` | s | How long every joint-position stream sits still from the start of the time they all cover, before the first motion. 0 when the recording moves from its start. Evidence carries the stretch as `window_s`. | report-only, no band |
@@ -181,6 +181,12 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 So both metrics ship `report_only`: measured and shown in every report, not graded. The candidate band stays in `default.yaml` so the numbers are not lost. They return to grading once the measure is made dimensionless (normalised by the motion's duration as well as its amplitude, as log dimensionless jerk is) and a band is set against real recordings. `log_dimensionless_jerk` is that dimensionless measure, shipped as its own metric so these two keep their meaning. It is report-only for the same reason.
 
 Any metric with a precondition should skip the way `still_drift` does, by detecting the condition itself instead of relying on the policy to exclude it.
+
+### `hf_vibration_ratio` is report-only
+
+The ratio divides a torque signal's spectral energy above 20 Hz by its total spectral energy. An arm that holds still has almost no low-frequency torque to divide by, so ordinary sensor noise reads as vibration. In `garmi_demo_021` of `danielkha/VLA_pick_and_place`, on the `measured_joint_states` effort channels, the moving left arm reads 0.00 to 0.01 and the still right arm 0.14 to 0.96, against a candidate *bad* bound of 0.3. Joint 1's torque above 20 Hz is larger on the moving arm: an RMS of 0.187 against 0.053.
+
+So the ratio is measured and shown in every report without a grade. The candidate band stays in `default.yaml`.
 
 ### Idle metrics are an inspection aid
 
@@ -584,7 +590,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `hysteresis` | default | 0.05 | 0.20 | candidate |
 | `mean_jerk_norm` | default | 0.1 | 0.5 | candidate · low confidence · **report-only** (see *Jerk metrics are report-only*) |
 | `max_abs_jerk` | default | 0.1 | 0.5 | candidate · low confidence · **report-only** (see *Jerk metrics are report-only*) |
-| `hf_vibration_ratio` | default | 0.1 | 0.3 | candidate · low confidence |
+| `hf_vibration_ratio` | default | 0.1 | 0.3 | candidate · low confidence · **report-only** (see *`hf_vibration_ratio` is report-only*) |
 | `sharpness_score` | default | 0.73 | 0.55 | calibrated (see *Calibration*) · higher is better |
 | `frame_count_vs_timebase` | default | 1% | 5% | candidate |
 | `camera_stream_present` | default | 1 | 0.5 | contract · higher is better |
@@ -605,7 +611,7 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | `dark_frame_pct` | default | — | — | reported, no band |
 | `bright_frame_pct` | default | — | — | reported, no band |
 
-Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `task_instruction_generic`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
+Metrics not listed are either `report_only` (`drift`, `p99_torque`, `max_torque`, `mean_torque`, `energy_proxy`, `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s`, `hf_vibration_ratio`, `velocity_spike_pct`, `log_dimensionless_jerk`, `pts_defect_pct`, `max_gap_s`, `camera_sync_skew_ms`, `video_format_consistency`, `cut_count`, `dropped_chunk_count`, `video_control_lag_ms`, `still_scene_pct`, `task_instruction_missing`, `task_instruction_generic`, `episode_end_not_done`, `stats_mismatch_count`, and `vel_saturation_pct` / `limit_proximity_pct` until a declared limit is wired in) or still *to define* (`action_chatter`, `still_drift`) — none of them grade.
 
 An episode counts each metric once, at its worst channel, stream or camera. Its family scores are weighted means of those metrics, and its score is a weighted mean of its family scores, renormalised over the families that scored, minus a capped penalty per distinct failing metric. The dataset averages its episodes.
 
