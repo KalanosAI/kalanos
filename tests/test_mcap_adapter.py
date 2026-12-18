@@ -9,6 +9,9 @@ and that topics ROS 2 writes for itself are left out.
 # ░█░░░░█░░█▀▄░█▀▄░█▀█░█▀▄░░█░░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
+# Built-in
+import logging
+
 # External
 import cv2
 import numpy
@@ -540,6 +543,29 @@ def _assert_blocked_by_frame(report: Report, frame: int, topic: str = _WRIST) ->
     assert finding.source_path
 
 
+def _joint_state_views(path, dictionary: Dictionary | None = None) -> dict:
+    """Read a one-topic JointState bag and map each typed view to its channel names.
+
+    Parameters
+    ----------
+    path : Path
+        The bag to read.
+    dictionary : Dictionary or None
+        The taxonomy to read and resolve with; the default dictionary when `None`.
+
+    Returns
+    -------
+    dict
+        Each view's taxonomy type, mapped to its channel names in order.
+    """
+
+    dictionary = dictionary or load_default_dictionary()
+    [episode] = list(McapAdapter(dictionary=dictionary).episodes(UPath(path)))
+    [stream] = episode.streams
+    views = typed_views(resolve_stream(stream, dictionary=dictionary))
+    return {v.taxonomy_type: [c.name for c in v.channels] for v in views}
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -680,18 +706,102 @@ def test_an_image_topic_carries_a_lazy_frame_payload():
 
 
 def test_a_joint_state_topic_keeps_velocity_and_effort():
-    """Verify all three JointState quantities become channels, and `name` does not."""
+    """Verify all three JointState quantities become channels, named by joint."""
 
     channels = [c.name for c in _episode_streams()["/joint_states"].channels]
 
     assert channels == [
-        "position_0",
-        "position_1",
-        "velocity_0",
-        "velocity_1",
-        "effort_0",
-        "effort_1",
+        "position.shoulder",
+        "position.elbow",
+        "velocity.shoulder",
+        "velocity.elbow",
+        "effort.shoulder",
+        "effort.elbow",
     ]
+
+
+def test_a_joint_state_topic_with_no_names_keeps_index_names(tmp_path, caplog):
+    """Verify an empty `name` array keeps typed index names and logs no warning."""
+
+    _, schema_name, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    _write_bag(path, [("/foo", schema_name, msgdef, {**message, "name": []})])
+
+    with caplog.at_level(logging.WARNING):
+        views = _joint_state_views(path)
+
+    assert views == {
+        "proprio.joint_position": ["position_0", "position_1"],
+        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
+        "proprio.joint_torque": ["effort_0", "effort_1"],
+    }
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize(
+    ("names", "reason"),
+    [
+        ([["a", "b"], ["b", "a"]], "changes its joint names"),
+        ([["a", "b"], ["a", "c"]], "changes its joint names"),
+        ([["a", "a"]], "repeats a joint name"),
+        ([["a", ""]], "repeats a joint name"),
+    ],
+    ids=["reordered", "renamed", "repeated", "blank"],
+)
+def test_joint_names_that_change_or_repeat_keep_index_names(
+    tmp_path, caplog, names, reason
+):
+    """Verify unusable joint names keep the whole topic on index names, warning once."""
+
+    _, schema_name, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    # `_write_bag` repeats one message; these names vary between messages.
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(schema_name, msgdef)
+        for i, joint_names in enumerate(names):
+            log_time = 2_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic="/foo",
+                schema=schema,
+                message={**message, "name": joint_names},
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        writer.finish()
+
+    with caplog.at_level(logging.WARNING):
+        views = _joint_state_views(path)
+
+    assert views == {
+        "proprio.joint_position": ["position_0", "position_1"],
+        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
+        "proprio.joint_torque": ["effort_0", "effort_1"],
+    }
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "/foo" in warnings[0].getMessage()
+    assert reason in warnings[0].getMessage()
+
+
+def test_a_field_whose_width_differs_from_the_names_keeps_index_names(tmp_path):
+    """Verify only a field with one value per joint name is renamed."""
+
+    _, schema_name, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    message = {
+        **message,
+        "name": ["a", "b"],
+        "position": [1.0, 2.0],
+        "velocity": [],
+        "effort": [1.0, 2.0, 3.0],
+    }
+    _write_bag(path, [("/foo", schema_name, msgdef, message)])
+
+    assert _joint_state_views(path) == {
+        "proprio.joint_position": ["position.a", "position.b"],
+        "proprio.joint_torque": ["effort_0", "effort_1", "effort_2"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -709,9 +819,9 @@ def test_joint_state_channels_are_typed_by_their_message_field(tmp_path, schema_
     views = typed_views(resolve_stream(stream, dictionary=load_default_dictionary()))
 
     assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
-        "proprio.joint_position": ["position_0", "position_1"],
-        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
-        "proprio.joint_torque": ["effort_0", "effort_1"],
+        "proprio.joint_position": ["position.shoulder", "position.elbow"],
+        "proprio.joint_velocity": ["velocity.shoulder", "velocity.elbow"],
+        "proprio.joint_torque": ["effort.shoulder", "effort.elbow"],
     }
 
 
@@ -740,9 +850,9 @@ def test_a_map_on_a_joint_state_topic_retypes_its_position_only(tmp_path, alias)
     )
 
     assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
-        "action.joint_position_command": ["position_0", "position_1"],
-        "proprio.joint_velocity": ["velocity_0", "velocity_1"],
-        "proprio.joint_torque": ["effort_0", "effort_1"],
+        "action.joint_position_command": ["position.shoulder", "position.elbow"],
+        "proprio.joint_velocity": ["velocity.shoulder", "velocity.elbow"],
+        "proprio.joint_torque": ["effort.shoulder", "effort.elbow"],
     }
 
 
@@ -898,10 +1008,9 @@ def test_channels_carry_the_message_field_types():
     streams = _episode_streams()
 
     assert {c.source_dtype for c in streams["/cmd_vel"].channels} == {"float64"}
-    position = next(
-        c for c in streams["/joint_states"].channels if c.name == "position_0"
-    )
-    assert position.source_dtype == "float64"
+    by_name = {c.name: c for c in streams["/joint_states"].channels}
+    assert by_name["position.shoulder"].source_dtype == "float64"
+    assert by_name["velocity.shoulder"].source_dtype == "float64"
 
 
 def test_field_dtypes_follow_the_flattened_column_names():

@@ -381,7 +381,8 @@ def _channels_for(
     dtypes : dict[str, str]
         `_field_dtypes` for the topic's message type.
     field_types : dict[str, str]
-        The taxonomy type of each array field whose elements share one,
+        The taxonomy type of each channel whose message field gives one,
+        by channel name;
         empty when the message type gives its fields no type of their own.
 
     Returns
@@ -397,7 +398,7 @@ def _channels_for(
             name=name,
             axis=axis_by_name[name],
             source_dtype=_dtype_of(name, dtypes),
-            taxonomy_type=field_types.get(name.rpartition("_")[0]),
+            taxonomy_type=field_types.get(name),
         )
         for name in names
     ]
@@ -414,6 +415,53 @@ def _dtype_of(name: str, dtypes: dict[str, str]) -> str | None:
         return dtypes[name]
     stem, _, index = name.rpartition("_")
     return dtypes.get(stem) if stem and index.isdigit() else None
+
+
+def _joint_names_usable(joint_names: tuple[str, ...]) -> bool:
+    """Whether a JointState `name` array can name channels: no name repeated or blank.
+
+    An empty array is usable and names nothing.
+    """
+
+    return "" not in joint_names and len(set(joint_names)) == len(joint_names)
+
+
+def _joint_channel_names(
+    names: list[str], joint_names: tuple[str, ...]
+) -> dict[str, str]:
+    """Map a JointState topic's index columns to `<field>.<joint>` names.
+
+    Only `position`, `velocity` and `effort` are renamed,
+    so a custom schema's other fields keep their names.
+    A field is renamed only when it has one column per joint name,
+    so a field cut short by the stable-column rule keeps its index names.
+
+    Parameters
+    ----------
+    names : list[str]
+        The topic's flattened column names, `<field>_<index>`.
+    joint_names : tuple[str, ...]
+        The topic's `name` array, already checked by `_joint_names_usable`.
+
+    Returns
+    -------
+    dict[str, str]
+        Each renamed column, mapped to its new name; empty when `joint_names` is.
+    """
+
+    if not joint_names:
+        return {}
+    columns_by_field: dict[str, list[str]] = defaultdict(list)
+    for name in names:
+        field = name.rpartition("_")[0]
+        if field == "position" or field in _JOINT_STATE_FIELDS:
+            columns_by_field[field].append(name)
+    return {
+        column: f"{field}.{joint}"
+        for field, columns in columns_by_field.items()
+        if len(columns) == len(joint_names)
+        for column, joint in zip(columns, joint_names, strict=True)
+    }
 
 
 def _taxonomy_type(schema_name: str, topic: str, dictionary: Dictionary) -> str:
@@ -441,6 +489,7 @@ def _topic_stream(
     from_publish: bool = False,
     dtypes: dict[str, str] | None = None,
     image_encoding: str | None = None,
+    joint_names: tuple[str, ...] | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
 
@@ -472,12 +521,19 @@ def _topic_stream(
     image_encoding : str or None
         An image topic's encoding, from its first message.
         A depth encoding types the stream as depth, whatever the topic is called.
+    joint_names : tuple[str, ...] or None
+        A JointState topic's `name` array, the same in every message;
+        `None` for a topic that isn't JointState,
+        or whose `name` changed between messages.
 
     Returns
     -------
     Stream
         One stream, its `kind` a blob kind when `schema_name` names one.
         An image topic carries a `BagImagePayload`; a point cloud carries no payload.
+        A JointState topic's channels are named `<field>.<joint>`
+        when its `name` array holds one distinct name per value,
+        the same in every message.
     """
 
     timestamps = pl.Series(
@@ -525,14 +581,28 @@ def _topic_stream(
     elif blob_kind is not None:
         kind, payload, channels = blob_kind, None, []
     else:
-        names = list(rows[0].keys())
-        payload = FramePayload(frame=pl.DataFrame(rows).cast(pl.Float64))
-        field_types = (
-            {"position": taxonomy_type, **_JOINT_STATE_FIELDS}
-            if schema_name == _JOINT_STATE
-            else {}
-        )
-        channels = _channels_for(names, dictionary, dtypes or {}, field_types)
+        index_names = list(rows[0].keys())
+        dtypes = dict(dtypes or {})
+        field_types: dict[str, str] = {}
+        mapping: dict[str, str] = {}
+        if schema_name == _JOINT_STATE:
+            if joint_names is not None and _joint_names_usable(joint_names):
+                mapping = _joint_channel_names(index_names, joint_names)
+            types = {"position": taxonomy_type, **_JOINT_STATE_FIELDS}
+            field_types = {
+                mapping.get(old, old): field_type
+                for old in index_names
+                if (field_type := types.get(old.rpartition("_")[0])) is not None
+            }
+            dtypes |= {
+                new: dtypes[field]
+                for old, new in mapping.items()
+                if (field := old.rpartition("_")[0]) in dtypes
+            }
+        frame = pl.DataFrame(rows).cast(pl.Float64).rename(mapping)
+        names = frame.columns
+        payload = FramePayload(frame=frame)
+        channels = _channels_for(names, dictionary, dtypes, field_types)
         kind = Kind.SERIES
 
     return Stream(
@@ -704,6 +774,9 @@ class McapAdapter:
                 strings_by_topic: dict[str, dict[str, str | None]] = {}
                 # Each image topic's encoding as its first message gives it.
                 encoding_by_topic: dict[str, str] = {}
+                # Each JointState topic's `name` array as its first message holds it,
+                # set to `None` once a later message differs.
+                joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
 
                 for _, channel, message, decoded in reader.iter_decoded_messages(
                     topics=[topic for topic in readable if topic not in system],
@@ -719,6 +792,13 @@ class McapAdapter:
                         and topic not in encoding_by_topic
                     ):
                         encoding_by_topic[topic] = image_encoding(schema_name, decoded)
+                    if schema_name == _JOINT_STATE:
+                        # A custom schema may reuse the type without a `name` field.
+                        joint_names = tuple(getattr(decoded, "name", ()))
+                        if topic not in joint_names_by_topic:
+                            joint_names_by_topic[topic] = joint_names
+                        elif joint_names_by_topic[topic] != joint_names:
+                            joint_names_by_topic[topic] = None
                     if schema_name not in _BLOB_KINDS:
                         rows_by_topic[topic].append(_flatten(decoded))
                         held = strings_by_topic.get(topic)
@@ -802,6 +882,24 @@ class McapAdapter:
                             if row is not None
                         ]
 
+                    joint_names = joint_names_by_topic.get(topic)
+                    if topic in joint_names_by_topic and joint_names is None:
+                        logger.warning(
+                            "%s: topic %r changes its joint names across messages; "
+                            "naming its channels by index",
+                            path,
+                            topic,
+                        )
+                    elif joint_names is not None and not _joint_names_usable(
+                        joint_names
+                    ):
+                        logger.warning(
+                            "%s: topic %r repeats a joint name or leaves one blank; "
+                            "naming its channels by index",
+                            path,
+                            topic,
+                        )
+
                     streams.append(
                         _topic_stream(
                             topic,
@@ -815,6 +913,7 @@ class McapAdapter:
                             from_publish=from_publish,
                             dtypes=_field_dtypes(schema_name, schema_text),
                             image_encoding=encoding_by_topic.get(topic),
+                            joint_names=joint_names,
                         )
                     )
 
