@@ -119,3 +119,5 @@ For public report lookup with a skill-only install, connect `https://mcp.kalanos
 </details>
 
 Related: [LeRobot episode selection](https://github.com/KalanosAI/kalanos-mcp) and [attaching an audit to a training run](https://github.com/KalanosAI/kalanos-tracking).
+
+Follow [Kalanos AI on LinkedIn](https://www.linkedin.com/company/kalanosai/) for robotics dataset audit findings and project updates.
