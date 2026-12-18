@@ -340,6 +340,11 @@ class Channel(BaseModel):
         The dtype the source format declares for this channel's values,
         `None` when the format states none.
         A dtype inferred from the values is never recorded here.
+    taxonomy_type : str or None
+        The type the source's message definition gives this channel,
+        `None` when its stream or its name decides.
+        Cleared once the channel is bound: the resolved type is on `binding`.
+        Left out of serialised output, where it could contradict `binding`.
     """
 
     name: str
@@ -348,6 +353,7 @@ class Channel(BaseModel):
     declared_name: str | None = None
     binding: ChannelBinding | None = None
     source_dtype: str | None = None
+    taxonomy_type: str | None = Field(default=None, exclude=True)
 
 
 class Stream(BaseModel):

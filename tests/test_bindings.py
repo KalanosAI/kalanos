@@ -98,6 +98,27 @@ def signal(names=("p", "effort", "command"), taxonomy="unmapped.mixed"):
     )
 
 
+def joint_state(fields=("position", "velocity", "effort"), declared_name=None):
+    """Build a one-joint JointState stream, each channel typed by its message field."""
+
+    types = {
+        "position": "proprio.joint_position",
+        "velocity": "proprio.joint_velocity",
+        "effort": "proprio.joint_torque",
+    }
+    stream = signal(tuple(f"{f}_0" for f in fields), "proprio.joint_position")
+    return stream.model_copy(
+        update={
+            "channels": [
+                c.model_copy(
+                    update={"taxonomy_type": types[f], "declared_name": declared_name}
+                )
+                for c, f in zip(stream.channels, fields, strict=True)
+            ]
+        }
+    )
+
+
 def bind(stream, assertions=(), override=None):
     return resolve_stream(
         stream,
@@ -201,6 +222,56 @@ def test_gripper_effort_is_not_retyped_by_its_name():
     assert b.quantity == Quantity.EFFORT
     assert b.taxonomy_type == "proprio.joint_torque"
     assert b.origin == BindingOrigin.INFERRED
+
+
+@pytest.mark.parametrize("fields", [("position", "velocity", "effort"), ("position",)])
+def test_a_channel_typed_by_its_source_is_not_retyped_by_a_gripper_name(fields):
+    """Verify a finger joint keeps its field's type.
+
+    The position-only stream matters: across all three fields the joint's name
+    repeats, and a repeated name is never read for meaning.
+    """
+
+    bound = bind(joint_state(fields, declared_name="fr3_finger_joint1"))
+    expected = {
+        "position": ("proprio.joint_position", Quantity.POSITION),
+        "velocity": ("proprio.joint_velocity", Quantity.VELOCITY),
+        "effort": ("proprio.joint_torque", Quantity.EFFORT),
+    }
+
+    bindings = [c.binding for c in bound.channels]
+    assert [(b.taxonomy_type, b.quantity) for b in bindings if b] == [
+        expected[f] for f in fields
+    ]
+    assert {b.actuator for b in bindings if b} == {ActuatorKind.JOINT}
+    assert {b.name for b in bindings if b} == {"fr3_finger_joint1"}
+
+
+@pytest.mark.parametrize("declared_name", [None, "fr3_joint1"])
+def test_a_feature_override_replaces_only_the_position_of_a_joint_state(declared_name):
+    override = MappingOverride(
+        feature="mixed",
+        taxonomy_type="action.joint_position_command",
+        origin=OverrideOrigin.ARGUMENT,
+    )
+    bound = bind(joint_state(declared_name=declared_name), override=override)
+    position, velocity, effort = (c.binding for c in bound.channels)
+    assert position is not None
+    assert velocity is not None
+    assert effort is not None
+    assert position.taxonomy_type == "action.joint_position_command"
+    assert velocity.taxonomy_type == "proprio.joint_velocity"
+    assert effort.taxonomy_type == "proprio.joint_torque"
+    for kept in (velocity, effort):
+        assert [(c.retained, c.displaced) for c in kept.conflicts] == [
+            (kept.taxonomy_type, "action.joint_position_command")
+        ]
+
+
+def test_a_source_type_is_not_serialised_and_is_cleared_once_bound():
+    stream = joint_state()
+    assert "taxonomy_type" not in stream.channels[0].model_dump()
+    assert [c.taxonomy_type for c in bind(stream).channels] == [None, None, None]
 
 
 def test_four_channels_named_qx_qy_qz_qw_bind_as_one_quaternion():

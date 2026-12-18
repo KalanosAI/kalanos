@@ -214,7 +214,7 @@ def _inferred(
         channel pattern gave. A feature mapping replaces such a type.
     """
 
-    taxonomy = stream.taxonomy_type
+    taxonomy = channel.taxonomy_type or stream.taxonomy_type
     name = _reading_name(channel, repeated)
     [role] = roles([name], dictionary)
     # A partly recognized declared vector must not type its unresolved members.
@@ -233,7 +233,9 @@ def _inferred(
         taxonomy = _FINGER_JOINT
     # A named digit (`index_finger_joint_0`) is the angle of one finger.
     finger_gripper = "finger" in tokens and not digit
-    if not hand_digit and ("gripper" in name.lower() or finger_gripper):
+    named_gripper = "gripper" in name.lower() or finger_gripper
+    # A type from the message definition is a fact, which a name can't overrule.
+    if channel.taxonomy_type is None and not hand_digit and named_gripper:
         actuator = ActuatorKind.GRIPPER
         if taxonomy in ("unmapped.observation.state", "unmapped.state"):
             taxonomy, quantity = "proprio.gripper_width", Quantity.POSITION
@@ -440,8 +442,13 @@ def resolve_stream(
             partly_named
             or channel.binding is not None
             or (
-                channel.declared_name is not None
+                channel.taxonomy_type is None
+                and channel.declared_name is not None
                 and binding.taxonomy_type != stream.taxonomy_type
+            )
+            or (
+                channel.taxonomy_type is not None
+                and channel.taxonomy_type != stream.taxonomy_type
             )
         )
         assertions = [
@@ -553,7 +560,10 @@ def resolve_stream(
             and stream.payload.frame[channel.name].dtype.is_numeric()
         )
         binding.capabilities = capability_checks(binding, numeric=numeric)
-        resolved.append(channel.model_copy(update={"binding": binding}))
+        # The binding holds the type from here on, and a report read back has no other.
+        resolved.append(
+            channel.model_copy(update={"binding": binding, "taxonomy_type": None})
+        )
     updates = {"channels": resolved, "source_identity": source}
     if override is not None:
         updates.update(

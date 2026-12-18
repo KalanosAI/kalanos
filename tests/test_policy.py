@@ -333,6 +333,18 @@ def test_the_jerk_metrics_are_report_only_until_they_are_dimensionless():
         assert _entry(policy, name).report_only is True, name
 
 
+def test_hf_vibration_ratio_is_report_only_because_still_arms_read_as_vibrating():
+    """Verify hf_vibration_ratio measures but doesn't grade.
+
+    An arm that holds still has almost no low-frequency torque to divide by, so its
+    sensor noise lands past the candidate band, which stays on file.
+    """
+
+    policy = load_default_policy()
+
+    assert _entry(policy, "hf_vibration_ratio").report_only is True
+
+
 def test_velocity_spike_and_dimensionless_jerk_are_report_only_with_no_band():
     """Verify velocity_spike_pct and log_dimensionless_jerk measure but don't grade.
 

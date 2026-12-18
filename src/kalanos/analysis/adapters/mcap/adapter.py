@@ -90,13 +90,12 @@ _BLOB_KINDS = {
     "sensor_msgs/msg/PointCloud2": Kind.POINTS,
 }
 
-# Some recorders leave the `msg` folder out of a type name.
-# Other types keep the spelling the bag uses, because the dictionary matches on it:
-# renaming `sensor_msgs/JointState` would type velocity and effort as joint position.
-_SHORT_BLOB_NAMES: dict[str, str] = {
-    "sensor_msgs/Image": IMAGE,
-    "sensor_msgs/CompressedImage": COMPRESSED_IMAGE,
-    "sensor_msgs/PointCloud2": "sensor_msgs/msg/PointCloud2",
+# A JointState holds three quantities, so one type for the whole topic can't name them.
+# Position takes the topic's type, so a dictionary alias or `--map` retypes it.
+_JOINT_STATE = "sensor_msgs/msg/JointState"
+_JOINT_STATE_FIELDS: dict[str, str] = {
+    "velocity": "proprio.joint_velocity",
+    "effort": "proprio.joint_torque",
 }
 
 # A depth image is recognised by its encoding, whatever the topic is called.
@@ -147,7 +146,7 @@ def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
     Everything else — a channel not encoded as CDR, or backed by a schema not
     encoded as ros2msg — is dropped and logged at debug:
     a protobuf topic sitting beside a ROS 2 one is ordinary, not a fault.
-    An image or point cloud type is returned in its `pkg/msg/Name` spelling.
+    A type is returned in its `pkg/msg/Name` spelling, whichever one the bag uses.
     """
 
     readable: dict[str, tuple[str, str]] = {}
@@ -167,7 +166,7 @@ def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
             continue
         # The text only fills `source_dtype`, so bad bytes must not refuse the file.
         readable[channel.topic] = (
-            _SHORT_BLOB_NAMES.get(schema.name, schema.name),
+            _long_type_name(schema.name),
             schema.data.decode(errors="replace"),
         )
     return readable
@@ -279,6 +278,24 @@ def _type_key(type_name: str) -> str:
     return f"{parts[0]}/{parts[-1]}" if len(parts) > 1 else type_name
 
 
+def _long_type_name(type_name: str) -> str:
+    """Spell a message type `pkg/msg/Name` when the recorder left `msg` out.
+
+    Parameters
+    ----------
+    type_name : str
+        The type as the bag spells it.
+
+    Returns
+    -------
+    str
+        `pkg/msg/Name` for a two-part `pkg/Name`; any other name unchanged.
+    """
+
+    parts = type_name.split("/")
+    return f"{parts[0]}/msg/{parts[1]}" if len(parts) == 2 else type_name
+
+
 def _field_dtypes(schema_name: str, schema_text: str) -> dict[str, str]:
     """Map each numeric column `_flatten` would name to its ros2msg field type.
 
@@ -348,7 +365,10 @@ def _field_dtypes(schema_name: str, schema_text: str) -> dict[str, str]:
 
 
 def _channels_for(
-    names: list[str], dictionary: Dictionary, dtypes: dict[str, str]
+    names: list[str],
+    dictionary: Dictionary,
+    dtypes: dict[str, str],
+    field_types: dict[str, str],
 ) -> list[Channel]:
     """Resolve one topic's flattened row keys into channels, indexed by column.
 
@@ -360,17 +380,24 @@ def _channels_for(
         The taxonomy to resolve each channel's axis against.
     dtypes : dict[str, str]
         `_field_dtypes` for the topic's message type.
+    field_types : dict[str, str]
+        The taxonomy type of each array field whose elements share one,
+        empty when the message type gives its fields no type of their own.
 
     Returns
     -------
     list[Channel]
-        One Channel per name, carrying its field's type when `dtypes` has it.
+        One Channel per name, carrying its field's dtype when `dtypes` has it
+        and its taxonomy type when `field_types` has it.
     """
 
     axis_by_name = {role.column: role.axis for role in roles(names, dictionary)}
     return [
         Channel(
-            name=name, axis=axis_by_name[name], source_dtype=_dtype_of(name, dtypes)
+            name=name,
+            axis=axis_by_name[name],
+            source_dtype=_dtype_of(name, dtypes),
+            taxonomy_type=field_types.get(name.rpartition("_")[0]),
         )
         for name in names
     ]
@@ -390,14 +417,15 @@ def _dtype_of(name: str, dtypes: dict[str, str]) -> str | None:
 
 
 def _taxonomy_type(schema_name: str, topic: str, dictionary: Dictionary) -> str:
-    """Resolve a topic's type from its message type, falling back to its topic name."""
+    """Resolve a topic's type from its message type, falling back to its topic name.
 
-    by_schema, by_topic = roles([schema_name, topic], dictionary)
-    return (
-        by_schema.taxonomy_type
-        or by_topic.taxonomy_type
-        or f"{UNMAPPED_TAXONOMY_PREFIX}.{topic}"
-    )
+    The message type is tried in both spellings,
+    since a custom dictionary may list an alias as `pkg/Name`.
+    """
+
+    names = [schema_name, _type_key(schema_name), topic]
+    matches = (role.taxonomy_type for role in roles(names, dictionary))
+    return next(filter(None, matches), f"{UNMAPPED_TAXONOMY_PREFIX}.{topic}")
 
 
 def _topic_stream(
@@ -499,7 +527,12 @@ def _topic_stream(
     else:
         names = list(rows[0].keys())
         payload = FramePayload(frame=pl.DataFrame(rows).cast(pl.Float64))
-        channels = _channels_for(names, dictionary, dtypes or {})
+        field_types = (
+            {"position": taxonomy_type, **_JOINT_STATE_FIELDS}
+            if schema_name == _JOINT_STATE
+            else {}
+        )
+        channels = _channels_for(names, dictionary, dtypes or {}, field_types)
         kind = Kind.SERIES
 
     return Stream(
