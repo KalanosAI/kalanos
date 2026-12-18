@@ -5,6 +5,7 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import codecs
 import json
 from collections.abc import Iterator
 
@@ -103,7 +104,9 @@ class JsonlAdapter(TabularAdapter):
         try:
             with path.open("rb") as handle:
                 chunk = handle.read(_SNIFF_BYTES)
-            text = chunk.decode("utf-8")
+            # A bounded sniff can end partway through a UTF-8 character.
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            text = decoder.decode(chunk, final=len(chunk) < _SNIFF_BYTES)
         except (OSError, UnicodeDecodeError):
             return 0.0
 
