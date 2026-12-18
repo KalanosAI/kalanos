@@ -14,6 +14,7 @@ so it attaches at Level.STREAM too.
 
 # Built-in
 import math
+import operator
 
 # External
 import polars as pl
@@ -876,7 +877,16 @@ def hysteresis(ctx: StreamContext) -> MetricResult:
     if not channel_names:
         return not_applicable("stream declares no channels")
 
-    aggregate = ctx.payload.frame.select(channel_names).mean_horizontal().to_list()
+    # Parallel horizontal sums can round differently between calls and move
+    # the peak that anchors every pair. Fold in the declared channel order.
+    frame = ctx.payload.frame.select(channel_names).cast(pl.Float64)
+    total = frame.fill_null(0).fold(operator.add)
+    if any(column.has_nulls() for column in frame):
+        # Like mean_horizontal, omit null cells from each row's denominator.
+        counts = frame.select(pl.sum_horizontal(pl.all().is_not_null())).to_series()
+        aggregate = (total / counts.replace(0, None)).to_list()
+    else:
+        aggregate = (total / frame.width).to_list()
     n_samples = len(aggregate)
     peak_index = max(range(n_samples), key=lambda index: aggregate[index])
     if peak_index == 0 or peak_index == n_samples - 1:
