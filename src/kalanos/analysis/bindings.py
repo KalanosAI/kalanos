@@ -79,6 +79,7 @@ _TYPES = {
     "proprio.gripper_width": (ActuatorKind.GRIPPER, Quantity.POSITION),
     "action.joint_position_command": (ActuatorKind.JOINT, Quantity.POSITION),
     "action.joint_velocity_command": (ActuatorKind.JOINT, Quantity.VELOCITY),
+    "action.joint_acceleration_command": (ActuatorKind.JOINT, Quantity.ACCELERATION),
     "action.joint_torque_command": (ActuatorKind.JOINT, Quantity.EFFORT),
     "action.gripper_command": (ActuatorKind.GRIPPER, Quantity.UNKNOWN),
 }

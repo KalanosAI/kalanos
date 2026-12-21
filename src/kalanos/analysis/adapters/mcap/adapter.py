@@ -16,7 +16,7 @@ TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 # External
@@ -96,6 +96,24 @@ _JOINT_STATE = "sensor_msgs/msg/JointState"
 _JOINT_STATE_FIELDS: dict[str, str] = {
     "velocity": "proprio.joint_velocity",
     "effort": "proprio.joint_torque",
+}
+
+# A JointTrajectory point holds up to four commanded quantities, typed by field.
+# Positions take the topic's type, as a JointState's position does.
+_JOINT_TRAJECTORY = "trajectory_msgs/msg/JointTrajectory"
+_TRAJECTORY_FIELDS: dict[str, str] = {
+    "velocities": "action.joint_velocity_command",
+    "accelerations": "action.joint_acceleration_command",
+    "effort": "action.joint_torque_command",
+}
+# JointTrajectoryPoint declares all four arrays `float64[]`.
+_TRAJECTORY_DTYPE = "float64"
+
+# Each per-joint message type's joint names field, its position field,
+# and its other fields' types.
+_PER_JOINT_FIELDS: dict[str, tuple[str, str, dict[str, str]]] = {
+    _JOINT_STATE: ("name", "position", _JOINT_STATE_FIELDS),
+    _JOINT_TRAJECTORY: ("joint_names", "positions", _TRAJECTORY_FIELDS),
 }
 
 # A depth image is recognised by its encoding, whatever the topic is called.
@@ -271,6 +289,81 @@ def _strings(decoded: Any, prefix: str = "") -> dict[str, str]:
     return found
 
 
+def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]]:
+    """Read each point of a decoded JointTrajectory as its offset and its row.
+
+    A custom schema may reuse the type name, so a missing field reads as empty,
+    and a missing `time_from_start` as an offset of `None`.
+
+    Parameters
+    ----------
+    decoded : Any
+        A decoded `trajectory_msgs/msg/JointTrajectory`.
+
+    Returns
+    -------
+    list[tuple[int or None, dict[str, float]]]
+        One entry per point, in message order: its `time_from_start` in nanoseconds,
+        and its `positions`, `velocities`, `accelerations` and `effort` values
+        named `<field>_<index>`. Empty for a message with no points.
+    """
+
+    points = []
+    for point in getattr(decoded, "points", []):
+        offset = getattr(point, "time_from_start", None)
+        offset_ns = None if offset is None else offset.sec * _NS_PER_S + offset.nanosec
+        row = {
+            f"{field}_{index}": float(value)
+            for field in ("positions", *_TRAJECTORY_FIELDS)
+            for index, value in enumerate(getattr(point, field, ()))
+        }
+        points.append((offset_ns, row))
+    return points
+
+
+def _expand_trajectories(
+    starts_ns: list[int],
+    plans: list[list[tuple[int | None, dict[str, float]]]],
+) -> tuple[list[int], list[dict[str, float]]] | None:
+    """Time every trajectory point, dropping the points a later message replaces.
+
+    A ROS trajectory controller replaces the remainder of the active trajectory
+    from the new trajectory's start time.
+    So point *j* of message *k* is kept when `starts_ns[k] + offset < starts_ns[k+1]`,
+    and the last message keeps every point.
+    A message with no points still ends the plan before it.
+
+    Parameters
+    ----------
+    starts_ns : list[int]
+        Each message's start time, in source message order.
+    plans : list[list[tuple[int or None, dict[str, float]]]]
+        Each message's `_trajectory_points`, aligned with `starts_ns`.
+
+    Returns
+    -------
+    tuple[list[int], list[dict[str, float]]] or None
+        Each surviving point's time and row, in source order;
+        `None` when an offset is missing or negative,
+        or the offsets within a message don't strictly increase,
+        both of which ROS forbids.
+    """
+
+    times: list[int] = []
+    rows: list[dict[str, float]] = []
+    for k, (start, points) in enumerate(zip(starts_ns, plans, strict=True)):
+        end = starts_ns[k + 1] if k + 1 < len(starts_ns) else None
+        previous = -1
+        for offset, row in points:
+            if offset is None or offset <= previous:
+                return None
+            previous = offset
+            if end is None or start + offset < end:
+                times.append(start + offset)
+                rows.append(row)
+    return times, rows
+
+
 def _type_key(type_name: str) -> str:
     """Spell a message type `pkg/Name`, whether or not it names the `msg` folder."""
 
@@ -418,7 +511,7 @@ def _dtype_of(name: str, dtypes: dict[str, str]) -> str | None:
 
 
 def _joint_names_usable(joint_names: tuple[str, ...]) -> bool:
-    """Whether a JointState `name` array can name channels: no name repeated or blank.
+    """Whether a joint name array can name channels: no name repeated or blank.
 
     An empty array is usable and names nothing.
     """
@@ -427,11 +520,11 @@ def _joint_names_usable(joint_names: tuple[str, ...]) -> bool:
 
 
 def _joint_channel_names(
-    names: list[str], joint_names: tuple[str, ...]
+    names: list[str], joint_names: tuple[str, ...], fields: Collection[str]
 ) -> dict[str, str]:
-    """Map a JointState topic's index columns to `<field>.<joint>` names.
+    """Map a per-joint topic's index columns to `<field>.<joint>` names.
 
-    Only `position`, `velocity` and `effort` are renamed,
+    Only the columns of `fields` are renamed,
     so a custom schema's other fields keep their names.
     A field is renamed only when it has one column per joint name,
     so a field cut short by the stable-column rule keeps its index names.
@@ -441,7 +534,9 @@ def _joint_channel_names(
     names : list[str]
         The topic's flattened column names, `<field>_<index>`.
     joint_names : tuple[str, ...]
-        The topic's `name` array, already checked by `_joint_names_usable`.
+        The topic's joint names, already checked by `_joint_names_usable`.
+    fields : Collection[str]
+        The message fields that hold one value per joint.
 
     Returns
     -------
@@ -454,7 +549,7 @@ def _joint_channel_names(
     columns_by_field: dict[str, list[str]] = defaultdict(list)
     for name in names:
         field = name.rpartition("_")[0]
-        if field == "position" or field in _JOINT_STATE_FIELDS:
+        if field in fields:
             columns_by_field[field].append(name)
     return {
         column: f"{field}.{joint}"
@@ -522,9 +617,10 @@ def _topic_stream(
         An image topic's encoding, from its first message.
         A depth encoding types the stream as depth, whatever the topic is called.
     joint_names : tuple[str, ...] or None
-        A JointState topic's `name` array, the same in every message;
-        `None` for a topic that isn't JointState,
-        or whose `name` changed between messages.
+        A JointState topic's `name` array or a JointTrajectory topic's `joint_names`,
+        the same in every message;
+        `None` for a topic of another type,
+        or whose joint names changed between messages.
 
     Returns
     -------
@@ -534,6 +630,8 @@ def _topic_stream(
         A JointState topic's channels are named `<field>.<joint>`
         when its `name` array holds one distinct name per value,
         the same in every message.
+        A JointTrajectory topic has one sample per surviving point,
+        its channels named `<field>.<joint>` and typed by field.
     """
 
     timestamps = pl.Series(
@@ -563,7 +661,18 @@ def _topic_stream(
         native_dtype="int64" if from_header else "uint64",
         # A shared numeric epoch does not prove cross-topic clock alignment.
         epoch=None,  # MCAP permits arbitrary producer epochs, including boot time.
-        transforms=[f"subtract log origin {origin_ns} ns", "ns->s"],
+        transforms=[
+            *(
+                [
+                    "add each point's time_from_start",
+                    "drop points a later message replaces",
+                ]
+                if schema_name == _JOINT_TRAJECTORY
+                else []
+            ),
+            f"subtract log origin {origin_ns} ns",
+            "ns->s",
+        ],
     )
 
     taxonomy_type = _taxonomy_type(schema_name, topic, dictionary)
@@ -585,10 +694,17 @@ def _topic_stream(
         dtypes = dict(dtypes or {})
         field_types: dict[str, str] = {}
         mapping: dict[str, str] = {}
-        if schema_name == _JOINT_STATE:
+        if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
+            _, position_field, other_fields = per_joint
+            if schema_name == _JOINT_TRAJECTORY:
+                dtypes |= dict.fromkeys(
+                    (position_field, *other_fields), _TRAJECTORY_DTYPE
+                )
             if joint_names is not None and _joint_names_usable(joint_names):
-                mapping = _joint_channel_names(index_names, joint_names)
-            types = {"position": taxonomy_type, **_JOINT_STATE_FIELDS}
+                mapping = _joint_channel_names(
+                    index_names, joint_names, (position_field, *other_fields)
+                )
+            types = {position_field: taxonomy_type, **other_fields}
             field_types = {
                 mapping.get(old, old): field_type
                 for old in index_names
@@ -769,12 +885,17 @@ class McapAdapter:
                 rows_by_topic: dict[str, list[dict[str, float] | None]] = defaultdict(
                     list
                 )
+                # Each JointTrajectory topic's points, one list per message.
+                trajectories_by_topic: dict[
+                    str, list[list[tuple[int | None, dict[str, float]]]]
+                ] = defaultdict(list)
                 # Each topic's string fields as its first message holds them,
                 # set to `None` once a later message differs or lacks the field.
                 strings_by_topic: dict[str, dict[str, str | None]] = {}
                 # Each image topic's encoding as its first message gives it.
                 encoding_by_topic: dict[str, str] = {}
-                # Each JointState topic's `name` array as its first message holds it,
+                # Each JointState topic's `name` array, or JointTrajectory topic's
+                # `joint_names`, as its first message holds it,
                 # set to `None` once a later message differs.
                 joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
 
@@ -792,15 +913,18 @@ class McapAdapter:
                         and topic not in encoding_by_topic
                     ):
                         encoding_by_topic[topic] = image_encoding(schema_name, decoded)
-                    if schema_name == _JOINT_STATE:
-                        # A custom schema may reuse the type without a `name` field.
-                        joint_names = tuple(getattr(decoded, "name", ()))
+                    if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
+                        # A custom schema may reuse the type without a names field.
+                        joint_names = tuple(getattr(decoded, per_joint[0], ()))
                         if topic not in joint_names_by_topic:
                             joint_names_by_topic[topic] = joint_names
                         elif joint_names_by_topic[topic] != joint_names:
                             joint_names_by_topic[topic] = None
-                    if schema_name not in _BLOB_KINDS:
+                    if schema_name == _JOINT_TRAJECTORY:
+                        trajectories_by_topic[topic].append(_trajectory_points(decoded))
+                    elif schema_name not in _BLOB_KINDS:
                         rows_by_topic[topic].append(_flatten(decoded))
+                    if schema_name not in _BLOB_KINDS:
                         held = strings_by_topic.get(topic)
                         if held is None:
                             strings_by_topic[topic] = dict(_strings(decoded))
@@ -840,8 +964,32 @@ class McapAdapter:
                         stamps_ns = raw_stamps
                         rows = []
                     else:
-                        stamps_ns = raw_stamps
-                        raw_rows = rows_by_topic[topic]
+                        raw_rows: list[dict[str, float] | None]
+                        if schema_name == _JOINT_TRAJECTORY:
+                            expanded = _expand_trajectories(
+                                raw_stamps, trajectories_by_topic[topic]
+                            )
+                            if expanded is None:
+                                logger.warning(
+                                    "%s: topic %r has a trajectory point with a "
+                                    "negative or non-increasing time_from_start, "
+                                    "skipping",
+                                    path,
+                                    topic,
+                                )
+                                continue
+                            stamps_ns, point_rows = expanded
+                            if not point_rows:
+                                logger.warning(
+                                    "%s: topic %r holds no trajectory point, skipping",
+                                    path,
+                                    topic,
+                                )
+                                continue
+                            raw_rows = list(point_rows)
+                        else:
+                            stamps_ns = raw_stamps
+                            raw_rows = rows_by_topic[topic]
 
                         first_row = raw_rows[0]
                         if not first_row:

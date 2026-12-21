@@ -407,7 +407,7 @@ entries:
     kind: series
     shape: per_joint
     unit: rad
-    aliases: [action.joint_pos, target_joint_position]
+    aliases: [action.joint_pos, target_joint_position, trajectory_msgs/msg/JointTrajectory]
     # LeRobot motor-bus names, `<motor>.pos`, in an action feature no alias typed.
     channel_patterns:
       - features: ["action.*"]
@@ -425,6 +425,16 @@ entries:
     aliases: ['action[0:6]', dq_d, target_joint_velocity]
     typical_rate_hz: [20.0, 1000.0]
     plausible_range: [-20, 20]
+    group_hint: indexed
+  action.joint_acceleration_command:
+    label: Joint acceleration command
+    modality: numeric
+    kind: series
+    shape: per_joint
+    unit: rad/s2
+    aliases: []
+    typical_rate_hz: [20.0, 1000.0]
+    plausible_range: [-200, 200]
     group_hint: indexed
   action.joint_torque_command:
     label: Joint torque command

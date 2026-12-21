@@ -38,7 +38,7 @@ from kalanos.analysis.metrics.vision import is_camera_footage
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.dictionary import Dictionary
-from kalanos.analysis.models.domain import Clock, Kind, Stream
+from kalanos.analysis.models.domain import Clock, FramePayload, Kind, Stream
 from kalanos.analysis.models.mapping import MappingOverride, OverrideOrigin
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
@@ -121,6 +121,26 @@ _JOINT_STATE_MSGDEF = "\n".join(
         *_TIME,
     ]
 )
+_JOINT_TRAJECTORY_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "string[] joint_names",
+        "JointTrajectoryPoint[] points",
+        _SEPARATOR,
+        "MSG: trajectory_msgs/JointTrajectoryPoint",
+        "float64[] positions",
+        "float64[] velocities",
+        "float64[] accelerations",
+        "float64[] effort",
+        "builtin_interfaces/Duration time_from_start",
+        _SEPARATOR,
+        "MSG: builtin_interfaces/Duration",
+        "int32 sec",
+        "uint32 nanosec",
+        *_HEADER,
+        *_TIME,
+    ]
+)
 _POINT_CLOUD_MSGDEF = "\n".join(
     [
         "std_msgs/Header header",
@@ -194,9 +214,9 @@ _SYSTEM_ONLY_REASON = (
 )
 
 
-# ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
-# ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
-# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
+# ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
+# ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
+# ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
 def _episode_streams() -> dict[str, Stream]:
@@ -247,6 +267,111 @@ def _write_bag(
                     publish_time=log_time,
                 )
         writer.finish()
+
+
+def _point(
+    offset_ns: int = 0,
+    positions: tuple[float, ...] = (1.0, 2.0),
+    velocities: tuple[float, ...] = (),
+    accelerations: tuple[float, ...] = (),
+    effort: tuple[float, ...] = (),
+) -> dict:
+    """Build one JointTrajectoryPoint, `offset_ns` after its trajectory's start.
+
+    Returns
+    -------
+    dict
+        The point, its `time_from_start` split into whole seconds and nanoseconds.
+    """
+
+    sec, nanosec = divmod(offset_ns, 1_000_000_000)
+    return {
+        "positions": list(positions),
+        "velocities": list(velocities),
+        "accelerations": list(accelerations),
+        "effort": list(effort),
+        "time_from_start": {"sec": sec, "nanosec": nanosec},
+    }
+
+
+def _trajectory(points: list[dict], joint_names: tuple[str, ...] = ("a", "b")) -> dict:
+    """Build one JointTrajectory message with an unset header stamp.
+
+    Returns
+    -------
+    dict
+        The message, so the topic runs on the log clock.
+    """
+
+    return {
+        "header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": ""},
+        "joint_names": list(joint_names),
+        "points": points,
+    }
+
+
+def _write_trajectory_bag(
+    path,
+    messages: list[tuple[int, dict]],
+    topic: str = "/cmd",
+    schema_name: str = "trajectory_msgs/msg/JointTrajectory",
+    extra: tuple[tuple[str, str, str, dict], ...] = (),
+) -> None:
+    """Write an MCAP bag of JointTrajectory messages that vary from one to the next.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    messages : list of (int, dict)
+        Each message's log time in nanoseconds, and the message.
+    topic : str
+        The trajectory topic.
+    schema_name : str
+        The trajectory topic's message type.
+    extra : tuple of (str, str, str, dict)
+        Other topics, each as its name, message type, msgdef and message,
+        written three times as `_write_bag` does.
+    """
+
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(schema_name, _JOINT_TRAJECTORY_MSGDEF)
+        for log_time, message in messages:
+            writer.write_message(
+                topic=topic,
+                schema=schema,
+                message=message,
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        for name, other_schema_name, msgdef, message in extra:
+            other = writer.register_msgdef(other_schema_name, msgdef)
+            for i in range(3):
+                log_time = 2_000_000_000 + i * 10_000_000
+                writer.write_message(
+                    topic=name,
+                    schema=other,
+                    message=message,
+                    log_time=log_time,
+                    publish_time=log_time,
+                )
+        writer.finish()
+
+
+def _trajectory_stream(path) -> Stream:
+    """Read a bag and return its `/cmd` stream."""
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = [s for s in episode.streams if s.source_field == "/cmd"]
+    return stream
+
+
+def _first_joint_positions(stream: Stream) -> list[float]:
+    """Return a trajectory stream's `positions.a` values, one per sample."""
+
+    assert isinstance(stream.payload, FramePayload)
+    return stream.payload.frame["positions.a"].to_list()
 
 
 def _system_only_bag(path) -> None:
@@ -544,7 +669,7 @@ def _assert_blocked_by_frame(report: Report, frame: int, topic: str = _WRIST) ->
 
 
 def _joint_state_views(path, dictionary: Dictionary | None = None) -> dict:
-    """Read a one-topic JointState bag and map each typed view to its channel names.
+    """Read a one-topic per-joint bag and map each typed view to its channel names.
 
     Parameters
     ----------
@@ -853,6 +978,226 @@ def test_a_map_on_a_joint_state_topic_retypes_its_position_only(tmp_path, alias)
         "action.joint_position_command": ["position.shoulder", "position.elbow"],
         "proprio.joint_velocity": ["velocity.shoulder", "velocity.elbow"],
         "proprio.joint_torque": ["effort.shoulder", "effort.elbow"],
+    }
+
+
+@pytest.mark.parametrize(
+    "schema_name",
+    ["trajectory_msgs/msg/JointTrajectory", "trajectory_msgs/JointTrajectory"],
+)
+def test_a_joint_trajectory_topic_is_named_and_typed_by_joint(tmp_path, schema_name):
+    """Verify each point field becomes channels named by joint and typed by field."""
+
+    path = tmp_path / "cmd.mcap"
+    point = _point(
+        positions=(1.0, 2.0),
+        velocities=(0.1, 0.2),
+        accelerations=(0.01, 0.02),
+        effort=(5.0, 6.0),
+    )
+    messages = [
+        (2_000_000_000 + i * 10_000_000, _trajectory([point])) for i in range(3)
+    ]
+    _write_trajectory_bag(path, messages, schema_name=schema_name)
+
+    views = _joint_state_views(path)
+
+    assert views == {
+        "action.joint_position_command": ["positions.a", "positions.b"],
+        "action.joint_velocity_command": ["velocities.a", "velocities.b"],
+        "action.joint_acceleration_command": ["accelerations.a", "accelerations.b"],
+        "action.joint_torque_command": ["effort.a", "effort.b"],
+    }
+    channels = {c.name: c for c in _trajectory_stream(path).channels}
+    assert channels["positions.a"].source_dtype == "float64"
+
+
+def test_a_joint_trajectory_with_only_positions_has_only_position_channels(tmp_path):
+    """Verify empty velocity, acceleration and effort arrays add no channel."""
+
+    path = tmp_path / "cmd.mcap"
+    messages = [
+        (2_000_000_000 + i * 10_000_000, _trajectory([_point()])) for i in range(3)
+    ]
+    _write_trajectory_bag(path, messages)
+
+    assert _joint_state_views(path) == {
+        "action.joint_position_command": ["positions.a", "positions.b"],
+    }
+
+
+def test_a_trajectory_message_with_no_points_adds_no_sample(tmp_path):
+    """Verify a message with no points adds no sample and ends the plan before it.
+
+    Message 1's point at 0.015 s falls after the empty message's start: it is dropped.
+    """
+
+    path = tmp_path / "cmd.mcap"
+    messages = [
+        (2_000_000_000, _trajectory([_point(), _point(offset_ns=15_000_000)])),
+        (2_010_000_000, _trajectory([])),
+        (2_020_000_000, _trajectory([_point()])),
+    ]
+    _write_trajectory_bag(path, messages)
+
+    stream = _trajectory_stream(path)
+
+    assert stream.timestamps.to_list() == pytest.approx([0.0, 0.02])
+    assert stream.native_timestamps is not None
+    assert stream.native_timestamps.to_list() == [2_000_000_000, 2_020_000_000]
+
+
+def test_a_topic_of_empty_trajectories_is_skipped_with_a_warning(tmp_path, caplog):
+    """Verify a topic whose messages hold no point is skipped, warning once."""
+
+    path = tmp_path / "cmd.mcap"
+    messages = [(2_000_000_000 + i * 10_000_000, _trajectory([])) for i in range(3)]
+    _write_trajectory_bag(path, messages, extra=(_JOINT_STATES,))
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/joint_states"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "'/cmd'" in warnings[0]
+    assert "holds no trajectory point" in warnings[0]
+
+
+def test_trajectory_points_are_timed_and_replaced(tmp_path):
+    """Verify each point lands at start plus offset, until the next message starts.
+
+    Message 1's point at 0.2 s falls exactly on message 2's start, so it is dropped.
+    """
+
+    path = tmp_path / "cmd.mcap"
+    first = [_point(offset_ns=k * 100_000_000, positions=(k, k)) for k in range(4)]
+    second = [
+        _point(offset_ns=k * 100_000_000, positions=(10 + k, 10 + k)) for k in range(2)
+    ]
+    messages = [
+        (2_000_000_000, _trajectory(first)),
+        (2_200_000_000, _trajectory(second)),
+    ]
+    _write_trajectory_bag(path, messages)
+
+    stream = _trajectory_stream(path)
+
+    assert stream.timestamps.to_list() == pytest.approx([0.0, 0.1, 0.2, 0.3])
+    assert stream.native_timestamps is not None
+    assert stream.native_timestamps.to_list() == [
+        2_000_000_000,
+        2_100_000_000,
+        2_200_000_000,
+        2_300_000_000,
+    ]
+    assert _first_joint_positions(stream) == [0.0, 1.0, 10.0, 11.0]
+    assert stream.clock_info is not None
+    assert stream.clock_info.transforms[:2] == [
+        "add each point's time_from_start",
+        "drop points a later message replaces",
+    ]
+
+
+def test_a_trajectory_that_starts_earlier_replaces_all_of_the_previous_one(tmp_path):
+    """Verify a message starting before the previous one drops all of its points."""
+
+    path = tmp_path / "cmd.mcap"
+    first = [_point(offset_ns=k * 100_000_000, positions=(k, k)) for k in range(2)]
+    second = [
+        _point(offset_ns=k * 100_000_000, positions=(10 + k, 10 + k)) for k in range(2)
+    ]
+    messages = [
+        (2_100_000_000, _trajectory(first)),
+        (2_000_000_000, _trajectory(second)),
+    ]
+    _write_trajectory_bag(path, messages)
+
+    stream = _trajectory_stream(path)
+
+    assert stream.timestamps.to_list() == pytest.approx([0.0, 0.1])
+    assert _first_joint_positions(stream) == [10.0, 11.0]
+
+
+@pytest.mark.parametrize(
+    "offsets_ns",
+    [[-100_000_000], [100_000_000, 100_000_000], [200_000_000, 100_000_000]],
+    ids=["negative", "repeated", "decreasing"],
+)
+def test_a_trajectory_with_bad_offsets_is_skipped(tmp_path, caplog, offsets_ns):
+    """Verify a topic with an offset ROS forbids is skipped, warning once."""
+
+    path = tmp_path / "cmd.mcap"
+    bad = _trajectory([_point(offset_ns=offset) for offset in offsets_ns])
+    messages = [(2_000_000_000, _trajectory([_point()])), (2_010_000_000, bad)]
+    _write_trajectory_bag(path, messages, extra=(_JOINT_STATES,))
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/joint_states"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "'/cmd'" in warnings[0]
+    assert "time_from_start" in warnings[0]
+
+
+def test_trajectory_joint_names_that_change_keep_index_names(tmp_path, caplog):
+    """Verify trajectory joint names that change keep index names, warning once."""
+
+    path = tmp_path / "cmd.mcap"
+    messages = [
+        (2_000_000_000, _trajectory([_point()], joint_names=("a", "b"))),
+        (2_010_000_000, _trajectory([_point()], joint_names=("b", "a"))),
+    ]
+    _write_trajectory_bag(path, messages)
+
+    with caplog.at_level(logging.WARNING):
+        views = _joint_state_views(path)
+
+    assert views == {"action.joint_position_command": ["positions_0", "positions_1"]}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "changes its joint names" in warnings[0]
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_a_map_on_a_joint_trajectory_topic_retypes_its_positions_only(tmp_path, alias):
+    """Verify `--map` reaches positions whether or not the dictionary types it."""
+
+    raw = load_default_dictionary().model_dump()
+    if not alias:
+        aliases = raw["entries"]["action.joint_position_command"]["aliases"]
+        aliases.remove("trajectory_msgs/msg/JointTrajectory")
+    dictionary = Dictionary.model_validate(raw)
+    path = tmp_path / "cmd.mcap"
+    point = _point(
+        positions=(1.0, 2.0),
+        velocities=(0.1, 0.2),
+        accelerations=(0.01, 0.02),
+        effort=(5.0, 6.0),
+    )
+    messages = [
+        (2_000_000_000 + i * 10_000_000, _trajectory([point])) for i in range(3)
+    ]
+    _write_trajectory_bag(path, messages)
+    override = MappingOverride(
+        feature="/cmd",
+        taxonomy_type="proprio.joint_position",
+        origin=OverrideOrigin.ARGUMENT,
+    )
+
+    [episode] = list(McapAdapter(dictionary=dictionary).episodes(UPath(path)))
+    [stream] = episode.streams
+    views = typed_views(
+        resolve_stream(stream, dictionary=dictionary, override=override)
+    )
+
+    assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
+        "proprio.joint_position": ["positions.a", "positions.b"],
+        "action.joint_velocity_command": ["velocities.a", "velocities.b"],
+        "action.joint_acceleration_command": ["accelerations.a", "accelerations.b"],
+        "action.joint_torque_command": ["effort.a", "effort.b"],
     }
 
 
