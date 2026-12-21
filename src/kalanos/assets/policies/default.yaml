@@ -254,6 +254,7 @@ metrics:
       action.action_vector: {good: null, bad: null}
       action.joint_position_command: {good: null, bad: null}
       action.joint_velocity_command: {good: null, bad: null}
+      action.joint_acceleration_command: {good: null, bad: null}
       action.joint_torque_command: {good: null, bad: null}
       action.cartesian_pose_command: {good: null, bad: null}
       action.cartesian_twist_command: {good: null, bad: null}

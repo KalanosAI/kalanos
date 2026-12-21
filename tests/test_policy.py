@@ -875,6 +875,7 @@ def test_no_asset_loader_walks_file_relative_to_itself():
     [
         "action.action_vector",
         "action.joint_position_command",
+        "action.joint_acceleration_command",
         "action.gripper_command",
         "reward.frame_reward",
         "derived.computed_feature",

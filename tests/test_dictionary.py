@@ -664,11 +664,11 @@ _DOCUMENTED_TYPES = {
 def test_the_packaged_dictionary_holds_every_reference_type():
     """Verify the shipped dictionary carries every reference type.
 
-    That is all 202 types from the source tables, plus `derived.computed_feature`
-    and `task.goal_position`.
+    That is all 202 types from the source tables, plus `derived.computed_feature`,
+    `task.goal_position` and `action.joint_acceleration_command`.
     """
 
-    assert len(_PACKAGED.entries) == 204
+    assert len(_PACKAGED.entries) == 205
 
 
 def test_the_packaged_dictionary_declares_every_category_and_only_two_sensors():
