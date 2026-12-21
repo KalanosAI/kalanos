@@ -24,7 +24,7 @@ An adapter teaches Kalanos to read a format. It is the main extension point, and
 
 Preserve recorded row order and timestamp/payload alignment. Use `clock_info` to state origin, source field, native unit/dtype, known epoch/domain and transforms; leave unknown facts unset. `native_timestamps` retains numeric source ticks for precise differencing. For frame counters with a known rate, `tick_period_s` states seconds per native tick. These raw arrays stay inside the analysis stream.
 
-Use `origin=capture` with `origin_evidence=producer` only when the producer's schema or acquisition contract establishes capture semantics. A timestamp-like field name, jitter, a populated ROS header or a legacy `Clock.CAPTURE` label is insufficient. For example, an adapter for a documented capture-time field can set:
+Use `origin=capture` with `origin_evidence=producer` only when the producer's schema or acquisition contract establishes capture semantics. A timestamp-like field name, jitter, a populated ROS header or a legacy `Clock.CAPTURE` label is insufficient. The MCAP reader certifies `header.stamp` only where the message's ROS 2 definition declares it the acquisition time: `sensor_msgs/Image`, `CompressedImage` and `PointCloud2`, and `JointState` on a topic whose `name` list is the same in every message, non-empty, and without a repeated or blank name. For example, an adapter for a documented capture-time field can set:
 
 ```python
 ClockInfo(
