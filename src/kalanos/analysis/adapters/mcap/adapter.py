@@ -16,7 +16,7 @@ TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from typing import Any
 
 # External
@@ -188,6 +188,24 @@ def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
             schema.data.decode(errors="replace"),
         )
     return readable
+
+
+def _decode_error(exc: Exception) -> str:
+    """Describe a decoder failure as its exception class and message.
+
+    Parameters
+    ----------
+    exc : Exception
+        What the decoder raised.
+
+    Returns
+    -------
+    str
+        `<ExceptionClass>: <message>`, e.g.
+        `NotImplementedError: Parsing for type time is not implemented`.
+    """
+
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _header_stamp_ns(decoded: Any) -> int | None:
@@ -842,8 +860,10 @@ class McapAdapter:
         ------
         AdapterRefusal
             If the file could not be read, held no channel this adapter can decode,
-            or no topic yielded a stream. When only system topics held messages,
-            the reason names them.
+            or no topic yielded a stream. A topic whose schema or messages fail to
+            decode is skipped with a warning; when no topic yields a stream, the
+            reason names those decoder errors, and any system topics that held
+            messages.
         """
 
         if sample is not None and sample <= 0:
@@ -851,7 +871,8 @@ class McapAdapter:
 
         try:
             with path.open("rb") as handle:
-                reader = make_reader(handle, decoder_factories=[DecoderFactory()])
+                reader = make_reader(handle)
+                factory = DecoderFactory()
                 summary = reader.get_summary()
                 if summary is None:
                     raise AdapterRefusal(path, "no summary section found")
@@ -898,12 +919,35 @@ class McapAdapter:
                 # `joint_names`, as its first message holds it,
                 # set to `None` once a later message differs.
                 joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
+                # Each channel's decoder, built from its schema on first use.
+                decoders: dict[int, Callable[[bytes], Any]] = {}
+                # Each topic whose schema or a message failed to decode, to the error.
+                failed: dict[str, str] = {}
 
-                for _, channel, message, decoded in reader.iter_decoded_messages(
+                for schema, channel, message in reader.iter_messages(
                     topics=[topic for topic in readable if topic not in system],
                     log_time_order=False,
                 ):
                     topic = channel.topic
+                    if topic in failed:
+                        continue
+                    # Only the decoder calls are guarded: an error reading the file
+                    # itself must still refuse it through the handler below.
+                    try:
+                        decoder = decoders.get(channel.id)
+                        if decoder is None:
+                            decoder = factory.decoder_for(
+                                channel.message_encoding, schema
+                            )
+                            if decoder is None:
+                                raise ValueError(
+                                    f"no decoder for {channel.message_encoding}"
+                                )
+                            decoders[channel.id] = decoder
+                        decoded = decoder(message.data)
+                    except Exception as exc:
+                        failed[topic] = _decode_error(exc)
+                        continue
                     header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
                     log_time_by_topic[topic].append(message.log_time)
                     publish_time_by_topic[topic].append(message.publish_time)
@@ -933,6 +977,27 @@ class McapAdapter:
                             for field, value in held.items():
                                 if value is not None and strings.get(field) != value:
                                     held[field] = None
+
+                # A topic that failed partway already holds some messages' data;
+                # it is dropped whole, so none of it may reach a stream or a label.
+                for topic, error in sorted(failed.items()):
+                    for held in (
+                        header_ns_by_topic,
+                        log_time_by_topic,
+                        publish_time_by_topic,
+                        rows_by_topic,
+                        trajectories_by_topic,
+                        strings_by_topic,
+                        encoding_by_topic,
+                        joint_names_by_topic,
+                    ):
+                        held.pop(topic, None)
+                    logger.warning(
+                        "%s: topic %r could not be decoded (%s), skipping",
+                        path,
+                        topic,
+                        error,
+                    )
 
                 streams = []
                 for topic in sorted(header_ns_by_topic):
@@ -1065,6 +1130,15 @@ class McapAdapter:
                         )
                     )
 
+                if not streams and failed:
+                    reason = "no topic could be decoded: " + "; ".join(
+                        f"{topic}: {error}" for topic, error in sorted(failed.items())
+                    )
+                    if system_with_messages:
+                        reason += "; ROS 2 system topics, which are not graded: " + (
+                            ", ".join(system_with_messages)
+                        )
+                    raise AdapterRefusal(path, reason)
                 if not streams and system_with_messages:
                     raise AdapterRefusal(
                         path,
