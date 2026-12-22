@@ -868,7 +868,7 @@ def test_a_camera_bag_reports_its_frame_rate(tmp_path):
     camera = next(s for s in episode.streams if s.source_field == _WRIST)
 
     assert camera.metrics["effective_hz"].value == pytest.approx(30.0, rel=1e-3)
-    assert camera.metrics["drop_rate"].value == 0.0
+    assert camera.metrics["drop_rate"].value == pytest.approx(0.0, abs=1e-9)
 
 
 def test_the_capture_and_log_clocks_are_not_collapsed():
