@@ -32,7 +32,7 @@ from kalanos.analysis.adapters.video import (
 )
 
 # Local
-from helpers import raw_image, write_image_bag
+from helpers import raw_image, shapes_scene, write_image_bag
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -250,3 +250,19 @@ def test_gray_windows_decode_only_the_windows_asked_for(tmp_path):
     assert numpy.array_equal(fulls[2], cv2.cvtColor(frames[4], cv2.COLOR_RGB2GRAY))
     with pytest.raises(DecodeLimitReached):
         list(payload.gray_windows([(0, 6)], size=4, max_decode_frames=2))
+
+
+def test_gray_windows_return_large_frames_whole(tmp_path):
+    """Verify 1452x1452 frames, over 2 ** 21 pixels, come back whole at native size."""
+
+    frames = [shapes_scene(seed) for seed in range(2)]
+    path = tmp_path / "camera.mcap"
+    write_image_bag(path, IMAGE, [raw_image(f, "rgb8") for f in frames], topic=_TOPIC)
+    payload = BagImagePayload(
+        path=UPath(path), topic=_TOPIC, schema_name=IMAGE, frame_count=2
+    )
+
+    read = list(payload.gray_windows([(0, 2)], size=4, native=frozenset({0, 1})))
+
+    fulls = [full for _, _, full, _ in read]
+    assert [full.shape for full in fulls if full is not None] == [(1452, 1452)] * 2

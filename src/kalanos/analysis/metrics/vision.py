@@ -73,7 +73,6 @@ from kalanos.analysis.adapters.video import (
     DecodeLimitReached,
     DecoderUnavailable,
     FrameDecodeFailed,
-    PixelLimitReached,
     ReadInterrupted,
     SampledFrames,
     SegmentPackets,
@@ -121,7 +120,6 @@ if TYPE_CHECKING:
         int,  # VisionSpec.dark_level
         int,  # VisionSpec.bright_level
         int | None,  # the max_decode_frames cap, None under a full scan
-        int,  # VisionSpec.max_pixels
         tuple[tuple[int, int], ...],  # cut_count's [start, end) windows
         bool,  # whether the first frame is read in a window of its own
         tuple[int, int] | None,  # the (grid step, lag) stillness is read at
@@ -156,6 +154,11 @@ _REBLUR = 3
 _MIN_LAPLACIAN_VAR = 3.0
 # The 5-point Laplacian; `_laplacian_var` builds it as a float32 kernel.
 _LAPLACIAN_KERNEL = ((0, 1, 0), (1, -4, 1), (0, 1, 0))
+# One histogram bin per gray level of a uint8 frame.
+_GRAY_LEVELS = 256
+# calcHist returns float32 counts, which hold every integer only up to 2 ** 24,
+# so a frame is counted in blocks of at most this many pixels.
+_CALCHIST_EXACT_COUNT = 2**24
 
 # Exposure is judged against the camera's own typical frame, not fixed gray levels:
 # a simulator's white background reads exactly like a camera blown out 4x.
@@ -1130,7 +1133,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         spec.dark_level,
         spec.bright_level,
         max_decode_frames,
-        spec.max_pixels,
         tuple(cut_windows),
         bool(first),
         still,
@@ -1150,7 +1152,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         dark_level=spec.dark_level,
         bright_level=spec.bright_level,
         max_decode_frames=max_decode_frames,
-        max_pixels=spec.max_pixels,
         still=still,
     )
     _CACHE[key] = (payload, result)
@@ -1274,7 +1275,6 @@ def _pass(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> _Read:
     """Decode `ranges` of `payload` once, handing each frame to the consumers it serves.
@@ -1284,8 +1284,7 @@ def _pass(
 
     - the decode cap counts every frame of the pass,
       so it stops every consumer with frames left to read;
-    - a decode failure, or a frame over `max_pixels`,
-      stops the consumers whose own read would have met it,
+    - a decode failure stops the consumers whose own read would have met it,
       and a consumer whose frames the pass did not reach reads them alone.
 
     `_charge` places each stop.
@@ -1310,8 +1309,6 @@ def _pass(
         `VisionSpec.dark_level` and `VisionSpec.bright_level`.
     max_decode_frames : int or None
         The most frames the whole pass may decode.
-    max_pixels : int
-        The most pixels a summary frame may hold.
     still : tuple of (int, int) or None
         `(grid_step, lag)` in frames to read stillness at, `None` to skip it.
 
@@ -1354,7 +1351,6 @@ def _pass(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -1403,12 +1399,9 @@ def _pass(
                 dark_level=dark_level,
                 bright_level=bright_level,
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
                 still=still,
             )
-        # cut_count's own read takes no frame at native resolution,
-        # so it never meets a frame over max_pixels.
-        if cut_stop == "hit" and not isinstance(stop, PixelLimitReached):
+        if cut_stop == "hit":
             cut_failure = stop
         elif cut_stop is not None:
             cut, cut_failure = _window_thumbnails(payload, cut_windows)
@@ -1428,7 +1421,6 @@ def _pass(
             dark_level=dark_level,
             bright_level=bright_level,
             max_decode_frames=max_decode_frames,
-            max_pixels=max_pixels,
             still=still,
         )
     if cut_numbering.irregular:
@@ -1451,9 +1443,7 @@ def _pass(
 def _is_cap(stop: DecodeFailed | DecodeLimitReached) -> bool:
     """Whether `stop` came from `max_decode_frames`."""
 
-    return isinstance(stop, DecodeLimitReached) and not isinstance(
-        stop, PixelLimitReached
-    )
+    return isinstance(stop, DecodeLimitReached)
 
 
 def _charge(
@@ -1470,7 +1460,7 @@ def _charge(
     the read decodes past that range to find its end, or in the seek to the next range.
 
     - The decode cap stops every consumer with frames left to read.
-    - A decode failure or a frame over `max_pixels` inside a range hits the consumers
+    - A decode failure inside a range hits the consumers
       whose windows hold that frame or end on it,
       since their own read would have decoded it too;
       a consumer with frames only after it reads alone.
@@ -1530,7 +1520,6 @@ def _read(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> "_Frames | MetricResult":
     """Decode `windows` of `payload` for the vision metrics alone.
@@ -1564,7 +1553,6 @@ def _read(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -1791,11 +1779,26 @@ def _noise_score(
     """
 
     numpy = load_numpy()
-    assert numpy is not None
+    cv2 = load_cv2()
+    assert numpy is not None and cv2 is not None
 
-    cumulative = numpy.cumsum(numpy.bincount(full.ravel(), minlength=256))
+    # calcHist reads the uint8 frame as is; bincount copies it at 8 bytes a pixel.
+    rows = max(1, _CALCHIST_EXACT_COUNT // full.shape[1])
+    counts = numpy.zeros(_GRAY_LEVELS, numpy.int64)
+    for start in range(0, full.shape[0], rows):
+        block = full[start : start + rows]
+        # The range's upper bound is exclusive, so 256 keeps level 255.
+        hist = cv2.calcHist([block], [0], None, [_GRAY_LEVELS], [0, _GRAY_LEVELS])
+        counts += hist.ravel().astype(numpy.int64)
+    cumulative = numpy.cumsum(counts)
     spread = _percentile(cumulative, 95) - _percentile(cumulative, 5)
-    variance = float(full.var())
+    # Variance as E[x²] - E[x]² from the histogram, with no float64 copy of the frame.
+    levels = numpy.arange(_GRAY_LEVELS, dtype=numpy.int64)
+    n = int(counts.sum())
+    total = int((counts * levels).sum())
+    squares = int((counts * levels * levels).sum())
+    # Python integers, since n * squares passes int64's range on a bright 8K frame.
+    variance = (n * squares - total * total) / (n * n)
     if variance == 0:
         return math.nan, spread
     if laplacian is None:
@@ -1827,9 +1830,9 @@ def _laplacian_var(frame: "np.ndarray") -> float:
     cv2 = load_cv2()
     assert numpy is not None and cv2 is not None
 
-    image = frame if frame.dtype == numpy.float32 else frame.astype(numpy.float32)
     kernel = numpy.array(_LAPLACIAN_KERNEL, numpy.float32)
-    laplacian = cv2.filter2D(image, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+    # Output depth CV_32F lets filter2D read a uint8 frame without a float32 copy.
+    laplacian = cv2.filter2D(frame, cv2.CV_32F, kernel, borderType=cv2.BORDER_REPLICATE)
     _, deviation = cv2.meanStdDev(laplacian[1:-1, 1:-1])
     return float(deviation[0, 0]) ** 2
 
@@ -2895,7 +2898,6 @@ def _first_frame(
                 [(0, payload.frame_count)],
                 _SAMPLE_SIZE,
                 max_decode_frames=ctx.vision.max_decode_frames,
-                max_pixels=ctx.vision.max_pixels,
             )
         ) as frames:
             return next(frames, None) is not None, None

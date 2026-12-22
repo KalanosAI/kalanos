@@ -728,6 +728,42 @@ def noise_frame(size: int, seed: int) -> "np.ndarray":
     )
 
 
+def shapes_scene(seed: int, side: int = 1452) -> "np.ndarray":
+    """One RGB frame of filled circles and rectangles at random gray levels on gray 128.
+
+    Hard edges over flat regions, so a blur reads as blurry
+    and the sharp frame holds no pixel noise that could read as corruption.
+
+    Parameters
+    ----------
+    seed : int
+        Seeds the shapes' places, sizes and levels.
+    side : int
+        The frame's height and width, in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        A `(side, side, 3)` uint8 frame.
+    """
+
+    import cv2
+
+    numpy = _numpy()
+    rng = numpy.random.default_rng(seed)
+    gray = numpy.full((side, side), 128, dtype=numpy.uint8)
+    for _ in range(40):
+        centre = (int(rng.integers(0, side)), int(rng.integers(0, side)))
+        radius = int(rng.integers(20, 151))
+        cv2.circle(gray, centre, radius, int(rng.integers(0, 256)), -1)
+    for _ in range(40):
+        corner = (int(rng.integers(0, side)), int(rng.integers(0, side)))
+        extent = (int(rng.integers(40, 301)), int(rng.integers(40, 301)))
+        opposite = (corner[0] + extent[0], corner[1] + extent[1])
+        cv2.rectangle(gray, corner, opposite, int(rng.integers(0, 256)), -1)
+    return numpy.repeat(gray[:, :, None], 3, axis=2)
+
+
 def replaced_frames(stream: Stream, frames: dict[int, "np.ndarray"]) -> Stream:
     """Copy `stream` with the frames at the given positions replaced."""
 
