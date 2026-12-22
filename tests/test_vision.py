@@ -2297,6 +2297,43 @@ def test_opencv_blur_matches_the_float64_reference(kind, shape):
     )
 
 
+@pytest.mark.parametrize("kind", ["noise", "smooth", "ramp", "edge", "black", "white"])
+@pytest.mark.parametrize("shape", [(5, 7), (480, 640), (720, 1280)])
+def test_noise_score_matches_the_numpy_reference(kind, shape):
+    """The OpenCV histogram and its variance match numpy's bincount and var."""
+
+    pytest.importorskip("cv2")
+    frame = _blur_frame(kind, *shape)
+
+    ratio, spread = vision._noise_score(frame)
+
+    cumulative = numpy.cumsum(numpy.bincount(frame.ravel(), minlength=256))
+    assert spread == vision._percentile(cumulative, 95) - vision._percentile(
+        cumulative, 5
+    )
+    variance = float(frame.var())
+    if variance == 0:
+        assert math.isnan(ratio)
+        return
+    assert ratio == pytest.approx(
+        _reference_laplacian_var(frame) / variance, rel=1e-12, abs=0
+    )
+
+
+def test_noise_score_counts_frames_over_two_to_the_24_pixels_exactly():
+    """A gray level held by an odd count above 2 ** 24 pixels is not rounded."""
+
+    pytest.importorskip("cv2")
+    frame = numpy.zeros((4097, 4097), numpy.uint8)
+    frame[0, :2] = 255
+
+    ratio, _spread = vision._noise_score(frame)
+
+    assert ratio == pytest.approx(
+        _reference_laplacian_var(frame) / float(frame.var()), rel=1e-12, abs=0
+    )
+
+
 def test_a_frame_under_three_pixels_has_no_laplacian_variance():
     """A frame with no interior pixel has no Laplacian to take the variance of."""
 

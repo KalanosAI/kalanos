@@ -154,6 +154,11 @@ _REBLUR = 3
 _MIN_LAPLACIAN_VAR = 3.0
 # The 5-point Laplacian; `_laplacian_var` builds it as a float32 kernel.
 _LAPLACIAN_KERNEL = ((0, 1, 0), (1, -4, 1), (0, 1, 0))
+# One histogram bin per gray level of a uint8 frame.
+_GRAY_LEVELS = 256
+# calcHist returns float32 counts, which hold every integer only up to 2 ** 24,
+# so a frame is counted in blocks of at most this many pixels.
+_CALCHIST_EXACT_COUNT = 2**24
 
 # Exposure is judged against the camera's own typical frame, not fixed gray levels:
 # a simulator's white background reads exactly like a camera blown out 4x.
@@ -1774,11 +1779,26 @@ def _noise_score(
     """
 
     numpy = load_numpy()
-    assert numpy is not None
+    cv2 = load_cv2()
+    assert numpy is not None and cv2 is not None
 
-    cumulative = numpy.cumsum(numpy.bincount(full.ravel(), minlength=256))
+    # calcHist reads the uint8 frame as is; bincount copies it at 8 bytes a pixel.
+    rows = max(1, _CALCHIST_EXACT_COUNT // full.shape[1])
+    counts = numpy.zeros(_GRAY_LEVELS, numpy.int64)
+    for start in range(0, full.shape[0], rows):
+        block = full[start : start + rows]
+        # The range's upper bound is exclusive, so 256 keeps level 255.
+        hist = cv2.calcHist([block], [0], None, [_GRAY_LEVELS], [0, _GRAY_LEVELS])
+        counts += hist.ravel().astype(numpy.int64)
+    cumulative = numpy.cumsum(counts)
     spread = _percentile(cumulative, 95) - _percentile(cumulative, 5)
-    variance = float(full.var())
+    # Variance as E[x²] - E[x]² from the histogram, with no float64 copy of the frame.
+    levels = numpy.arange(_GRAY_LEVELS, dtype=numpy.int64)
+    n = int(counts.sum())
+    total = int((counts * levels).sum())
+    squares = int((counts * levels * levels).sum())
+    # Python integers, since n * squares passes int64's range on a bright 8K frame.
+    variance = (n * squares - total * total) / (n * n)
     if variance == 0:
         return math.nan, spread
     if laplacian is None:
@@ -1810,9 +1830,9 @@ def _laplacian_var(frame: "np.ndarray") -> float:
     cv2 = load_cv2()
     assert numpy is not None and cv2 is not None
 
-    image = frame if frame.dtype == numpy.float32 else frame.astype(numpy.float32)
     kernel = numpy.array(_LAPLACIAN_KERNEL, numpy.float32)
-    laplacian = cv2.filter2D(image, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+    # Output depth CV_32F lets filter2D read a uint8 frame without a float32 copy.
+    laplacian = cv2.filter2D(frame, cv2.CV_32F, kernel, borderType=cv2.BORDER_REPLICATE)
     _, deviation = cv2.meanStdDev(laplacian[1:-1, 1:-1])
     return float(deviation[0, 0]) ** 2
 
