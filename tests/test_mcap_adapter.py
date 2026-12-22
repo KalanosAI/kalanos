@@ -16,6 +16,7 @@ import logging
 import cv2
 import numpy
 import pytest
+from mcap.exceptions import McapError
 from mcap.reader import SeekingReader, make_reader
 from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
@@ -1331,14 +1332,234 @@ def test_a_file_with_no_readable_channel_is_refused(tmp_path):
         list(McapAdapter().episodes(UPath(path)))
 
 
+def _write_undecodable_bag(
+    path, bad_topics: list[tuple[str, str]], with_good_topic: bool = True
+) -> None:
+    """Write a bag holding topics whose schemas fail to decode, beside a good one.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    bad_topics : list of (str, str)
+        Each undecodable topic as its name and its ros2msg schema text.
+        The topic gets one message of placeholder bytes.
+    with_good_topic : bool
+        Whether to add a decodable `/cmd_vel` Twist topic.
+    """
+
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        if with_good_topic:
+            schema = writer.register_msgdef("geometry_msgs/msg/Twist", _TWIST_MSGDEF)
+            for i in range(3):
+                writer.write_message(
+                    topic="/cmd_vel",
+                    schema=schema,
+                    message={
+                        "linear": {"x": float(i), "y": 0.0, "z": 0.0},
+                        "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    },
+                    log_time=1_000_000_000 + i * 10_000_000,
+                    publish_time=1_000_000_000 + i * 10_000_000,
+                )
+        for n, (topic, msgdef) in enumerate(bad_topics):
+            schema_id = writer._writer.register_schema(
+                f"my_msgs/msg/Bad{n}", "ros2msg", msgdef.encode()
+            )
+            channel_id = writer._writer.register_channel(
+                topic=topic, message_encoding="cdr", schema_id=schema_id
+            )
+            writer._writer.add_message(
+                channel_id=channel_id,
+                log_time=1_000_000_000,
+                publish_time=1_000_000_000,
+                sequence=0,
+                data=b"\x00\x01\x00\x00" + b"\x00" * 8,
+            )
+        writer.finish()
+
+
+def _write_partly_decodable_bag(path) -> None:
+    """Write a bag whose `/reading` topic decodes twice, then holds truncated bytes.
+
+    `/reading` carries a constant string field, so it would give a label if kept.
+    A decodable `/cmd_vel` Twist topic sits beside it.
+    """
+
+    msgdef = "float64 data\nstring note\n"
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        twist = writer.register_msgdef("geometry_msgs/msg/Twist", _TWIST_MSGDEF)
+        reading = writer.register_msgdef("my_msgs/msg/Reading", msgdef)
+        for i in range(3):
+            log_time = 1_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic="/cmd_vel",
+                schema=twist,
+                message={
+                    "linear": {"x": float(i), "y": 0.0, "z": 0.0},
+                    "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+                },
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        for i in range(2):
+            log_time = 1_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic="/reading",
+                schema=reading,
+                message={"data": float(i), "note": "steady"},
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        writer._writer.add_message(
+            channel_id=writer._channel_ids["/reading"],
+            log_time=1_020_000_000,
+            publish_time=1_020_000_000,
+            sequence=2,
+            data=b"\x00\x01\x00\x00\x00",
+        )
+        writer.finish()
+
+
+def _warnings(caplog) -> list[str]:
+    """Return the messages of the records logged at WARNING or above.
+
+    Parameters
+    ----------
+    caplog : pytest.LogCaptureFixture
+        The captured log records.
+
+    Returns
+    -------
+    list of str
+        Each warning's formatted message.
+    """
+
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_topic_whose_schema_fails_to_parse_is_skipped(tmp_path, caplog):
+    """Verify a schema the parser rejects skips its topic and the rest is graded."""
+
+    path = tmp_path / "bad_schema.mcap"
+    _write_undecodable_bag(path, [("/occupancy", "int32 val_occ=1\nint32 x\n")])
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/cmd_vel"]
+    [warning] = [w for w in _warnings(caplog) if "/occupancy" in w]
+    assert "could not be decoded (NameError:" in warning
+
+
+def test_a_topic_whose_first_message_fails_to_decode_is_skipped(tmp_path, caplog):
+    """Verify a ROS 1 `time` field, which parses but can't decode, skips its topic."""
+
+    path = tmp_path / "ros1_time.mcap"
+    _write_undecodable_bag(path, [("/camera_info", "time stamp\n")])
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/cmd_vel"]
+    [warning] = [w for w in _warnings(caplog) if "/camera_info" in w]
+    assert (
+        "could not be decoded (NotImplementedError: "
+        "Parsing for type time is not implemented)" in warning
+    )
+
+
+def test_a_topic_that_fails_to_decode_partway_is_dropped_whole(tmp_path, caplog):
+    """Verify a topic whose third message is truncated leaves no stream or label."""
+
+    path = tmp_path / "partway.mcap"
+    _write_partly_decodable_bag(path)
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/cmd_vel"]
+    assert not [key for key in episode.labels if key.startswith("/reading.")]
+    [warning] = [w for w in _warnings(caplog) if "/reading" in w]
+    assert "could not be decoded (error:" in warning
+
+
+def test_a_bag_where_every_topic_fails_to_decode_names_the_errors(tmp_path):
+    """Verify a bag with no decodable topic is refused with each decoder error."""
+
+    path = tmp_path / "all_bad.mcap"
+    _write_undecodable_bag(
+        path,
+        [("/occupancy", "int32 val_occ=1\n"), ("/camera_info", "time stamp\n")],
+        with_good_topic=False,
+    )
+
+    with pytest.raises(AdapterRefusal) as refusal:
+        list(McapAdapter().episodes(UPath(path)))
+
+    assert refusal.value.reason == (
+        "no topic could be decoded: "
+        "/camera_info: NotImplementedError: Parsing for type time is not implemented; "
+        "/occupancy: NameError: 'val_occ' is an invalid constant name. "
+        "It should have the pattern '^[A-Z]([A-Z0-9_]?[A-Z0-9]+)*$'"
+    )
+
+
+def test_a_bag_whose_messages_fail_to_read_is_still_refused(tmp_path, monkeypatch):
+    """Verify an error reading the messages refuses the bag, after some decoded fine."""
+
+    path = tmp_path / "bag.mcap"
+    twist = {
+        "linear": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+    }
+    _write_bag(path, [("/cmd_vel", "geometry_msgs/msg/Twist", _TWIST_MSGDEF, twist)])
+    read_messages = SeekingReader.iter_messages
+
+    # The summary stays readable, so the error comes from the message loop itself.
+    def corrupt_after_first(self, *args, **kwargs):
+        """Yield the bag's first message, then fail as a corrupt chunk does.
+
+        Parameters
+        ----------
+        self : SeekingReader
+            The reader the adapter opened.
+        *args, **kwargs
+            Passed through to the real `iter_messages`.
+
+        Yields
+        ------
+        tuple
+            The first schema, channel and message of the bag.
+
+        Raises
+        ------
+        McapError
+            After the first message.
+        """
+
+        yield next(iter(read_messages(self, *args, **kwargs)))
+        raise McapError("corrupt chunk")
+
+    monkeypatch.setattr(SeekingReader, "iter_messages", corrupt_after_first)
+
+    with pytest.raises(AdapterRefusal) as refusal:
+        list(McapAdapter().episodes(UPath(path)))
+
+    assert refusal.value.reason == f"could not read {UPath(path)}: corrupt chunk"
+
+
 def test_describe_does_not_decode_a_message(monkeypatch):
     """Verify describe() never decodes a message, only reads the summary tables."""
 
+    # `iter_decoded_messages` reads through `iter_messages`, so this covers both.
     monkeypatch.setattr(
         SeekingReader,
-        "iter_decoded_messages",
+        "iter_messages",
         lambda self, *args, **kwargs: pytest.fail(
-            "iter_decoded_messages was called by describe()"
+            "iter_messages was called by describe()"
         ),
     )
 
