@@ -25,7 +25,6 @@ from kalanos.analysis.adapters.video import (
     DecodeFailed,
     DecodeLimitReached,
     FrameDecodeFailed,
-    PixelLimitReached,
 )
 from kalanos.analysis.entry_points import MissingDependency
 from kalanos.analysis.optional import load_cv2, load_numpy
@@ -136,7 +135,6 @@ class BagImagePayload:
         size: int,
         native: frozenset[int] = frozenset(),
         max_decode_frames: int | None = None,
-        max_pixels: int | None = None,
     ) -> (
         "Generator[tuple[int, np.ndarray, np.ndarray | None, float | None], None, None]"
     ):
@@ -157,8 +155,6 @@ class BagImagePayload:
             The frame indices that also come back at full size.
         max_decode_frames : int | None
             The most frames the read may decode.
-        max_pixels : int | None
-            The most pixels a frame in `native` may hold.
 
         Yields
         ------
@@ -177,8 +173,6 @@ class BagImagePayload:
             If numpy or OpenCV is not installed.
         DecodeLimitReached
             If the read would pass `max_decode_frames`.
-        PixelLimitReached
-            If a frame in `native` holds more than `max_pixels`.
         FrameDecodeFailed
             If a frame in an encoding this module decodes fails to decode.
         DecodeFailed
@@ -211,13 +205,6 @@ class BagImagePayload:
                 raise DecodeLimitReached("max_decode_frames reached")
             rgb = self._rgb(index, decoded)
             decoded_count += 1
-            height, width = rgb.shape[:2]
-            if (
-                max_pixels is not None
-                and index in native
-                and height * width > max_pixels
-            ):
-                raise PixelLimitReached("frame exceeds max_pixels")
             luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
             small = cv2.resize(luma, (size, size), interpolation=cv2.INTER_AREA)
             yield position_of[index], small, luma if index in native else None, None

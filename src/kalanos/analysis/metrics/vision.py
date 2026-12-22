@@ -73,7 +73,6 @@ from kalanos.analysis.adapters.video import (
     DecodeLimitReached,
     DecoderUnavailable,
     FrameDecodeFailed,
-    PixelLimitReached,
     ReadInterrupted,
     SampledFrames,
     SegmentPackets,
@@ -121,7 +120,6 @@ if TYPE_CHECKING:
         int,  # VisionSpec.dark_level
         int,  # VisionSpec.bright_level
         int | None,  # the max_decode_frames cap, None under a full scan
-        int,  # VisionSpec.max_pixels
         tuple[tuple[int, int], ...],  # cut_count's [start, end) windows
         bool,  # whether the first frame is read in a window of its own
         tuple[int, int] | None,  # the (grid step, lag) stillness is read at
@@ -1130,7 +1128,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         spec.dark_level,
         spec.bright_level,
         max_decode_frames,
-        spec.max_pixels,
         tuple(cut_windows),
         bool(first),
         still,
@@ -1150,7 +1147,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         dark_level=spec.dark_level,
         bright_level=spec.bright_level,
         max_decode_frames=max_decode_frames,
-        max_pixels=spec.max_pixels,
         still=still,
     )
     _CACHE[key] = (payload, result)
@@ -1274,7 +1270,6 @@ def _pass(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> _Read:
     """Decode `ranges` of `payload` once, handing each frame to the consumers it serves.
@@ -1284,8 +1279,7 @@ def _pass(
 
     - the decode cap counts every frame of the pass,
       so it stops every consumer with frames left to read;
-    - a decode failure, or a frame over `max_pixels`,
-      stops the consumers whose own read would have met it,
+    - a decode failure stops the consumers whose own read would have met it,
       and a consumer whose frames the pass did not reach reads them alone.
 
     `_charge` places each stop.
@@ -1310,8 +1304,6 @@ def _pass(
         `VisionSpec.dark_level` and `VisionSpec.bright_level`.
     max_decode_frames : int or None
         The most frames the whole pass may decode.
-    max_pixels : int
-        The most pixels a summary frame may hold.
     still : tuple of (int, int) or None
         `(grid_step, lag)` in frames to read stillness at, `None` to skip it.
 
@@ -1354,7 +1346,6 @@ def _pass(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -1403,12 +1394,9 @@ def _pass(
                 dark_level=dark_level,
                 bright_level=bright_level,
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
                 still=still,
             )
-        # cut_count's own read takes no frame at native resolution,
-        # so it never meets a frame over max_pixels.
-        if cut_stop == "hit" and not isinstance(stop, PixelLimitReached):
+        if cut_stop == "hit":
             cut_failure = stop
         elif cut_stop is not None:
             cut, cut_failure = _window_thumbnails(payload, cut_windows)
@@ -1428,7 +1416,6 @@ def _pass(
             dark_level=dark_level,
             bright_level=bright_level,
             max_decode_frames=max_decode_frames,
-            max_pixels=max_pixels,
             still=still,
         )
     if cut_numbering.irregular:
@@ -1451,9 +1438,7 @@ def _pass(
 def _is_cap(stop: DecodeFailed | DecodeLimitReached) -> bool:
     """Whether `stop` came from `max_decode_frames`."""
 
-    return isinstance(stop, DecodeLimitReached) and not isinstance(
-        stop, PixelLimitReached
-    )
+    return isinstance(stop, DecodeLimitReached)
 
 
 def _charge(
@@ -1470,7 +1455,7 @@ def _charge(
     the read decodes past that range to find its end, or in the seek to the next range.
 
     - The decode cap stops every consumer with frames left to read.
-    - A decode failure or a frame over `max_pixels` inside a range hits the consumers
+    - A decode failure inside a range hits the consumers
       whose windows hold that frame or end on it,
       since their own read would have decoded it too;
       a consumer with frames only after it reads alone.
@@ -1530,7 +1515,6 @@ def _read(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> "_Frames | MetricResult":
     """Decode `windows` of `payload` for the vision metrics alone.
@@ -1564,7 +1548,6 @@ def _read(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -2895,7 +2878,6 @@ def _first_frame(
                 [(0, payload.frame_count)],
                 _SAMPLE_SIZE,
                 max_decode_frames=ctx.vision.max_decode_frames,
-                max_pixels=ctx.vision.max_pixels,
             )
         ) as frames:
             return next(frames, None) is not None, None
