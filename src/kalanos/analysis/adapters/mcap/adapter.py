@@ -98,6 +98,11 @@ _JOINT_STATE_FIELDS: dict[str, str] = {
     "effort": "proprio.joint_torque",
 }
 
+# Message types whose ROS 2 definition declares `header.stamp` the acquisition time.
+# A JointState's stamp is its recording time too, but it counts only on a topic
+# with one stable, usable `name` list: several publishers would interleave stamps.
+_CAPTURE_STAMPED = frozenset({IMAGE, COMPRESSED_IMAGE, "sensor_msgs/msg/PointCloud2"})
+
 # A JointTrajectory point holds up to four commanded quantities, typed by field.
 # Positions take the topic's type, as a JointState's position does.
 _JOINT_TRAJECTORY = "trajectory_msgs/msg/JointTrajectory"
@@ -616,6 +621,8 @@ def _topic_stream(
         Each message's chosen timestamp, in nanoseconds, in source message order.
     from_header : bool
         Whether `stamps_ns` came from `header.stamp` rather than `log_time`.
+        A header stamp is read as capture time for the types in `_CAPTURE_STAMPED`,
+        and for a JointState with a stable, usable `name` array.
     rows : list[dict[str, float]]
         Each message's flattened row, aligned index-for-index with
         `stamps_ns`; empty for a blob-payload topic, which carries
@@ -656,9 +663,18 @@ def _topic_stream(
         [(ns - origin_ns) / _NS_PER_S for ns in stamps_ns], dtype=pl.Float64
     )
     is_regular = regularity(entity_split_gaps([timestamps.to_list()])).is_regular
-    # Header presence alone is not a producer declaration of acquisition time.
+    captured = from_header and (
+        schema_name in _CAPTURE_STAMPED
+        or (
+            schema_name == _JOINT_STATE
+            and bool(joint_names)
+            and _joint_names_usable(joint_names)
+        )
+    )
     origin = (
-        ClockOrigin.UNKNOWN
+        ClockOrigin.CAPTURE
+        if captured
+        else ClockOrigin.UNKNOWN
         if from_header
         else ClockOrigin.PUBLISH
         if from_publish
@@ -673,7 +689,11 @@ def _topic_stream(
     )
     clock_info = ClockInfo(
         origin=origin,
-        origin_evidence=OriginEvidence.NONE if from_header else OriginEvidence.PRODUCER,
+        origin_evidence=(
+            OriginEvidence.PRODUCER
+            if captured or not from_header
+            else OriginEvidence.NONE
+        ),
         source_field=field,
         native_unit="ns",
         native_dtype="int64" if from_header else "uint64",

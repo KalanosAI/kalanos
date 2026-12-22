@@ -39,7 +39,14 @@ from kalanos.analysis.metrics.vision import is_camera_footage
 from kalanos.analysis.models.adapters import AdapterRefusal
 from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.dictionary import Dictionary
-from kalanos.analysis.models.domain import Clock, FramePayload, Kind, Stream
+from kalanos.analysis.models.domain import (
+    Clock,
+    ClockOrigin,
+    FramePayload,
+    Kind,
+    OriginEvidence,
+    Stream,
+)
 from kalanos.analysis.models.mapping import MappingOverride, OverrideOrigin
 from kalanos.analysis.models.metrics import MetricStatus
 from kalanos.analysis.models.provenance import ExecutionTier
@@ -165,6 +172,18 @@ _POINT_CLOUD_MSGDEF = "\n".join(
 )
 
 _STAMP = {"sec": 1, "nanosec": 0}
+
+# One point, the fields of a `sensor_msgs/msg/PointCloud2` other than `header`.
+_POINT_CLOUD = {
+    "height": 1,
+    "width": 1,
+    "fields": [{"name": "x", "offset": 0, "datatype": 7, "count": 1}],
+    "is_bigendian": False,
+    "point_step": 4,
+    "row_step": 4,
+    "data": bytes(4),
+    "is_dense": True,
+}
 
 _WRIST = "/camera/wrist/image_raw/compressed"
 _COMPRESSED = "sensor_msgs/msg/CompressedImage"
@@ -730,16 +749,127 @@ def test_a_topic_name_resolves_when_the_message_type_does_not():
     assert streams["/cmd_vel"].taxonomy_type == "action.base_velocity_command"
 
 
-def test_a_header_stamped_topic_does_not_imply_capture_origin():
-    """A populated header stamp does not certify capture timing."""
+def test_a_joint_state_with_stable_names_is_on_capture_time():
+    """Verify a JointState's header stamp certifies capture when its names hold."""
 
     streams = _episode_streams()
 
-    assert streams["/joint_states"].clock is Clock.UNKNOWN
+    assert streams["/joint_states"].clock is Clock.CAPTURE
     clock_info = streams["/joint_states"].clock_info
     assert clock_info is not None
-    assert not clock_info.certifies_acquisition
+    assert clock_info.certifies_acquisition
+    assert clock_info.source_field == "header.stamp"
     assert streams["/cmd_vel"].clock is Clock.LOG
+
+
+def test_a_header_stamped_type_without_a_capture_definition_stays_unknown(tmp_path):
+    """Verify a populated header stamp alone does not certify capture timing."""
+
+    path = tmp_path / "imu.mcap"
+    message = {"header": {"stamp": _STAMP, "frame_id": "imu"}, "value": 1.0}
+    _write_bag(path, [("/imu", "sensor_msgs/msg/Imu", _STAMPED_MSGDEF, message)])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "header.stamp"
+    assert stream.clock_info.origin is ClockOrigin.UNKNOWN
+    assert not stream.clock_info.certifies_acquisition
+
+
+@pytest.mark.parametrize("folder", ["msg/", ""])
+@pytest.mark.parametrize(
+    ("name", "msgdef", "fields"),
+    [
+        ("Image", IMAGE_MSGDEF, raw_image(_moving_frames(1)[0], "rgb8")),
+        ("CompressedImage", COMPRESSED_IMAGE_MSGDEF, _jpeg(_moving_frames(1)[0])),
+        ("PointCloud2", _POINT_CLOUD_MSGDEF, _POINT_CLOUD),
+    ],
+    ids=["image", "compressed", "point_cloud"],
+)
+def test_a_capture_stamped_type_certifies_acquisition(
+    tmp_path, folder, name, msgdef, fields
+):
+    """Verify a type whose definition stamps acquisition time is on capture time."""
+
+    path = tmp_path / "sensor.mcap"
+    message = {"header": {"stamp": _STAMP, "frame_id": "sensor"}, **fields}
+    _write_bag(path, [("/sensor", f"sensor_msgs/{folder}{name}", msgdef, message)])
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.origin is ClockOrigin.CAPTURE
+    assert stream.clock_info.origin_evidence is OriginEvidence.PRODUCER
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[["a", "b"], ["a", "c"]], [["a", "a"]], [["a", ""]], [[]]],
+    ids=["changed", "repeated", "blank", "empty"],
+)
+def test_a_joint_state_without_one_usable_name_list_stays_unknown(tmp_path, names):
+    """Verify a JointState's stamp is not capture time unless one name list holds.
+
+    Several publishers on one topic would interleave their stamps,
+    and a changing or unusable name list is the sign a bag can show.
+    """
+
+    _, schema_name, msgdef, message = _JOINT_STATES
+    path = tmp_path / "arm.mcap"
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(schema_name, msgdef)
+        for i, joint_names in enumerate(names):
+            log_time = 2_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic="/foo",
+                schema=schema,
+                message={**message, "name": joint_names},
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        writer.finish()
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "header.stamp"
+    assert stream.clock_info.origin is ClockOrigin.UNKNOWN
+
+
+def test_a_stamped_joint_trajectory_is_not_capture_time(tmp_path):
+    """Verify a JointTrajectory with stable joint names is not on capture time."""
+
+    path = tmp_path / "cmd.mcap"
+    message = {
+        **_trajectory([_point()]),
+        "header": {"stamp": _STAMP, "frame_id": ""},
+    }
+    _write_trajectory_bag(
+        path, [(2_000_000_000 + i * 10_000_000, message) for i in range(3)]
+    )
+
+    stream = _trajectory_stream(path)
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "header.stamp"
+    assert stream.clock_info.origin is not ClockOrigin.CAPTURE
+
+
+def test_a_camera_bag_reports_its_frame_rate(tmp_path):
+    """Verify a camera's header stamps give it a frame rate and a drop rate."""
+
+    _write_camera_bag(tmp_path, [_jpeg(frame) for frame in _moving_frames(60)])
+
+    [episode] = _grade_bag(tmp_path).episodes
+    camera = next(s for s in episode.streams if s.source_field == _WRIST)
+
+    assert camera.metrics["effective_hz"].value == pytest.approx(30.0, rel=1e-3)
+    assert camera.metrics["drop_rate"].value == pytest.approx(0.0, abs=1e-9)
 
 
 def test_the_capture_and_log_clocks_are_not_collapsed():
@@ -1799,17 +1929,7 @@ def test_a_point_cloud_carries_no_channels(tmp_path, schema_name):
     """Verify a point cloud's layout fields are not read as signals."""
 
     path = tmp_path / "lidar.mcap"
-    message = {
-        "header": {"stamp": _STAMP, "frame_id": "lidar"},
-        "height": 1,
-        "width": 1,
-        "fields": [{"name": "x", "offset": 0, "datatype": 7, "count": 1}],
-        "is_bigendian": False,
-        "point_step": 4,
-        "row_step": 4,
-        "data": bytes(4),
-        "is_dense": True,
-    }
+    message = {"header": {"stamp": _STAMP, "frame_id": "lidar"}, **_POINT_CLOUD}
     _write_bag(path, [("/points", schema_name, _POINT_CLOUD_MSGDEF, message)])
 
     [episode] = list(McapAdapter().episodes(UPath(path)))
