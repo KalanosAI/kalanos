@@ -186,7 +186,7 @@ def test_explicit_policy_wins_consistently_over_bundle_policy(tmp_path):
 def test_vision_settings_follow_cli_then_environment_then_bundle():
     """The command line beats KALANOS_*, which beats the bundle; the full tier scans."""
 
-    bundle = VisionSpec(sample_frames=7, max_pixels=4096)
+    bundle = VisionSpec(sample_frames=7, max_decode_frames=4096)
     unset = Settings(vision_samples=None, full_frame_scan=None)
     environment = Settings(vision_samples=5, full_frame_scan=True)
 
@@ -202,7 +202,7 @@ def test_vision_settings_follow_cli_then_environment_then_bundle():
         )
 
     assert (resolve(unset).sample_frames, resolve(unset).full_frame_scan) == (7, False)
-    assert resolve(unset).max_pixels == 4096
+    assert resolve(unset).max_decode_frames == 4096
     assert (
         resolve(environment).sample_frames,
         resolve(environment).full_frame_scan,
@@ -253,7 +253,7 @@ def test_a_default_vision_section_keeps_the_execution_identity(tmp_path):
         return prepare_configuration(UPath(tmp_path), bundle=bundle)[2]
 
     default = configuration(Bundle(vision=VisionSpec()))
-    changed = configuration(Bundle(vision=VisionSpec(max_pixels=4096)))
+    changed = configuration(Bundle(vision=VisionSpec(max_decode_frames=4096)))
     assert default.execution_id is not None and changed.execution_id is not None
 
     assert default.execution_id.digest == content_digest(
@@ -281,6 +281,13 @@ def test_a_delivery_spec_changes_the_execution_identity(tmp_path):
     assert default.execution_id is not None and declared.execution_id is not None
 
     assert declared.execution_id.digest != default.execution_id.digest
+
+
+def test_a_bundle_setting_max_pixels_is_refused():
+    """A vision section that still sets the removed max_pixels fails validation."""
+
+    with pytest.raises(ValidationError, match="max_pixels"):
+        VisionSpec(max_pixels=4096)  # pyright: ignore[reportCallIssue]
 
 
 def test_delivery_spec_validation():

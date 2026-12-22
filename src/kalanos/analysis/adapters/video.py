@@ -180,11 +180,7 @@ class FrameDecodeFailed(DecodeFailed):
 
 
 class DecodeLimitReached(RuntimeError):
-    """Raised when a read stops at `max_decode_frames` or `max_pixels`."""
-
-
-class PixelLimitReached(DecodeLimitReached):
-    """Raised when a frame in `native` holds more than `max_pixels`."""
+    """Raised when a read stops at `max_decode_frames`."""
 
 
 @runtime_checkable
@@ -206,7 +202,6 @@ class SampledFrames(Protocol):
         size: int,
         native: frozenset[int] = frozenset(),
         max_decode_frames: int | None = None,
-        max_pixels: int | None = None,
     ) -> (
         "Generator[tuple[int, np.ndarray, np.ndarray | None, float | None], None, None]"
     ):
@@ -228,8 +223,6 @@ class SampledFrames(Protocol):
             that also come back at native resolution.
         max_decode_frames : int | None
             The most frames the read may decode, seek preroll included.
-        max_pixels : int | None
-            The most pixels a frame in `native` may hold.
 
         Yields
         ------
@@ -249,8 +242,6 @@ class SampledFrames(Protocol):
         ------
         DecodeLimitReached
             If the read would pass `max_decode_frames`.
-        PixelLimitReached
-            If a frame in `native` holds more than `max_pixels`.
         """
 
         ...
@@ -542,7 +533,6 @@ class VideoPayload:
         size: int,
         native: frozenset[int] = frozenset(),
         max_decode_frames: int | None = None,
-        max_pixels: int | None = None,
     ) -> (
         "Generator[tuple[int, np.ndarray, np.ndarray | None, float | None], None, None]"
     ):
@@ -565,8 +555,6 @@ class VideoPayload:
             that also come back at native resolution.
         max_decode_frames : int | None
             The most frames the read may decode, seek preroll included.
-        max_pixels : int | None
-            The most pixels a frame in `native` may hold.
 
         Yields
         ------
@@ -591,13 +579,9 @@ class VideoPayload:
             or has no frame rate to place the segment by.
         DecodeLimitReached
             If the read would pass `max_decode_frames`.
-        PixelLimitReached
-            If a frame in `native` holds more than `max_pixels`.
         """
 
-        return self._windows(
-            windows, size, "gray", native, max_decode_frames, max_pixels
-        )
+        return self._windows(windows, size, "gray", native, max_decode_frames)
 
     def rgb_frame(self, index: int) -> "np.ndarray":
         """Decode one frame of the segment at native resolution as RGB, for a preview.
@@ -660,7 +644,6 @@ class VideoPayload:
         pixel_format: str | None,
         native: frozenset[int] = frozenset(),
         max_decode_frames: int | None = None,
-        max_pixels: int | None = None,
     ) -> (
         "Generator[tuple[int, np.ndarray, np.ndarray | None, float | None], None, None]"
     ):
@@ -699,12 +682,6 @@ class VideoPayload:
                             continue
                         if frame.pts >= end_pts:
                             break
-                        if (
-                            max_pixels is not None
-                            and index in native
-                            and frame.width * frame.height > max_pixels
-                        ):
-                            raise PixelLimitReached("frame exceeds max_pixels")
                         if pixel_format is None:
                             image = reformatter.reformat(
                                 frame, format="rgb24"

@@ -185,7 +185,6 @@ class VisionSpec(StrictModel):
     full_frame_scan: bool = False
     summary_ratio: float = Field(default=0.1, gt=0, le=1)
     max_decode_frames: int = Field(default=20000, ge=2, le=1000000)
-    max_pixels: int = Field(default=2097152, ge=64)
     preview_frames: int = Field(default=8, ge=0, le=32)
     preview_size: int = Field(default=96, ge=16, le=256)
     dark_level: int = Field(default=5, ge=0, le=255)

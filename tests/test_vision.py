@@ -119,6 +119,7 @@ from helpers import (
     noise_frame,
     replaced_frames,
     scene_frames,
+    shapes_scene,
 )
 
 
@@ -221,6 +222,21 @@ def _full_scan_freeze(stream: Stream):
         stream_context(
             stream, episode_streams=[_moving_actions(100)], full_frame_scan=True
         )
+    )
+
+
+def _large_camera(blur: bool = False) -> Stream:
+    """10 frames of `shapes_scene` at 1452x1452, over the 2,097,152 pixels of 2 ** 21.
+
+    With `blur`, each frame gets a 9x9 box blur.
+    """
+
+    cv2 = pytest.importorskip("cv2")
+    frames = [shapes_scene(seed) for seed in range(10)]
+    if blur:
+        frames = [cv2.blur(frame, (9, 9)) for frame in frames]
+    return clean_frames(frames=10, height=16, width=16).model_copy(
+        update={"payload": SyntheticFrames(frames=frames)}
     )
 
 
@@ -835,7 +851,6 @@ def test_the_shared_read_numbers_frames_as_each_read_alone(
         "dark_level": spec.dark_level,
         "bright_level": spec.bright_level,
         "max_decode_frames": spec.max_decode_frames,
-        "max_pixels": spec.max_pixels,
     }
 
     ranges = vision._split(windows + cut_windows + [(0, 1)], 60)
@@ -881,41 +896,6 @@ def test_a_failing_control_stream_fails_cut_count_alone(monkeypatch):
     with pytest.raises(OSError):
         cut_count(ctx)
     assert len(calls) == 1
-
-
-def test_a_pixel_limit_leaves_later_cut_windows_as_before():
-    """A frame over max_pixels stops the vision read, and the cut windows still read."""
-
-    ctx = stream_context(
-        clean_frames(frames=1000, height=16, width=16),
-        episode_streams=[_moving_actions(1000)],
-    )
-    windows, _sampled = vision._layout(ctx, False)
-    plan = _plan_cuts(ctx)
-    assert not isinstance(plan, MetricResult)
-    assert any(start >= windows[0][1] for start, _end in plan.windows)
-    default = cut_count(ctx)
-    vision.clear_cache()
-    capped = ctx.model_copy(update={"vision": VisionSpec(max_pixels=64)})
-
-    assert sharpness_score(capped).availability == Availability.UNAVAILABLE
-    assert cut_count(capped).evidence == default.evidence
-
-
-def test_a_pixel_limit_leaves_presence_and_cuts_as_before(tmp_path):
-    """A frame over max_pixels stops the vision metrics alone."""
-
-    camera = _paced_camera(UPath(tmp_path / "paced.mp4"), list(range(60)), "up")
-    episode = [camera, _moving_actions(60)]
-    default = cut_count(stream_context(camera, episode_streams=episode))
-    vision.clear_cache()
-    ctx = stream_context(camera, episode_streams=episode).model_copy(
-        update={"vision": VisionSpec(max_pixels=64)}
-    )
-
-    assert sharpness_score(ctx).availability == Availability.UNAVAILABLE
-    assert camera_stream_present(ctx).value == 1.0
-    assert cut_count(ctx).evidence == default.evidence
 
 
 @pytest.mark.parametrize(
@@ -1042,6 +1022,57 @@ def test_delivery_spec_not_applicable_without_a_spec():
 
     _assert_not_applicable(delivery_spec_met(stream_context(_camera(LEROBOT_VIDEO))))
     _assert_not_applicable(delivery_spec_met(_with_spec()))
+
+
+def test_a_camera_above_the_old_pixel_limit_is_measured_whole():
+    """Frames of 1452x1452 are measured at native resolution, every check reporting."""
+
+    ctx = stream_context(_large_camera())
+
+    for metric in (sharpness_score, exposure_shift_pct, corrupt_frame_pct):
+        result = metric(ctx)
+        assert result.availability is None, metric.__name__
+        assert result.value is not None, metric.__name__
+    frames = camera_frames(ctx)
+    assert frames is not None and frames.frames
+    assert all(frame.shape == [1452, 1452] for frame in frames.frames)
+
+
+def test_a_blurred_camera_above_the_old_pixel_limit_is_flagged():
+    """Of two 1452x1452 cameras, the default policy flags only the blurred one."""
+
+    policy = load_default_policy()
+
+    assert "vision.sharpness_score" in _grade(_large_camera(blur=True), policy)
+    assert "vision.sharpness_score" not in _grade(_large_camera(), policy)
+
+
+def test_a_video_above_the_old_pixel_limit_is_measured(tmp_path):
+    """A 1452x1452 video file reports sharpness, exposure shifts and corrupt frames."""
+
+    av = pytest.importorskip("av")
+    path = UPath(tmp_path / "large.mp4")
+    container = av.open(str(path), "w")
+    stream = container.add_stream("libx264", rate=30, options={"bf": "0"})
+    stream.width = stream.height = 1452
+    stream.pix_fmt = "yuv420p"
+    stream.codec_context.time_base = Fraction(1, 30)
+    for tick in range(3):
+        frame = av.VideoFrame.from_ndarray(shapes_scene(tick), format="rgb24")
+        frame.pts = tick
+        frame.time_base = Fraction(1, 30)
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+    payload = VideoPayload(path=path, frame_count=3, start_s=0.0, end_s=3 / 30)
+    ctx = stream_context(_video_stream(payload, 3))
+
+    for metric in (sharpness_score, exposure_shift_pct, corrupt_frame_pct):
+        result = metric(ctx)
+        assert result.availability is None, metric.__name__
+        assert result.value is not None, metric.__name__
 
 
 def test_camera_frames_parameters_leave_out_the_delivery_spec():
@@ -2263,6 +2294,43 @@ def test_opencv_blur_matches_the_float64_reference(kind, shape):
     assert laplacian == pytest.approx(reference, rel=1e-12, abs=0)
     assert loss == pytest.approx(
         _reference_reblur_loss(frame, reference), rel=0, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize("kind", ["noise", "smooth", "ramp", "edge", "black", "white"])
+@pytest.mark.parametrize("shape", [(5, 7), (480, 640), (720, 1280)])
+def test_noise_score_matches_the_numpy_reference(kind, shape):
+    """The OpenCV histogram and its variance match numpy's bincount and var."""
+
+    pytest.importorskip("cv2")
+    frame = _blur_frame(kind, *shape)
+
+    ratio, spread = vision._noise_score(frame)
+
+    cumulative = numpy.cumsum(numpy.bincount(frame.ravel(), minlength=256))
+    assert spread == vision._percentile(cumulative, 95) - vision._percentile(
+        cumulative, 5
+    )
+    variance = float(frame.var())
+    if variance == 0:
+        assert math.isnan(ratio)
+        return
+    assert ratio == pytest.approx(
+        _reference_laplacian_var(frame) / variance, rel=1e-12, abs=0
+    )
+
+
+def test_noise_score_counts_frames_over_two_to_the_24_pixels_exactly():
+    """A gray level held by an odd count above 2 ** 24 pixels is not rounded."""
+
+    pytest.importorskip("cv2")
+    frame = numpy.zeros((4097, 4097), numpy.uint8)
+    frame[0, :2] = 255
+
+    ratio, _spread = vision._noise_score(frame)
+
+    assert ratio == pytest.approx(
+        _reference_laplacian_var(frame) / float(frame.var()), rel=1e-12, abs=0
     )
 
 

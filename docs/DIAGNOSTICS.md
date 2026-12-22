@@ -127,7 +127,6 @@ vision:
   full_frame_scan: false   # read every frame instead
   summary_ratio: 0.1       # under a full scan, share of frames sharpness, contrast and exposure level measure
   max_decode_frames: 20000
-  max_pixels: 2097152
   footage: auto            # auto (dataset card tags), real or simulated
 diagnostics:
   vision: true
@@ -135,7 +134,7 @@ diagnostics:
 
 `--vision-samples`, `--full-frame-scan` and `--vision-summary-ratio` override `KALANOS_VISION_SAMPLES`, `KALANOS_FULL_FRAME_SCAN` and `KALANOS_VISION_SUMMARY_RATIO`, which override the bundle; `--tier full` always reads every frame. The resolved settings, command line and environment included, are part of the execution identity when they differ from the defaults. Depth streams are not cameras and get no `vision` result.
 
-A sampled read counts decoded frames, including seek preroll and `cut_count`'s windows, since each camera's vision metrics share one read, and stops at `max_decode_frames`; a full scan reads every frame. Any read stops before measuring a frame larger than `max_pixels` at native resolution, which under a full scan means a summary frame. The pixel limit does not promise a cap on a decoder's internal codec allocation. A stopped read keeps the frames it already measured: a cap leaves the result unavailable, and a decoder failure after the first frame makes it an operational error. A file that fails before any frame decodes leaves the result unavailable. A stream whose rows the adapter reordered is not decoded.
+A sampled read counts decoded frames, including seek preroll and `cut_count`'s windows, since each camera's vision metrics share one read, and stops at `max_decode_frames`; a full scan reads every frame. Frames measured at native resolution are measured whole, whatever their size. A stopped read keeps the frames it already measured: a cap leaves the result unavailable, and a decoder failure after the first frame makes it an operational error. A file that fails before any frame decodes leaves the result unavailable. A stream whose rows the adapter reordered is not decoded.
 
 A full scan decodes every frame but lists as rows only its summary frames, the ones measured at native resolution: `summary_ratio` of the frames plus the ones a sample would take. Evidence records requested, examined and missing rows, the sample plan (`evenly_spaced_v1` or `full_scan_v1`), presentation time, native-luminance Laplacian-variance blur, the share of pixels at or below `dark_level` plus the share at or above `bright_level`, and the luminance `shape` as `[height, width]`. Frames the sample would examine, and frames `exposure_shift_pct` judged bad that are rows, carry `luma_sha256`, a SHA-256 of their native luminance. Identical adjacent pairs come from the frozen-frame read: a pair with no difference at all is recorded as a candidate; a static scene is not automatically a camera failure.
 
