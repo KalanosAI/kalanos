@@ -4,7 +4,8 @@ Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
 Messages are read in three encodings: ROS 2 CDR, protobuf, and JSON with a schema.
 Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
-Image topics carry their frames lazily, decoded only when a camera check reads them.
+ROS 2 and Foxglove image topics carry their frames lazily,
+decoded only when a camera check reads them.
 An array of messages whose elements the schema names, such as a TFMessage's transforms,
 gives channels named after each element;
 the elements each publisher sends together form one stream `<topic>:<array>.<element>`.
@@ -41,11 +42,16 @@ from kalanos.analysis.adapters.mcap.elements import (
     element_rules,
 )
 from kalanos.analysis.adapters.mcap.images import (
+    CDR,
     COMPRESSED_IMAGE,
+    FOXGLOVE_ROS2_TYPES,
     IMAGE,
+    IMAGE_TYPES,
+    JSON,
+    PROTOBUF,
     BagImagePayload,
-    image_encoding,
     is_depth,
+    json_image,
 )
 from kalanos.analysis.adapters.mcap.messages import (
     MessageFields,
@@ -186,10 +192,7 @@ _HEADER_SLOTS = ("stamp", "frame_id")
 #   and ros2msg the IDL dialect describing their layout;
 # - a protobuf schema is the message's compiled descriptors;
 # - a JSON message needs no schema to be parsed, and is read only when it has one.
-_CDR = "cdr"
-_PROTOBUF = "protobuf"
-_JSON = "json"
-_SCHEMA_ENCODINGS = {_CDR: "ros2msg", _PROTOBUF: "protobuf", _JSON: "jsonschema"}
+_SCHEMA_ENCODINGS = {CDR: "ros2msg", PROTOBUF: "protobuf", JSON: "jsonschema"}
 
 # The ros2msg primitive types a decoded message carries as a number or a bool.
 _PRIMITIVES = frozenset(
@@ -235,7 +238,13 @@ class _ReadableTopic(NamedTuple):
         which a protobuf or JSON schema of the same name need not have.
         """
 
-        return self.schema_name if self.encoding == _CDR else ""
+        return self.schema_name if self.encoding == CDR else ""
+
+    @property
+    def is_image(self) -> bool:
+        """Whether each message of the topic is one image."""
+
+        return self.schema_name in IMAGE_TYPES[self.encoding]
 
 
 @adapter
@@ -355,8 +364,8 @@ class McapAdapter:
             with path.open("rb") as handle:
                 reader = make_reader(handle)
                 factories = {
-                    _CDR: DecoderFactory(),
-                    _PROTOBUF: ProtobufDecoderFactory(),
+                    CDR: DecoderFactory(),
+                    PROTOBUF: ProtobufDecoderFactory(),
                 }
                 summary = reader.get_summary()
                 if summary is None:
@@ -414,15 +423,16 @@ class McapAdapter:
                 # Each topic's string fields as its first message holds them,
                 # set to `None` once a later message differs or lacks the field.
                 strings_by_topic: dict[str, dict[str, str | None]] = {}
-                # Each image topic's encoding as its first message gives it.
-                encoding_by_topic: dict[str, str] = {}
+                # Whether each image topic's first message is a depth map.
+                depth_by_topic: dict[str, bool] = {}
                 # Each JointState topic's `name` array, or JointTrajectory topic's
                 # `joint_names`, as its first message holds it,
                 # set to `None` once a later message differs.
                 joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
                 # Each topic's arrays left out for their length, to the longest seen.
                 long_by_topic: dict[str, dict[str, int]] = defaultdict(dict)
-                # Each protobuf or JSON topic's timestamp field, from its first message.
+                # The timestamp field of each topic timed by a field of its own
+                # other than a ROS 2 header, from its first message.
                 stamp_field_by_topic: dict[str, str | None] = {}
                 # Each protobuf topic's field types.
                 dtypes_by_topic: dict[str, dict[str, str]] = {}
@@ -444,6 +454,7 @@ class McapAdapter:
                     how = readable[topic]
                     fields: MessageFields | None = None
                     row: dict[str, float] | None = None
+                    stamp_ns: int | None = None
                     # Only the reading of a message is guarded: an error reading
                     # the file itself must still refuse it through the handler below.
                     try:
@@ -457,19 +468,28 @@ class McapAdapter:
                             )
                             decoders[channel.id] = decoder
                         decoded = decoder(message.data)
+                        if how.is_image and topic not in depth_by_topic:
+                            depth_by_topic[topic] = is_depth(
+                                how.schema_name,
+                                json_image(message.data)
+                                if how.encoding == JSON
+                                else decoded,
+                            )
                         if topic not in elements_by_topic:
                             elements_by_topic[topic] = _topic_elements(how, decoded)
                         if (elements := elements_by_topic[topic]) is not None:
                             elements.add(decoded)
-                        if how.encoding == _PROTOBUF:
+                        if how.encoding == PROTOBUF:
                             fields = protobuf_fields(decoded)
                             if topic not in dtypes_by_topic:
                                 dtypes_by_topic[topic] = protobuf_dtypes(
                                     decoded.DESCRIPTOR
                                 )
-                        elif how.encoding == _JSON:
+                        elif how.encoding == JSON:
                             fields = decoded
-                        if fields is not None:
+                        elif how.schema_name in FOXGLOVE_ROS2_TYPES:
+                            stamp_ns = _foxglove_stamp_ns(decoded)
+                        if fields is not None and not how.is_image:
                             row = _fields_row(fields, long=long_by_topic[topic])
                     except Exception as exc:
                         failed[topic] = _decode_error(exc)
@@ -483,19 +503,22 @@ class McapAdapter:
                         header_ns_by_topic[topic].append(
                             stamp_ns if stamp_field == held_field else None
                         )
+                        # An image's other fields only describe its layout,
+                        # so they give no channel or label.
+                        if how.is_image:
+                            continue
                         rows_by_topic[topic].append(row)
                         strings_by_topic[topic] = _track_strings(
                             strings_by_topic.get(topic),
                             lambda held=fields.strings: held,
                         )
                         continue
-                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
                     schema_name = how.schema_name
-                    if (
-                        schema_name in (IMAGE, COMPRESSED_IMAGE)
-                        and topic not in encoding_by_topic
-                    ):
-                        encoding_by_topic[topic] = image_encoding(schema_name, decoded)
+                    if schema_name in FOXGLOVE_ROS2_TYPES:
+                        header_ns_by_topic[topic].append(stamp_ns)
+                        stamp_field_by_topic[topic] = "timestamp"
+                        continue
+                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
                     if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
                         # A custom schema may reuse the type without a names field.
                         joint_names = tuple(getattr(decoded, per_joint[0], ()))
@@ -528,7 +551,7 @@ class McapAdapter:
                         rows_by_topic,
                         trajectories_by_topic,
                         strings_by_topic,
-                        encoding_by_topic,
+                        depth_by_topic,
                         joint_names_by_topic,
                         long_by_topic,
                         stamp_field_by_topic,
@@ -551,7 +574,7 @@ class McapAdapter:
                 def topic_dtypes(how: _ReadableTopic, topic: str) -> dict[str, str]:
                     """Each column's field type, by the topic's schema."""
 
-                    if how.encoding == _CDR:
+                    if how.encoding == CDR:
                         return _field_dtypes(how.schema_name, how.schema_text)
                     return dict(dtypes_by_topic.get(topic) or {})
 
@@ -582,7 +605,7 @@ class McapAdapter:
                     element_long: dict[str, int] = {}
                     stamp_field = stamp_field_by_topic.get(topic) or "header.stamp"
 
-                    if how.ros2_type in _BLOB_KINDS:
+                    if how.is_image or how.ros2_type in _BLOB_KINDS:
                         stamps_ns = raw_stamps
                         rows = []
                     else:
@@ -781,12 +804,12 @@ class McapAdapter:
                             origin_ns,
                             dictionary,
                             path,
-                            ros2=how.encoding == _CDR,
+                            encoding=how.encoding,
                             stamp_field=stamp_field,
                             from_publish=from_publish,
                             dtypes=topic_dtypes(how, topic)
                             | merged_dtypes.get(topic, {}),
-                            image_encoding=encoding_by_topic.get(topic),
+                            depth=depth_by_topic.get(topic, False),
                             joint_names=joint_names,
                             clock_domain=_recorder_domain(
                                 path,
@@ -856,7 +879,7 @@ def _readable_channels(summary: Summary) -> dict[str, _ReadableTopic]:
         encoding = channel.message_encoding
         if schema is None or schema.encoding != _SCHEMA_ENCODINGS.get(encoding):
             continue
-        ros2 = encoding == _CDR
+        ros2 = encoding == CDR
         readable[channel.topic] = _ReadableTopic(
             encoding,
             _long_type_name(schema.name) if ros2 else schema.name,
@@ -947,6 +970,19 @@ def _header_stamp_ns(decoded: Any) -> int | None:
         return None
     nanoseconds = header.stamp.sec * _NS_PER_S + header.stamp.nanosec
     return nanoseconds or None
+
+
+def _foxglove_stamp_ns(decoded: Any) -> int | None:
+    """Read a decoded `foxglove_msgs` message's `timestamp`, in nanoseconds.
+
+    Returns
+    -------
+    int or None
+        `sec * 1e9 + nanosec`, or `None` when it is zero, which marks it unset.
+    """
+
+    stamp = decoded.timestamp
+    return stamp.sec * _NS_PER_S + stamp.nanosec or None
 
 
 def _named_joint_fields(schema_name: str, decoded: Any) -> frozenset[str]:
@@ -1230,7 +1266,7 @@ def _decoder_for(
         raise ValueError(f"the topic mixes {expected} and {encoding} channels")
     if schema is None or schema.encoding != _SCHEMA_ENCODINGS[expected]:
         raise ValueError(f"no decoder for {encoding}")
-    if encoding == _JSON:
+    if encoding == JSON:
         return json_fields
     decoder = factories[encoding].decoder_for(encoding, schema)
     if decoder is None:
@@ -1703,11 +1739,11 @@ def _topic_stream(
     dictionary: Dictionary,
     source_path: UPath,
     *,
-    ros2: bool = True,
+    encoding: str = CDR,
     stamp_field: str = "header.stamp",
     from_publish: bool = False,
     dtypes: dict[str, str] | None = None,
-    image_encoding: str | None = None,
+    depth: bool = False,
     joint_names: tuple[str, ...] | None = None,
     clock_domain: str | None = None,
     source_field: str | None = None,
@@ -1739,18 +1775,18 @@ def _topic_stream(
         The taxonomy to resolve `schema_name` and `topic` against.
     source_path : UPath
         The file this stream was read from.
-    ros2 : bool
-        Whether `schema_name` is a ROS 2 type.
-        The rules of a ROS 2 type don't apply to another encoding's type of that name.
+    encoding : str
+        The topic's message encoding, a key of `_SCHEMA_ENCODINGS`.
+        The rules of a ROS 2 type apply to CDR alone.
     stamp_field : str
         The message field a `from_header` stamp was read from.
     from_publish : bool
         Whether `stamps_ns` came from `publish_time` rather than `log_time`.
     dtypes : dict[str, str] or None
         Each column's field type, from `_field_dtypes`; `None` states none.
-    image_encoding : str or None
-        An image topic's encoding, from its first message.
-        A depth encoding types the stream as depth, whatever the topic is called.
+    depth : bool
+        Whether an image topic holds depth maps.
+        It types the stream as depth, whatever the topic is called.
     joint_names : tuple[str, ...] or None
         A JointState topic's `name` array or a JointTrajectory topic's `joint_names`,
         the same in every message;
@@ -1776,7 +1812,7 @@ def _topic_stream(
         its channels named `<field>.<joint>` and typed by field.
     """
 
-    ros2_type = schema_name if ros2 else ""
+    ros2_type = schema_name if encoding == CDR else ""
     timestamps = pl.Series(
         [(ns - origin_ns) / _NS_PER_S for ns in stamps_ns], dtype=pl.Float64
     )
@@ -1831,7 +1867,7 @@ def _topic_stream(
 
     taxonomy_type = _taxonomy_type(schema_name, topic, dictionary)
     blob_kind = _BLOB_KINDS.get(ros2_type)
-    if ros2_type in (IMAGE, COMPRESSED_IMAGE):
+    if schema_name in IMAGE_TYPES[encoding]:
         kind, channels = Kind.IMAGE, []
         payload = BagImagePayload(
             path=source_path,
@@ -1839,7 +1875,7 @@ def _topic_stream(
             schema_name=schema_name,
             frame_count=len(stamps_ns),
         )
-        if image_encoding is not None and is_depth(schema_name, image_encoding):
+        if depth:
             taxonomy_type = _DEPTH_TAXONOMY
     elif blob_kind is not None:
         kind, payload, channels = blob_kind, None, []
@@ -1910,10 +1946,13 @@ def _topic_elements(how: _ReadableTopic, decoded: Any) -> TopicElements | None:
     Returns
     -------
     TopicElements or None
-        `None` when the topic's schema holds no array of messages to read.
+        `None` for an image topic,
+        or when the topic's schema holds no array of messages to read.
     """
 
-    if how.encoding == _CDR:
+    if how.is_image:
+        return None
+    if how.encoding == CDR:
         if how.ros2_type in _BLOB_KINDS or how.ros2_type in (
             _JOINT_TRAJECTORY,
             _MULTI_DOF_TRAJECTORY,
@@ -1921,7 +1960,7 @@ def _topic_elements(how: _ReadableTopic, decoded: Any) -> TopicElements | None:
             return None
         root, types = _ros2_schema(how.schema_name, how.schema_text)
         leaves = _ros2_leaves
-    elif how.encoding == _PROTOBUF:
+    elif how.encoding == PROTOBUF:
         root, types = protobuf_schema(decoded.DESCRIPTOR)
         leaves = _protobuf_leaves
     else:
@@ -2008,7 +2047,7 @@ def _group_stream(
         origin_ns,
         dictionary,
         path,
-        ros2=how.encoding == _CDR,
+        encoding=how.encoding,
         stamp_field=stamp_field,
         from_publish=from_publish,
         dtypes=dtypes,

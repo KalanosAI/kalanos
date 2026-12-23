@@ -735,28 +735,29 @@ class _VisionAccumulator:
 
 
 @functools.cache
-def _depth_types() -> frozenset[str]:
-    """The taxonomy types the packaged dictionary marks as depth."""
+def _not_footage() -> dict[str, str]:
+    """Map each taxonomy type stored as images but not camera footage to what it is."""
 
     # Metrics are not handed the deployment's own dictionary,
     # so only the packaged one is read.
     dictionary = load_dictionary(None)
-    return frozenset(
-        taxonomy_type
+    named = {Modality.DEPTH: "a depth map", Modality.RADAR: "a radar image"}
+    return {
+        taxonomy_type: named[entry.modality]
         for taxonomy_type, entry in dictionary.entries.items()
-        if entry.modality == Modality.DEPTH
-    )
+        if entry.modality in named
+    }
 
 
 def is_camera_footage(kind: str, taxonomy_type: str) -> bool:
     """Whether a stream of this `Kind` value and taxonomy type is camera footage.
 
-    Depth maps are not.
+    Depth maps and radar images are not.
     """
 
     return (
         kind in (Kind.IMAGE.value, Kind.VIDEO.value)
-        and taxonomy_type not in _depth_types()
+        and taxonomy_type not in _not_footage()
     )
 
 
@@ -769,8 +770,8 @@ def _camera_payload(ctx: StreamContext) -> Payload | MetricResult:
         return not_applicable("metadata tier does not read frames")
     if ctx.payload is None:
         return not_applicable("the stream carries no frames")
-    if ctx.taxonomy_type in _depth_types():
-        return not_applicable("the stream is a depth map, not camera footage")
+    if (what := _not_footage().get(ctx.taxonomy_type)) is not None:
+        return not_applicable(f"the stream is {what}, not camera footage")
     # Frame positions are read as source rows, which a reordered stream breaks.
     if (
         not ctx.stream.source_order.preserved

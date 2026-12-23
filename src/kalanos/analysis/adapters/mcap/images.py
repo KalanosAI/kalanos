@@ -1,7 +1,9 @@
-"""Decodes ROS 2 image messages from an MCAP bag into frames for the vision metrics.
+"""Decodes image messages from an MCAP file into frames for the vision metrics.
 
-`sensor_msgs/msg/CompressedImage` decodes as JPEG or PNG, told apart by the image bytes.
-`sensor_msgs/msg/Image` decodes for `rgb8`, `bgr8` and `mono8`.
+ROS 2's `sensor_msgs` images are read in CDR,
+and Foxglove's images in CDR, protobuf and JSON.
+A compressed image decodes as JPEG or PNG, told apart by the image bytes.
+A raw image decodes for `rgb8`, `bgr8` and `mono8`.
 A frame in one of these encodings that fails to decode raises `FrameDecodeFailed`,
 so the vision checks can tell it from an encoding they cannot read.
 numpy and OpenCV are loaded when a frame is decoded,
@@ -13,8 +15,11 @@ so the module imports with `kalanos[mcap]` alone.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import base64
+import json
 from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 # External
@@ -36,6 +41,8 @@ if TYPE_CHECKING:
 # Dependencies added by the mcap adapter
 try:
     from mcap.reader import make_reader
+    from mcap.records import Schema
+    from mcap_protobuf.decoder import DecoderFactory as ProtobufDecoderFactory
     from mcap_ros2.decoder import DecoderFactory
 except ImportError as exc:
     raise MissingDependency("kalanos", "mcap") from exc
@@ -45,8 +52,30 @@ except ImportError as exc:
 # ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
+# The message encodings read, as MCAP names them.
+CDR = "cdr"
+PROTOBUF = "protobuf"
+JSON = "json"
+
 IMAGE = "sensor_msgs/msg/Image"
 COMPRESSED_IMAGE = "sensor_msgs/msg/CompressedImage"
+
+# Foxglove's image types: as ROS 2 names them in CDR,
+# and as Foxglove's own schemas do in protobuf and JSON.
+FOXGLOVE_ROS2_TYPES = frozenset(
+    {"foxglove_msgs/msg/RawImage", "foxglove_msgs/msg/CompressedImage"}
+)
+_FOXGLOVE_TYPES = frozenset({"foxglove.RawImage", "foxglove.CompressedImage"})
+
+# Each message encoding, to the image types read in it.
+IMAGE_TYPES: dict[str, frozenset[str]] = {
+    CDR: frozenset({IMAGE, COMPRESSED_IMAGE}) | FOXGLOVE_ROS2_TYPES,
+    PROTOBUF: _FOXGLOVE_TYPES,
+    JSON: _FOXGLOVE_TYPES,
+}
+_COMPRESSED_TYPES = frozenset(
+    {COMPRESSED_IMAGE, "foxglove_msgs/msg/CompressedImage", "foxglove.CompressedImage"}
+)
 
 # The raw encodings decoded, with their bytes per pixel.
 _RAW_CHANNELS = {"rgb8": 3, "bgr8": 3, "mono8": 1}
@@ -59,6 +88,11 @@ _COMPRESSED_DEPTH = "compressedDepth"
 # so a compressed image is identified by its leading bytes instead.
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+# A PNG's header chunk comes first, so its bit depth and colour type sit at fixed bytes.
+# A 16-bit grayscale PNG is read as depth, the usual way to store it in millimetres.
+_PNG_DEPTH_AND_COLOUR = slice(24, 26)
+_PNG_GRAY_16 = bytes([16, 0])
 
 # A frame whose `format` names one of these was meant to decode as JPEG or PNG.
 _DECLARED_DECODABLE = ("jpeg", "jpg", "png")
@@ -87,7 +121,7 @@ class BagImagePayload:
     topic : str
         The image topic.
     schema_name : str
-        `IMAGE` or `COMPRESSED_IMAGE`.
+        The topic's message type, one of `IMAGE_TYPES`.
     frame_count : int
         How many messages the topic holds, one frame each.
     """
@@ -239,7 +273,7 @@ class BagImagePayload:
     def _messages(
         self, keep: Callable[[int], bool], stop: int
     ) -> Iterator[tuple[int, Any]]:
-        """Yield the topic's kept messages, CDR-decoded, with their index.
+        """Yield the topic's kept messages, decoded, with their index.
 
         Parameters
         ----------
@@ -251,7 +285,7 @@ class BagImagePayload:
         Yields
         ------
         tuple[int, Any]
-            The message's index in the topic and its decoded ROS 2 message.
+            The message's index in the topic and the decoded message.
 
         Raises
         ------
@@ -262,7 +296,6 @@ class BagImagePayload:
         try:
             with self.path.open("rb") as handle:
                 reader = make_reader(handle)
-                factory = DecoderFactory()
                 decoders: dict[int, Callable[[bytes], Any]] = {}
                 # Index i must be the adapter's i-th timestamp of this topic:
                 # both read the topic in file order, with log_time_order=False.
@@ -275,7 +308,7 @@ class BagImagePayload:
                         continue
                     decoder = decoders.get(channel.id)
                     if decoder is None:
-                        decoder = factory.decoder_for(channel.message_encoding, schema)
+                        decoder = _image_decoder(channel.message_encoding, schema)
                         if decoder is None:
                             raise DecodeFailed(
                                 f"{self.topic}: no decoder for "
@@ -296,7 +329,7 @@ class BagImagePayload:
         index : int
             The message's index in the topic.
         decoded : Any
-            The CDR-decoded ROS 2 message.
+            The decoded message.
 
         Returns
         -------
@@ -327,45 +360,108 @@ class BagImagePayload:
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
-def image_encoding(schema_name: str, decoded: Any) -> str:
-    """Return how an image message says its pixels are encoded.
+def json_image(data: bytes) -> SimpleNamespace:
+    """Parse a JSON image message into the fields a decoded image message has.
+
+    A field that is missing or of another type gets the empty value of its own type,
+    as protobuf gives an unset field.
+    Image bytes that are not valid base64, line breaks aside, come back empty,
+    so a frame declared as JPEG or PNG reads as a broken frame.
 
     Parameters
     ----------
-    schema_name : str
-        `IMAGE` or `COMPRESSED_IMAGE`.
-    decoded : Any
-        The CDR-decoded ROS 2 message.
+    data : bytes
+        The message's bytes.
 
     Returns
     -------
-    str
-        `encoding` for a raw image, `format` for a compressed one.
+    types.SimpleNamespace
+        `format`, `encoding`, `height`, `width`, `step`, and `data` as bytes.
+
+    Raises
+    ------
+    ValueError
+        If the bytes are not valid JSON or hold something other than an object.
     """
 
-    return decoded.format if schema_name == COMPRESSED_IMAGE else decoded.encoding
+    message = json.loads(data)
+    if not isinstance(message, dict):
+        raise ValueError("message is not a JSON object")
+
+    def field(name: str, empty: Any) -> Any:
+        """Read a field, or `empty` when the message holds no value of its type."""
+
+        value = message.get(name)
+        # `bool` is an `int` in Python, so the exact type is compared.
+        return value if type(value) is type(empty) else empty
+
+    try:
+        # Some encoders wrap base64 over lines.
+        text = "".join(field("data", "").split())
+        pixels = base64.b64decode(text, validate=True)
+    except ValueError:
+        pixels = b""
+    return SimpleNamespace(
+        format=field("format", ""),
+        encoding=field("encoding", ""),
+        height=field("height", 0),
+        width=field("width", 0),
+        step=field("step", 0),
+        data=pixels,
+    )
 
 
-def is_depth(schema_name: str, encoding: str) -> bool:
-    """Tell whether an image topic's encoding marks it as a depth map.
+def _image_decoder(
+    encoding: str, schema: Schema | None
+) -> Callable[[bytes], Any] | None:
+    """Build the decoder of one channel's image messages.
+
+    Parameters
+    ----------
+    encoding : str
+        The channel's message encoding.
+    schema : Schema or None
+        The channel's schema.
+
+    Returns
+    -------
+    Callable[[bytes], Any] or None
+        Turns a message's bytes into a decoded message;
+        `None` when the encoding or its schema is not one this module reads.
+    """
+
+    if encoding == JSON:
+        return json_image
+    factory = ProtobufDecoderFactory() if encoding == PROTOBUF else DecoderFactory()
+    return factory.decoder_for(encoding, schema)
+
+
+def is_depth(schema_name: str, decoded: Any) -> bool:
+    """Tell whether an image message holds a depth map.
 
     Parameters
     ----------
     schema_name : str
-        `IMAGE` or `COMPRESSED_IMAGE`.
-    encoding : str
-        The topic's encoding, as `image_encoding` returns it.
+        The message type, one of `IMAGE_TYPES`.
+    decoded : Any
+        The decoded message.
 
     Returns
     -------
     bool
         `True` for a `16UC1` or `32FC1` raw image,
-        or a compressed image whose format names `compressedDepth`.
+        a compressed image whose format names `compressedDepth`,
+        or one whose bytes are a 16-bit grayscale PNG.
     """
 
-    if schema_name == COMPRESSED_IMAGE:
-        return _COMPRESSED_DEPTH in encoding
-    return encoding in _DEPTH_ENCODINGS
+    if schema_name not in _COMPRESSED_TYPES:
+        return decoded.encoding in _DEPTH_ENCODINGS
+    if _COMPRESSED_DEPTH in decoded.format:
+        return True
+    header = bytes(decoded.data[: _PNG_DEPTH_AND_COLOUR.stop])
+    return (
+        header.startswith(_PNG_MAGIC) and header[_PNG_DEPTH_AND_COLOUR] == _PNG_GRAY_16
+    )
 
 
 def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
@@ -374,9 +470,9 @@ def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
     Parameters
     ----------
     schema_name : str
-        `IMAGE` or `COMPRESSED_IMAGE`.
+        The message type, one of `IMAGE_TYPES`.
     decoded : Any
-        The CDR-decoded ROS 2 message.
+        The decoded message.
 
     Returns
     -------
@@ -402,7 +498,7 @@ def decode_rgb(schema_name: str, decoded: Any) -> "np.ndarray":
             "install them with pip install 'kalanos[video]'"
         )
 
-    if schema_name == COMPRESSED_IMAGE:
+    if schema_name in _COMPRESSED_TYPES:
         data = bytes(decoded.data)
         if data.startswith(_JPEG_MAGIC):
             kind = "JPEG"

@@ -1,5 +1,6 @@
 """Verifies the MCAP image decoder: JPEG and PNG told apart by their bytes,
 raw `rgb8`, `bgr8` and `mono8` rows read past their padding,
+Foxglove images read alike in CDR, protobuf and JSON,
 the same pixels back from every form, an unsupported encoding named,
 and a frame that fails in a supported encoding told apart from one.
 """
@@ -32,7 +33,7 @@ from kalanos.analysis.adapters.video import (
 )
 
 # Local
-from helpers import raw_image, shapes_scene, write_image_bag
+from helpers import raw_image, shapes_scene, write_foxglove_bag, write_image_bag
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -139,21 +140,52 @@ def test_compressed_frames_decode_whatever_the_format_says(
         assert numpy.abs(frame.astype(int) - source.astype(int)).mean() < 3
 
 
+def _raw_pixels(encoding: str) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Return `_RGB` laid out in a raw encoding, and the RGB it must decode to."""
+
+    if encoding == "mono8":
+        return _GRAY[..., None], numpy.repeat(_GRAY[..., None], 3, axis=2)
+    if encoding == "bgr8":
+        return _RGB[..., ::-1], _RGB
+    return _RGB, _RGB
+
+
 @pytest.mark.parametrize("encoding", ["rgb8", "bgr8", "mono8"])
 def test_raw_frames_decode_with_row_padding(tmp_path, encoding):
     """Verify a raw frame reads past each row's padding and comes back as exact RGB."""
 
-    if encoding == "mono8":
-        pixels, expected = _GRAY[..., None], numpy.repeat(_GRAY[..., None], 3, axis=2)
-    elif encoding == "bgr8":
-        pixels, expected = _RGB[..., ::-1], _RGB
-    else:
-        pixels, expected = _RGB, _RGB
+    pixels, expected = _raw_pixels(encoding)
 
     frame = _first_frame(tmp_path, IMAGE, raw_image(pixels, encoding, padding=4))
 
     assert frame.flags.c_contiguous
     assert numpy.array_equal(frame, expected)
+
+
+@pytest.mark.parametrize("encoding", ["rgb8", "bgr8", "mono8"])
+@pytest.mark.parametrize(
+    ("message_encoding", "schema_name"),
+    [
+        ("cdr", "foxglove_msgs/msg/RawImage"),
+        ("protobuf", "foxglove.RawImage"),
+        ("json", "foxglove.RawImage"),
+    ],
+)
+def test_foxglove_raw_frames_decode_to_exact_rgb(
+    tmp_path, message_encoding, schema_name, encoding
+):
+    """Verify a Foxglove raw frame comes back as exact RGB in each message encoding."""
+
+    pixels, expected = _raw_pixels(encoding)
+    path = tmp_path / "camera.mcap"
+    write_foxglove_bag(
+        path, message_encoding, [raw_image(pixels, encoding, padding=4)], topic=_TOPIC
+    )
+    payload = BagImagePayload(
+        path=UPath(path), topic=_TOPIC, schema_name=schema_name, frame_count=1
+    )
+
+    assert numpy.array_equal(payload.rgb_frame(0), expected)
 
 
 @pytest.mark.parametrize(
