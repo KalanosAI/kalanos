@@ -14,6 +14,7 @@ import json
 import logging
 import math
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 # External
 import cv2
@@ -37,6 +38,7 @@ from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters.mcap import adapter as mcap_adapter
+from kalanos.analysis.adapters.mcap import elements as mcap_elements
 from kalanos.analysis.adapters.mcap import images as mcap_images
 from kalanos.analysis.adapters.mcap.adapter import (
     McapAdapter,
@@ -256,6 +258,106 @@ _SYSTEM_ONLY_REASON = (
     "no topic yielded a stream apart from ROS 2 system topics, "
     "which are not graded: /events/write_split, /parameter_events, /rosout"
 )
+
+_POINT = [_SEPARATOR, "MSG: geometry_msgs/Point", "float64 x", "float64 y", "float64 z"]
+_QUATERNION = [
+    _SEPARATOR,
+    "MSG: geometry_msgs/Quaternion",
+    "float64 x",
+    "float64 y",
+    "float64 z",
+    "float64 w",
+]
+_POSE = [
+    _SEPARATOR,
+    "MSG: geometry_msgs/Pose",
+    "Point position",
+    "Quaternion orientation",
+    *_POINT,
+    *_QUATERNION,
+]
+_TF = "tf2_msgs/msg/TFMessage"
+_TF_MSGDEF = "\n".join(
+    [
+        "geometry_msgs/TransformStamped[] transforms",
+        _SEPARATOR,
+        "MSG: geometry_msgs/TransformStamped",
+        "std_msgs/Header header",
+        "string child_frame_id",
+        "Transform transform",
+        _SEPARATOR,
+        "MSG: geometry_msgs/Transform",
+        "Vector3 translation",
+        "Quaternion rotation",
+        _SEPARATOR,
+        "MSG: geometry_msgs/Vector3",
+        "float64 x",
+        "float64 y",
+        "float64 z",
+        *_QUATERNION,
+        *_HEADER,
+        *_TIME,
+    ]
+)
+# The seven channels each TF frame pair gives, after its `<parent>-><child>` name.
+_TRANSFORM_LEAVES = [
+    *(f"transform.translation.{axis}" for axis in "xyz"),
+    *(f"transform.rotation.{axis}" for axis in "xyzw"),
+]
+_DYNAMIC_JOINT_STATE_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "string[] joint_names",
+        "control_msgs/InterfaceValue[] interface_values",
+        _SEPARATOR,
+        "MSG: control_msgs/InterfaceValue",
+        "string[] interface_names",
+        "float64[] values",
+        *_HEADER,
+        *_TIME,
+    ]
+)
+# `mocap4r2_msgs/msg/RigidBodies`, its markers named by a string a recorder may leave
+# blank.
+_RIGID_BODIES_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "uint32 frame_number",
+        "RigidBody[] rigidbodies",
+        _SEPARATOR,
+        "MSG: mocap4r2_msgs/RigidBody",
+        "string rigid_body_name",
+        "Marker[] markers",
+        "geometry_msgs/Pose pose",
+        _SEPARATOR,
+        "MSG: mocap4r2_msgs/Marker",
+        "int8 id_type",
+        "int32 marker_index",
+        "string marker_name",
+        "geometry_msgs/Point translation",
+        *_POSE,
+        *_HEADER,
+        *_TIME,
+    ]
+)
+_MULTI_ARRAY_MSGDEF = "\n".join(
+    [
+        "std_msgs/MultiArrayLayout layout",
+        "float64[] data",
+        _SEPARATOR,
+        "MSG: std_msgs/MultiArrayLayout",
+        "MultiArrayDimension[] dim",
+        "uint32 data_offset",
+        _SEPARATOR,
+        "MSG: std_msgs/MultiArrayDimension",
+        "string label",
+        "uint32 size",
+        "uint32 stride",
+    ]
+)
+# Two publishers on `/tf` taking turns: a->b alone in 4 messages,
+# c->d with e->f in the 3 between them.
+_TWO_PUBLISHERS = [[("a", "b")], [("c", "d"), ("e", "f")]] * 3 + [[("a", "b")]]
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -827,6 +929,131 @@ def _tracking(report: Report, topic: str) -> dict:
         and d.episode_id is not None
         and d.subject["feature"] == topic
     }
+
+
+def _transform(parent: str, child: str, stamp_ns: int, x: float = 0.0) -> dict:
+    """Build one `geometry_msgs/TransformStamped` from `parent` to `child`."""
+
+    return {
+        "header": {"stamp": _stamp(stamp_ns), "frame_id": parent},
+        "child_frame_id": child,
+        "transform": {
+            "translation": {"x": x, "y": 0.0, "z": 0.0},
+            "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+        },
+    }
+
+
+def _tf_messages(
+    pairs: list[list[tuple[str, str]]], offset_ns: int = 5_000_000
+) -> list[tuple[int, int, dict]]:
+    """TFMessages holding the given frame pairs, stamped `offset_ns` before logging.
+
+    Parameters
+    ----------
+    pairs : list of list of (str, str)
+        Each message's transforms, as parent and child frames.
+    offset_ns : int
+        `log_time - header.stamp` of every transform.
+
+    Returns
+    -------
+    list of (int, int, dict)
+        Each message's log time, publish time and message, 10 ms apart.
+    """
+
+    out = []
+    for i, message_pairs in enumerate(pairs):
+        log_time = 2_000_000_000 + i * 10_000_000
+        transforms = [
+            _transform(parent, child, log_time - offset_ns, x=float(i))
+            for parent, child in message_pairs
+        ]
+        out.append((log_time, log_time, {"transforms": transforms}))
+    return out
+
+
+def _with_joint_states(topics: list[tuple]) -> list[tuple]:
+    """Add a `/joint_states` topic, so a file is read when its others give nothing."""
+
+    return [
+        *topics,
+        (
+            "/joint_states",
+            *_JOINT_STATES[1:3],
+            _joint_state_messages(3, 10_000_000, lambda t: (t, t)),
+        ),
+    ]
+
+
+def _tf_bag(tmp_path, pairs: list[list[tuple[str, str]]], name: str = "tf"):
+    """Write a bag with one `/tf` topic of the given frame pairs; return its path."""
+
+    path = tmp_path / f"{name}.mcap"
+    _write_timed_bag(path, [("/tf", _TF, _TF_MSGDEF, _tf_messages(pairs))])
+    return path
+
+
+def _streams_of(path, caplog) -> tuple[dict[str, Stream], list[str]]:
+    """Read a bag's streams by `source_field`, and the warnings logged on the way."""
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    return {s.source_field: s for s in episode.streams}, warnings
+
+
+def _frame_transforms_schema() -> tuple[bytes, type]:
+    """Build a protobuf `test.FrameTransforms`, shaped as Foxglove's.
+
+    Returns
+    -------
+    tuple[bytes, type]
+        The serialized descriptors MCAP stores as the schema, and the message class.
+    """
+
+    file = descriptor_pb2.FileDescriptorProto(
+        name="frames.proto",
+        package="test",
+        syntax="proto3",
+        dependency=["google/protobuf/timestamp.proto"],
+    )
+    vector = file.message_type.add(name="Vector3")
+    for number, axis in enumerate("xyz", start=1):
+        vector.field.add(name=axis, number=number, type=_FIELD.TYPE_DOUBLE, label=1)
+    transform = file.message_type.add(name="FrameTransform")
+    for number, (name, field_type, type_name) in enumerate(
+        [
+            ("timestamp", _FIELD.TYPE_MESSAGE, ".google.protobuf.Timestamp"),
+            ("parent_frame_id", _FIELD.TYPE_STRING, None),
+            ("child_frame_id", _FIELD.TYPE_STRING, None),
+            ("translation", _FIELD.TYPE_MESSAGE, ".test.Vector3"),
+        ],
+        start=1,
+    ):
+        transform.field.add(
+            name=name, number=number, type=field_type, type_name=type_name, label=1
+        )
+    transforms = file.message_type.add(name="FrameTransforms")
+    transforms.field.add(
+        name="transforms",
+        number=1,
+        type=_FIELD.TYPE_MESSAGE,
+        type_name=".test.FrameTransform",
+        label=3,
+    )
+
+    files = descriptor_pb2.FileDescriptorSet()
+    timestamp_pb2.DESCRIPTOR.CopyToProto(files.file.add())
+    files.file.append(file)
+    pool = DescriptorPool()
+    for each in files.file:
+        pool.Add(each)
+    message_class = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test.FrameTransforms")
+    )
+    return files.SerializeToString(), message_class
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -3406,3 +3633,913 @@ def test_an_idle_channel_does_not_decide_how_its_topic_is_read(tmp_path):
     stream, _ = _read_one(path)
 
     assert "velocity.x" in {c.name for c in stream.channels}
+
+
+def test_each_tf_publisher_becomes_one_stream(tmp_path, caplog):
+    """Verify the frame pairs one publisher sends together become one stream."""
+
+    streams, warnings = _streams_of(_tf_bag(tmp_path, _TWO_PUBLISHERS), caplog)
+
+    assert sorted(streams) == ["/tf:transforms.a->b", "/tf:transforms.c->d"]
+    assert len(streams["/tf:transforms.a->b"].timestamps) == 4
+    stream = streams["/tf:transforms.c->d"]
+    assert len(stream.timestamps) == 3
+    assert [c.name for c in stream.channels] == [
+        f"transforms.{pair}.{leaf}"
+        for pair in ("c->d", "e->f")
+        for leaf in _TRANSFORM_LEAVES
+    ]
+    assert {c.source_dtype for c in stream.channels} == {"float64"}
+    assert not any("flattened to nothing" in w for w in warnings)
+    # Timed by the transforms' own stamps, with no claim of capture time.
+    assert stream.native_timestamps is not None
+    assert stream.native_timestamps.to_list() == [
+        2_000_000_000 + i * 10_000_000 - 5_000_000 for i in (1, 3, 5)
+    ]
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "transforms[].header.stamp"
+    assert stream.clock_info.origin is ClockOrigin.UNKNOWN
+    assert stream.clock_info.origin_evidence is OriginEvidence.NONE
+
+
+@pytest.mark.parametrize(
+    "stamps",
+    [
+        [(1_000_000_000 + i, 1_500_000_000 + i) for i in range(3)],
+        [(0, 0), (1_000_000_001, 1_000_000_001), (1_000_000_002, 1_000_000_002)],
+    ],
+    ids=["differing", "zero"],
+)
+def test_tf_elements_with_differing_or_zero_stamps_fall_back_to_log_time(
+    tmp_path, caplog, stamps
+):
+    """Verify a stream whose elements disagree on their stamp is timed by log_time."""
+
+    messages = []
+    for i, (first, second) in enumerate(stamps):
+        log_time = 2_000_000_000 + i * 10_000_000
+        transforms = [_transform("a", "b", first), _transform("c", "d", second)]
+        messages.append((log_time, log_time, {"transforms": transforms}))
+    path = tmp_path / "tf.mcap"
+    _write_timed_bag(path, [("/tf", _TF, _TF_MSGDEF, messages)])
+
+    streams, _ = _streams_of(path, caplog)
+
+    clock_info = streams["/tf"].clock_info
+    assert clock_info is not None
+    assert clock_info.source_field == "log_time"
+
+
+def test_a_pair_in_every_message_joins_the_topic_stream(tmp_path, caplog):
+    """Verify one publisher's pairs in every message are the topic's own stream."""
+
+    streams, _ = _streams_of(_tf_bag(tmp_path, [[("a", "b")]] * 6), caplog)
+
+    assert sorted(streams) == ["/tf"]
+    assert len(streams["/tf"].timestamps) == 6
+    assert [c.name for c in streams["/tf"].channels] == [
+        f"transforms.a->b.{leaf}" for leaf in _TRANSFORM_LEAVES
+    ]
+    clock_info = streams["/tf"].clock_info
+    assert clock_info is not None
+    assert clock_info.source_field == "transforms[].header.stamp"
+
+
+def test_a_frequent_subset_is_a_publisher_of_its_own(tmp_path, caplog):
+    """Verify a shape missing a pair is no damage when it is not rare.
+
+    `a->b` alone is 1 message against 5 of `a->b` with `c->d`, 20%:
+    over the 5% that marks a damaged message, so it is a group of its own,
+    too short to give a stream.
+    """
+
+    pairs = [[("a", "b"), ("c", "d")]] * 5 + [[("a", "b")]]
+    streams, warnings = _streams_of(_tf_bag(tmp_path, pairs), caplog)
+
+    assert sorted(streams) == ["/tf:transforms.a->b"]
+    assert len(streams["/tf:transforms.a->b"].timestamps) == 5
+    assert len(streams["/tf:transforms.a->b"].channels) == 14
+    assert any("1 element group(s) with fewer than 2 samples" in w for w in warnings)
+    assert not any("missing an element" in w for w in warnings)
+
+
+def test_a_dropped_pair_keeps_its_publisher_in_one_stream(tmp_path, caplog):
+    """Verify a message missing one of its publisher's pairs is left out, counted."""
+
+    full = [("w", "a"), ("a", "b"), ("b", "c")]
+    pairs = [full] * 50 + [full[:2]] + [full] * 49
+    path = _tf_bag(tmp_path, pairs)
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/tf:transforms.a->b"]
+    stream = streams["/tf:transforms.a->b"]
+    assert len(stream.timestamps) == 99
+    assert len(stream.channels) == 21
+    assert (
+        f"{UPath(path)}: topic '/tf' left out 1 message(s) missing an element their "
+        "publisher sends in others"
+    ) in warnings
+
+
+def test_group_names_do_not_depend_on_message_order(tmp_path, caplog):
+    """Verify a group is named after its smallest pair, whichever comes first."""
+
+    forward = [[("c", "d"), ("a", "b")]] * 3 + [[("x", "y")]] * 3
+    backward = [[("x", "y")]] * 3 + [[("a", "b"), ("c", "d")]] * 3
+
+    first, _ = _streams_of(_tf_bag(tmp_path, forward, "forward"), caplog)
+    second, _ = _streams_of(_tf_bag(tmp_path, backward, "backward"), caplog)
+
+    assert (
+        sorted(first)
+        == sorted(second)
+        == [
+            "/tf:transforms.a->b",
+            "/tf:transforms.x->y",
+        ]
+    )
+
+
+def test_elements_named_by_a_parallel_array_become_channels(tmp_path, caplog):
+    """Verify a DynamicJointState names each value by its joint and interface."""
+
+    messages = []
+    for i in range(3):
+        log_time = 2_000_000_000 + i * 10_000_000
+        message = {
+            "header": {"stamp": _stamp(log_time), "frame_id": ""},
+            "joint_names": ["j1", "j2"],
+            # The writer reads a field by attribute before key, so a dict's
+            # `values` method would stand in for the `values` field.
+            "interface_values": [
+                SimpleNamespace(
+                    interface_names=["position", "velocity"], values=[0.1, 0.2]
+                ),
+                SimpleNamespace(
+                    interface_names=["position", "velocity"], values=[0.3, 0.4]
+                ),
+            ],
+        }
+        messages.append((log_time, log_time, message))
+    path = tmp_path / "dynamic.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/dynamic_joint_states",
+                "control_msgs/msg/DynamicJointState",
+                _DYNAMIC_JOINT_STATE_MSGDEF,
+                messages,
+            )
+        ],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    stream = streams["/dynamic_joint_states"]
+    assert [c.name for c in stream.channels] == [
+        "interface_values.j1.position",
+        "interface_values.j1.velocity",
+        "interface_values.j2.position",
+        "interface_values.j2.velocity",
+    ]
+    assert {c.source_dtype for c in stream.channels} == {"float64"}
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "header.stamp"
+
+
+def test_numeric_arrays_sharing_one_name_list_keep_index_names(tmp_path, caplog):
+    """Verify two arrays named by one string list don't overwrite each other."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Robot[] robots",
+            _SEPARATOR,
+            "MSG: test_msgs/Robot",
+            "string name",
+            "string[] joint_names",
+            "float64[] positions",
+            "float64[] velocities",
+        ]
+    )
+    robot = {
+        "name": "r1",
+        "joint_names": ["j1", "j2"],
+        "positions": [1.0, 2.0],
+        "velocities": [10.0, 20.0],
+    }
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "robots.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/robots",
+                "test_msgs/msg/Robots",
+                msgdef,
+                [(t, t, {"robots": [robot]}) for t in times],
+            )
+        ],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    assert [c.name for c in streams["/robots"].channels] == [
+        "robots.r1.positions_0",
+        "robots.r1.positions_1",
+        "robots.r1.velocities_0",
+        "robots.r1.velocities_1",
+    ]
+
+
+def test_elements_named_by_their_own_name_field_become_channels(tmp_path, caplog):
+    """Verify a rigid body is named by its name field, and blank markers left out."""
+
+    messages = []
+    for i in range(3):
+        log_time = 2_000_000_000 + i * 10_000_000
+        body = {
+            "rigid_body_name": "91",
+            "markers": [
+                {
+                    "id_type": 0,
+                    "marker_index": index,
+                    "marker_name": "",
+                    "translation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                }
+                for index in range(2)
+            ],
+            "pose": {
+                "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        }
+        message = {
+            "header": {"stamp": _stamp(log_time), "frame_id": "world"},
+            "frame_number": i,
+            "rigidbodies": [body],
+        }
+        messages.append((log_time, log_time, message))
+    path = tmp_path / "mocap.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/mocap/rigid_bodies",
+                "mocap4r2_msgs/msg/RigidBodies",
+                _RIGID_BODIES_MSGDEF,
+                messages,
+            )
+        ],
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    channels = {c.name: c for c in streams["/mocap/rigid_bodies"].channels}
+    assert list(channels) == [
+        "frame_number",
+        *(f"rigidbodies.91.pose.position.{axis}" for axis in "xyz"),
+        *(f"rigidbodies.91.pose.orientation.{axis}" for axis in "xyzw"),
+    ]
+    assert channels["rigidbodies.91.pose.position.x"].source_dtype == "float64"
+    assert (
+        f"{UPath(path)}: topic '/mocap/rigid_bodies' field 'rigidbodies[].markers[]' "
+        "repeats an element name or leaves one blank, leaving it out"
+    ) in warnings
+
+
+def test_an_id_or_label_field_does_not_name_elements(tmp_path, caplog):
+    """Verify a MultiArray's labelled dimensions give no channels; its data does."""
+
+    message = {
+        "layout": {
+            "dim": [{"label": "joints", "size": 2, "stride": 2}],
+            "data_offset": 0,
+        },
+        "data": [0.5, 0.25],
+    }
+    path = tmp_path / "multi.mcap"
+    _write_messages(
+        path,
+        "/cmd",
+        "std_msgs/msg/Float64MultiArray",
+        _MULTI_ARRAY_MSGDEF,
+        [message] * 3,
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert [c.name for c in streams["/cmd"].channels] == [
+        "layout.data_offset",
+        "data_0",
+        "data_1",
+    ]
+    assert (
+        f"{UPath(path)}: topic '/cmd' field 'layout.dim[]' is an array of messages "
+        "without names, leaving it out"
+    ) in warnings
+
+
+def test_transient_element_names_leave_the_field_out(tmp_path, caplog):
+    """Verify detections renamed as they come and go give no channels."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Detection[] detections",
+            _SEPARATOR,
+            "MSG: test_msgs/Detection",
+            "string object_name",
+            "float64 score",
+        ]
+    )
+    times = [2_000_000_000 + i * 10_000_000 for i in range(200)]
+    messages = [
+        (
+            t,
+            t,
+            {
+                "detections": [
+                    {"object_name": f"obj{i // 3 + k}", "score": 0.5} for k in range(2)
+                ]
+            },
+        )
+        for i, t in enumerate(times)
+    ]
+    path = tmp_path / "detections.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [("/detections", "test_msgs/msg/Detections", msgdef, messages)]
+        ),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert (
+        f"{UPath(path)}: topic '/detections' field 'detections[]' has 68 element "
+        "names, present in a median 3% of its messages; leaving it out as transient"
+    ) in warnings
+
+
+def test_a_short_tf_clip_keeps_its_pairs(tmp_path, caplog):
+    """Verify pairs that first appear late in a short clip are not called transient.
+
+    Three of five publishers start after the first 6 of 30 messages,
+    so their pairs span about 70% of the clip, the median for the topic.
+    """
+
+    publishers = [[(f"p{k}", f"c{k}{j}") for j in range(k + 1)] for k in range(5)]
+    pairs = [publishers[i % 2] for i in range(6)]
+    pairs += [publishers[i % 5] for i in range(24)]
+
+    streams, warnings = _streams_of(_tf_bag(tmp_path, pairs), caplog)
+
+    assert sorted(streams) == [f"/tf:transforms.p{k}->c{k}0" for k in range(5)]
+    assert not any("transient" in w for w in warnings)
+
+
+def test_too_many_groups_leave_the_element_fields_out(tmp_path, caplog):
+    """Verify a topic of 17 publishers, over the cap of 16, gives no element stream."""
+
+    pairs = [[(f"p{i % 17}", "c")] for i in range(34)]
+    path = tmp_path / "tf.mcap"
+    _write_timed_bag(
+        path, _with_joint_states([("/tf", _TF, _TF_MSGDEF, _tf_messages(pairs))])
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert (
+        f"{UPath(path)}: topic '/tf' has 17 element groups, over the limit of 16, "
+        "leaving its element fields out"
+    ) in warnings
+
+
+def test_an_empty_array_first_does_not_change_the_rule(tmp_path, caplog):
+    """Verify a first message with no transforms changes neither naming nor groups."""
+
+    plain, _ = _streams_of(_tf_bag(tmp_path, _TWO_PUBLISHERS, "plain"), caplog)
+    empty_first, _ = _streams_of(
+        _tf_bag(tmp_path, [[]] + _TWO_PUBLISHERS, "empty"), caplog
+    )
+
+    assert sorted(empty_first) == sorted(plain)
+    assert [len(s.timestamps) for s in empty_first.values()] == [
+        len(s.timestamps) for s in plain.values()
+    ]
+
+
+def test_colliding_element_names_leave_the_field_out(tmp_path, caplog):
+    """Verify elements whose names and fields spell one channel give none."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Item[] entries",
+            _SEPARATOR,
+            "MSG: test_msgs/Item",
+            "string name",
+            "Inner b",
+            "float64 c",
+            _SEPARATOR,
+            "MSG: test_msgs/Inner",
+            "float64 c",
+        ]
+    )
+    # Entry `a` gives `entries.a.b.c`, and so does entry `a.b`.
+    items = [{"name": "a", "b": {"c": 1.0}, "c": 2.0}]
+    items.append({"name": "a.b", "b": {"c": 3.0}, "c": 4.0})
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "items.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [
+                (
+                    "/items",
+                    "test_msgs/msg/Items",
+                    msgdef,
+                    [(t, t, {"entries": items}) for t in times],
+                )
+            ]
+        ),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert (
+        f"{UPath(path)}: topic '/items' field 'entries[]' gives two elements the same "
+        "channel name 'entries.a.b.c', leaving it out"
+    ) in warnings
+
+
+def test_a_topic_that_yields_nothing_warns(tmp_path, caplog):
+    """Verify named elements holding no number leave a warning."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Sensor[] sensors",
+            _SEPARATOR,
+            "MSG: test_msgs/Sensor",
+            "string sensor_name",
+            "string state",
+        ]
+    )
+    sensors = [{"sensor_name": f"s{k}", "state": "ok"} for k in range(2)]
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "states.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [
+                (
+                    "/states",
+                    "test_msgs/msg/States",
+                    msgdef,
+                    [(t, t, {"sensors": sensors}) for t in times],
+                )
+            ]
+        ),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert "/states" not in streams
+    assert (
+        f"{UPath(path)}: topic '/states' flattened to nothing, skipping"
+    ) in warnings
+
+
+def test_uint8_arrays_are_read_as_numbers(tmp_path, caplog):
+    """Verify a `uint8[9]` array, which decodes as bytes, gives a channel per value.
+
+    The pressure sensors of a ROBOTIS hand send their readings this way,
+    named by a `string[9]` beside them.
+    """
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Sensor[] sensors",
+            _SEPARATOR,
+            "MSG: test_msgs/Sensor",
+            "string sensor_name",
+            "string[3] pressure_names",
+            "uint8[3] pressure_values",
+        ]
+    )
+    sensors = [
+        {
+            "sensor_name": f"s{k}",
+            "pressure_names": ["p1", "p2", "p3"],
+            "pressure_values": bytes([10 * k, 10 * k + 1, 255]),
+        }
+        for k in range(2)
+    ]
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "pressures.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/pressures",
+                "test_msgs/msg/Pressures",
+                msgdef,
+                [(t, t, {"sensors": sensors}) for t in times],
+            )
+        ],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    stream = streams["/pressures"]
+    assert [c.name for c in stream.channels] == [
+        f"sensors.s{k}.p{j}" for k in range(2) for j in (1, 2, 3)
+    ]
+    assert {c.source_dtype for c in stream.channels} == {"uint8"}
+    assert isinstance(stream.payload, FramePayload)
+    assert stream.payload.frame.row(0) == (0.0, 1.0, 255.0, 10.0, 11.0, 255.0)
+
+
+@pytest.mark.parametrize(
+    ("msgdef", "message", "expected"),
+    [
+        ("int32 count\ngeometry_msgs/Pose[] poses", {"count": 2}, ["count"]),
+        ("geometry_msgs/Pose[] poses", {}, None),
+    ],
+    ids=["beside-a-number", "alone"],
+)
+def test_an_unnamed_message_array_is_left_out_with_a_warning(
+    tmp_path, caplog, msgdef, message, expected
+):
+    """Verify an array of messages without names is left out, and the rest kept."""
+
+    pose = {
+        "position": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+    }
+    full = {**message, "poses": [pose, pose]}
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    messages = [(t, t, full) for t in times]
+    path = tmp_path / "poses.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [("/poses", "test_msgs/msg/Poses", "\n".join([msgdef, *_POSE]), messages)]
+        ),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert (
+        f"{UPath(path)}: topic '/poses' field 'poses[]' is an array of messages "
+        "without names, leaving it out"
+    ) in warnings
+    if expected is None:
+        assert "/poses" not in streams
+        assert any("'/poses' flattened to nothing" in w for w in warnings)
+    else:
+        assert [c.name for c in streams["/poses"].channels] == expected
+
+
+@pytest.mark.parametrize("children", [("b", "b"), ("b", "")], ids=["repeated", "blank"])
+def test_repeated_or_blank_element_names_leave_the_array_out(
+    tmp_path, caplog, children
+):
+    """Verify one message with unusable names drops the array for the whole topic."""
+
+    pairs = [[("a", "b"), ("a", "c")]] * 3 + [[("a", child) for child in children]]
+    path = tmp_path / "tf.mcap"
+    _write_timed_bag(
+        path, _with_joint_states([("/tf", _TF, _TF_MSGDEF, _tf_messages(pairs))])
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert any("field 'transforms[]' repeats an element name" in w for w in warnings)
+
+
+def test_unnamed_arrays_are_not_walked(tmp_path, caplog, monkeypatch):
+    """Verify an unnamed array of 2,000 points costs no element reading."""
+
+    read = []
+    named = []
+
+    def counting(item, long):
+        read.append(item)
+        return {}, None
+
+    names = mcap_elements.TopicElements._names
+
+    def counting_names(self, rule, node, items):
+        named.append(rule.template)
+        return names(self, rule, node, items)
+
+    monkeypatch.setattr(mcap_adapter, "_ros2_leaves", counting)
+    monkeypatch.setattr(mcap_elements.TopicElements, "_names", counting_names)
+    msgdef = "\n".join(["uint32 count", "geometry_msgs/Point[] points", *_POINT])
+    point = {"x": 1.0, "y": 2.0, "z": 3.0}
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "cloud.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/cloud",
+                "test_msgs/msg/Cloud",
+                msgdef,
+                [(t, t, {"count": 2000, "points": [point] * 2000}) for t in times],
+            )
+        ],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    assert [c.name for c in streams["/cloud"].channels] == ["count"]
+    assert read == []
+    assert named == []
+
+
+def test_protobuf_frame_transforms_are_named_by_their_frames(tmp_path, caplog):
+    """Verify a protobuf transform names itself from its parent and child frames."""
+
+    schema, message_class = _frame_transforms_schema()
+    data = [
+        message_class(
+            transforms=[
+                {
+                    "timestamp": {"seconds": 3, "nanos": i * 1000},
+                    "parent_frame_id": "world",
+                    "child_frame_id": child,
+                    "translation": {"x": float(i), "y": 0.0, "z": 0.0},
+                }
+                for child in ("a", "b")
+            ]
+        ).SerializeToString()
+        for i in range(3)
+    ]
+    path = tmp_path / "frames.mcap"
+    _write_encoded(
+        path,
+        [("/frames", "protobuf", "test.FrameTransforms", "protobuf", schema, data)],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    stream = streams["/frames"]
+    assert [c.name for c in stream.channels] == [
+        f"transforms.world->{child}.translation.{axis}"
+        for child in ("a", "b")
+        for axis in "xyz"
+    ]
+    assert {c.source_dtype for c in stream.channels} == {"float64"}
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "transforms[].timestamp"
+    assert stream.native_timestamps is not None
+    assert stream.native_timestamps.to_list() == [
+        3_000_000_000 + i * 1000 for i in range(3)
+    ]
+
+
+def test_publishers_sharing_a_first_element_leave_the_field_out(tmp_path, caplog):
+    """Verify two groups that would share a stream name give no element stream.
+
+    `a->b` with `c->d` and `a->b` alone, 3 messages against 5, are both publishers,
+    and both would be named after `a->b`.
+    """
+
+    pairs = [[("a", "b"), ("c", "d")], [("a", "b")]] * 3 + [
+        [("a", "b"), ("c", "d")]
+    ] * 2
+    path = tmp_path / "tf.mcap"
+    _write_timed_bag(
+        path, _with_joint_states([("/tf", _TF, _TF_MSGDEF, _tf_messages(pairs))])
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert (
+        f"{UPath(path)}: topic '/tf' has element groups that share their first "
+        "element 'transforms.a->b', leaving its element fields out"
+    ) in warnings
+
+
+def test_static_pairs_sent_once_are_not_called_transient(tmp_path, caplog):
+    """Verify one-shot publishers on `/tf_static` are skipped as one-sample groups."""
+
+    pairs = [[("a", "b")], [("c", "d"), ("c", "e")], [("f", "g")]]
+    path = tmp_path / "tf_static.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states([("/tf_static", _TF, _TF_MSGDEF, _tf_messages(pairs))]),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert sorted(streams) == ["/joint_states"]
+    assert not any("transient" in w for w in warnings)
+    assert (
+        f"{UPath(path)}: topic '/tf_static' has 3 element group(s) with fewer than "
+        "2 samples, skipping them"
+    ) in warnings
+
+
+def test_a_long_array_in_an_element_is_left_out_and_listed(tmp_path, caplog):
+    """Verify an element's 300-value array is listed, and its other numbers kept."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Sensor[] sensors",
+            _SEPARATOR,
+            "MSG: test_msgs/Sensor",
+            "string sensor_name",
+            "float64 temperature",
+            "float64[] readings",
+        ]
+    )
+    sensors = [
+        {"sensor_name": "s1", "temperature": 20.0, "readings": [0.5] * 300},
+        {"sensor_name": "s2", "temperature": 21.0, "readings": [0.5] * 300},
+    ]
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "sensors.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/sensors",
+                "test_msgs/msg/Sensors",
+                msgdef,
+                [(t, t, {"sensors": sensors}) for t in times],
+            )
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    [stream] = episode.streams
+    assert [c.name for c in stream.channels] == [
+        "sensors.s1.temperature",
+        "sensors.s2.temperature",
+    ]
+    assert episode.long_arrays == [
+        LongArray(feature="/sensors", field="sensors[].readings", length=300, limit=256)
+    ]
+
+
+def test_contract_on_a_tf_bag(tmp_path):
+    """Verify the adapter holds every property `check_adapter` requires on a TF bag."""
+
+    check_adapter(McapAdapter(), _tf_bag(tmp_path, _TWO_PUBLISHERS), [CSV_FIXTURE])
+
+
+def test_unnamed_uint8_arrays_are_left_out(tmp_path, caplog):
+    """Verify a `uint8[]` with no names beside it, such as an id, gives no channel."""
+
+    msgdef = "uint8[16] uuid\nfloat64 x"
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "ids.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/goal",
+                "test_msgs/msg/Goal",
+                msgdef,
+                [(t, t, {"uuid": bytes(range(16)), "x": 1.0}) for t in times],
+            )
+        ],
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert [c.name for c in streams["/goal"].channels] == ["x"]
+    assert not any("over" in w and "values" in w for w in warnings)
+
+
+def test_inner_names_never_overwrite_another_column(tmp_path, caplog):
+    """Verify a value name that is also another field keeps the array's index names."""
+
+    msgdef = "\n".join(
+        [
+            "test_msgs/Sensor[] sensors",
+            _SEPARATOR,
+            "MSG: test_msgs/Sensor",
+            "string sensor_name",
+            "float64 temperature",
+            "string[2] value_names",
+            "float64[2] values",
+        ]
+    )
+    sensors = [
+        SimpleNamespace(
+            sensor_name="s0",
+            temperature=20.0,
+            value_names=["temperature", "p"],
+            values=[1.0, 2.0],
+        )
+    ]
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "sensors.mcap"
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/sensors",
+                "test_msgs/msg/Sensors",
+                msgdef,
+                [(t, t, {"sensors": sensors}) for t in times],
+            )
+        ],
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    stream = streams["/sensors"]
+    assert [c.name for c in stream.channels] == [
+        "sensors.s0.temperature",
+        "sensors.s0.values_0",
+        "sensors.s0.values_1",
+    ]
+    assert isinstance(stream.payload, FramePayload)
+    assert stream.payload.frame.row(0) == (20.0, 1.0, 2.0)
+
+
+def test_multi_dof_trajectory_points_are_not_named_by_joints(tmp_path, caplog):
+    """Verify a MultiDOFJointTrajectory's points stay unnamed, as samples in time."""
+
+    msgdef = "\n".join(
+        [
+            "string[] joint_names",
+            "test_msgs/Point[] points",
+            _SEPARATOR,
+            "MSG: test_msgs/Point",
+            "float64 x",
+        ]
+    )
+    times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
+    path = tmp_path / "multi_dof.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [
+                (
+                    "/setpoint",
+                    "trajectory_msgs/msg/MultiDOFJointTrajectory",
+                    msgdef,
+                    [
+                        (t, t, {"joint_names": ["base"], "points": [{"x": 1.0}]})
+                        for t in times
+                    ],
+                )
+            ]
+        ),
+    )
+
+    streams, _ = _streams_of(path, caplog)
+
+    assert not any(name.startswith("/setpoint") for name in streams)
+
+
+def test_a_name_list_of_another_length_is_reported(tmp_path, caplog):
+    """Verify names that don't match their array's length give their own warning."""
+
+    messages = []
+    for i in range(3):
+        log_time = 2_000_000_000 + i * 10_000_000
+        message = {
+            "header": {"stamp": _stamp(log_time), "frame_id": ""},
+            "joint_names": ["j1", "j2", "j3"],
+            "interface_values": [
+                SimpleNamespace(interface_names=["position"], values=[0.1]),
+                SimpleNamespace(interface_names=["position"], values=[0.3]),
+            ],
+        }
+        messages.append((log_time, log_time, message))
+    path = tmp_path / "dynamic.mcap"
+    _write_timed_bag(
+        path,
+        _with_joint_states(
+            [
+                (
+                    "/dynamic_joint_states",
+                    "control_msgs/msg/DynamicJointState",
+                    _DYNAMIC_JOINT_STATE_MSGDEF,
+                    messages,
+                )
+            ]
+        ),
+    )
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert "/dynamic_joint_states" not in streams
+    assert (
+        f"{UPath(path)}: topic '/dynamic_joint_states' field 'interface_values[]' "
+        "has a different number of elements than the names beside it, leaving it out"
+    ) in warnings
+    assert not any("repeats an element name" in w for w in warnings)

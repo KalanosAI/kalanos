@@ -5,6 +5,9 @@ Each file is read as one episode, and each topic as one stream.
 Messages are read in three encodings: ROS 2 CDR, protobuf, and JSON with a schema.
 Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
 Image topics carry their frames lazily, decoded only when a camera check reads them.
+An array of messages whose elements the schema names, such as a TFMessage's transforms,
+gives channels named after each element;
+the elements each publisher sends together form one stream `<topic>:<array>.<element>`.
 A numeric array gives one channel per value up to 256 values.
 A longer one is left out and listed in `Episode.long_arrays`,
 unless the message names a joint for each value.
@@ -29,6 +32,14 @@ import polars as pl
 from upath import UPath
 
 # Internal
+from kalanos.analysis.adapters.mcap.elements import (
+    ElementGroup,
+    ElementLeaves,
+    SchemaField,
+    SchemaTypes,
+    TopicElements,
+    element_rules,
+)
 from kalanos.analysis.adapters.mcap.images import (
     COMPRESSED_IMAGE,
     IMAGE,
@@ -41,6 +52,7 @@ from kalanos.analysis.adapters.mcap.messages import (
     json_fields,
     protobuf_dtypes,
     protobuf_fields,
+    protobuf_schema,
 )
 from kalanos.analysis.adapters.registry import adapter
 from kalanos.analysis.entry_points import MissingDependency
@@ -120,6 +132,8 @@ _CAPTURE_STAMPED = frozenset({IMAGE, COMPRESSED_IMAGE, "sensor_msgs/msg/PointClo
 # A JointTrajectory point holds up to four commanded quantities, typed by field.
 # Positions take the topic's type, as a JointState's position does.
 _JOINT_TRAJECTORY = "trajectory_msgs/msg/JointTrajectory"
+# Its points are samples in time, though a `joint_names` list sits beside them.
+_MULTI_DOF_TRAJECTORY = "trajectory_msgs/msg/MultiDOFJointTrajectory"
 # Each point field's channel prefix, in a JointState's words:
 # command tracking pairs a command with the state channel of the same name.
 _TRAJECTORY_CHANNELS: dict[str, str] = {
@@ -190,9 +204,9 @@ _ARRAY_SUFFIX = re.compile(r"\[(<=)?\d*\]$")
 _BLOCK_SEPARATOR = re.compile(r"^=+$")
 
 
-# ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
-# ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
-# ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
+# ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
+# ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
 
 
 class _ReadableTopic(NamedTuple):
@@ -222,6 +236,608 @@ class _ReadableTopic(NamedTuple):
         """
 
         return self.schema_name if self.encoding == _CDR else ""
+
+
+@adapter
+class McapAdapter:
+    """Reads one MCAP file as one episode, one stream per topic on its own clock."""
+
+    name = "mcap"
+
+    def __init__(self, *, dictionary: Dictionary | None = None) -> None:
+        self._dictionary = dictionary
+
+    def _resolve_dictionary(self) -> Dictionary:
+        """Return the dictionary to resolve topic and message-type names against.
+
+        Loads the packaged default lazily, on first use, so constructing this
+        adapter during plugin discovery never reads the packaged YAML.
+        """
+
+        if self._dictionary is None:
+            self._dictionary = load_default_dictionary()
+        return self._dictionary
+
+    def detect(self, path: UPath) -> float:
+        """Bid on any file starting with the MCAP magic number.
+
+        Deliberately does not check whether any channel is decodable:
+        a ROS 1 MCAP is still an MCAP this adapter should claim
+        and then refuse by name, rather than leave unclaimed.
+
+        Returns
+        -------
+        float
+            Confidence in `[0.0, 1.0]` that `path` is an MCAP file.
+        """
+
+        try:
+            if path.is_dir():
+                return 0.0
+            with path.open("rb") as handle:
+                return _CONFIDENCE if handle.read(len(_MAGIC)) == _MAGIC else 0.0
+        except Exception:
+            return 0.0
+
+    def describe(self, path: UPath) -> DatasetInfo:
+        """Report that the file holds one episode, without decoding a message.
+
+        MCAP declares no nominal rate; anything derived from the message
+        statistics would be inference, not a declared fact.
+
+        Returns
+        -------
+        DatasetInfo
+            The file's one episode, with no nominal rate or robot type.
+
+        Raises
+        ------
+        AdapterRefusal
+            If `path` cannot be opened as MCAP, has no summary section,
+            or holds no channel this adapter can decode.
+        """
+
+        try:
+            with path.open("rb") as handle:
+                summary = make_reader(handle).get_summary()
+                if summary is None:
+                    raise AdapterRefusal(path, "no summary section found")
+                if not _readable_channels(summary):
+                    raise AdapterRefusal(path, _nothing_readable(summary))
+                return DatasetInfo(
+                    adapter=self.name,
+                    path=path,
+                    episode_count=1,
+                    nominal_rate_hz=None,
+                    robot_type=None,
+                )
+        except AdapterRefusal:
+            raise
+        except Exception as exc:
+            raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
+
+    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
+        """Yield the file's one episode, its streams built from readable data topics.
+
+        ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
+        Topics in an encoding this adapter can't decode are skipped with one warning.
+        An array of more than 256 values without a joint name for each,
+        in any message, gives no channel for the whole topic.
+        The topic keeps its other channels and its timestamps.
+
+        Parameters
+        ----------
+        path : UPath
+            The file to read.
+        sample : int or None
+            When `0` or less, yields nothing; otherwise this still yields the
+            file's one episode, since one MCAP file is always one episode.
+
+        Yields
+        ------
+        Episode
+            The file's one episode.
+
+        Raises
+        ------
+        AdapterRefusal
+            If the file could not be read, held no channel this adapter can decode,
+            or no topic yielded a stream. A topic whose schema or messages fail to
+            decode is skipped with a warning; when no topic yields a stream, the
+            reason names those decoder errors, and any system topics that held
+            messages.
+        """
+
+        if sample is not None and sample <= 0:
+            return
+
+        try:
+            with path.open("rb") as handle:
+                reader = make_reader(handle)
+                factories = {
+                    _CDR: DecoderFactory(),
+                    _PROTOBUF: ProtobufDecoderFactory(),
+                }
+                summary = reader.get_summary()
+                if summary is None:
+                    raise AdapterRefusal(path, "no summary section found")
+
+                readable = _readable_channels(summary)
+                if not readable:
+                    raise AdapterRefusal(path, _nothing_readable(summary))
+                if summary.statistics is None:
+                    raise AdapterRefusal(path, "no statistics section found")
+
+                system = {
+                    topic
+                    for topic, how in readable.items()
+                    if _type_key(how.schema_name) in _SYSTEM_TYPES
+                }
+                counts = summary.statistics.channel_message_counts
+                skipped = sorted(
+                    {
+                        f"{topic} ({encoding})"
+                        for channel_id, (topic, encoding) in _unreadable_encodings(
+                            summary, readable
+                        ).items()
+                        if counts.get(channel_id, 0) > 0
+                    }
+                )
+                if skipped:
+                    logger.warning(
+                        "%s: skipping topics in encodings this adapter does not "
+                        "decode: %s",
+                        path,
+                        ", ".join(skipped),
+                    )
+                system_with_messages = sorted(
+                    {
+                        channel.topic
+                        for channel in summary.channels.values()
+                        if channel.topic in system and counts.get(channel.id, 0) > 0
+                    }
+                )
+
+                dictionary = self._resolve_dictionary()
+                origin_ns = summary.statistics.message_start_time
+
+                header_ns_by_topic: dict[str, list[int | None]] = defaultdict(list)
+                log_time_by_topic: dict[str, list[int]] = defaultdict(list)
+                publish_time_by_topic: dict[str, list[int]] = defaultdict(list)
+                rows_by_topic: dict[str, list[dict[str, float] | None]] = defaultdict(
+                    list
+                )
+                # Each JointTrajectory topic's points, one list per message.
+                trajectories_by_topic: dict[
+                    str, list[list[tuple[int | None, dict[str, float]]]]
+                ] = defaultdict(list)
+                # Each topic's string fields as its first message holds them,
+                # set to `None` once a later message differs or lacks the field.
+                strings_by_topic: dict[str, dict[str, str | None]] = {}
+                # Each image topic's encoding as its first message gives it.
+                encoding_by_topic: dict[str, str] = {}
+                # Each JointState topic's `name` array, or JointTrajectory topic's
+                # `joint_names`, as its first message holds it,
+                # set to `None` once a later message differs.
+                joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
+                # Each topic's arrays left out for their length, to the longest seen.
+                long_by_topic: dict[str, dict[str, int]] = defaultdict(dict)
+                # Each protobuf or JSON topic's timestamp field, from its first message.
+                stamp_field_by_topic: dict[str, str | None] = {}
+                # Each protobuf topic's field types.
+                dtypes_by_topic: dict[str, dict[str, str]] = {}
+                # Each topic's named elements, when its schema has arrays of messages;
+                # `None` when it has none or isn't read for them.
+                elements_by_topic: dict[str, TopicElements | None] = {}
+                # Each channel's decoder, built from its schema on first use.
+                decoders: dict[int, Callable[[bytes], Any]] = {}
+                # Each topic whose schema or a message failed to decode, to the error.
+                failed: dict[str, str] = {}
+
+                for schema, channel, message in reader.iter_messages(
+                    topics=[topic for topic in readable if topic not in system],
+                    log_time_order=False,
+                ):
+                    topic = channel.topic
+                    if topic in failed:
+                        continue
+                    how = readable[topic]
+                    fields: MessageFields | None = None
+                    row: dict[str, float] | None = None
+                    # Only the reading of a message is guarded: an error reading
+                    # the file itself must still refuse it through the handler below.
+                    try:
+                        decoder = decoders.get(channel.id)
+                        if decoder is None:
+                            decoder = _decoder_for(
+                                how.encoding,
+                                channel.message_encoding,
+                                schema,
+                                factories,
+                            )
+                            decoders[channel.id] = decoder
+                        decoded = decoder(message.data)
+                        if topic not in elements_by_topic:
+                            elements_by_topic[topic] = _topic_elements(how, decoded)
+                        if (elements := elements_by_topic[topic]) is not None:
+                            elements.add(decoded)
+                        if how.encoding == _PROTOBUF:
+                            fields = protobuf_fields(decoded)
+                            if topic not in dtypes_by_topic:
+                                dtypes_by_topic[topic] = protobuf_dtypes(
+                                    decoded.DESCRIPTOR
+                                )
+                        elif how.encoding == _JSON:
+                            fields = decoded
+                        if fields is not None:
+                            row = _fields_row(fields, long=long_by_topic[topic])
+                    except Exception as exc:
+                        failed[topic] = _decode_error(exc)
+                        continue
+                    log_time_by_topic[topic].append(message.log_time)
+                    publish_time_by_topic[topic].append(message.publish_time)
+                    if fields is not None:
+                        stamp_field, stamp_ns = fields.stamp or (None, None)
+                        held_field = stamp_field_by_topic.setdefault(topic, stamp_field)
+                        # Stamps from two fields would mix two clocks in one stream.
+                        header_ns_by_topic[topic].append(
+                            stamp_ns if stamp_field == held_field else None
+                        )
+                        rows_by_topic[topic].append(row)
+                        strings_by_topic[topic] = _track_strings(
+                            strings_by_topic.get(topic),
+                            lambda held=fields.strings: held,
+                        )
+                        continue
+                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
+                    schema_name = how.schema_name
+                    if (
+                        schema_name in (IMAGE, COMPRESSED_IMAGE)
+                        and topic not in encoding_by_topic
+                    ):
+                        encoding_by_topic[topic] = image_encoding(schema_name, decoded)
+                    if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
+                        # A custom schema may reuse the type without a names field.
+                        joint_names = tuple(getattr(decoded, per_joint[0], ()))
+                        if topic not in joint_names_by_topic:
+                            joint_names_by_topic[topic] = joint_names
+                        elif joint_names_by_topic[topic] != joint_names:
+                            joint_names_by_topic[topic] = None
+                    if schema_name not in _BLOB_KINDS:
+                        long = long_by_topic[topic]
+                        named = _named_joint_fields(schema_name, decoded)
+                        if schema_name == _JOINT_TRAJECTORY:
+                            trajectories_by_topic[topic].append(
+                                _trajectory_points(decoded, long=long, named=named)
+                            )
+                        else:
+                            rows_by_topic[topic].append(
+                                _flatten(decoded, long=long, named=named)
+                            )
+                        strings_by_topic[topic] = _track_strings(
+                            strings_by_topic.get(topic), partial(_strings, decoded)
+                        )
+
+                # A topic that failed partway already holds some messages' data;
+                # it is dropped whole, so none of it may reach a stream or a label.
+                for topic, error in sorted(failed.items()):
+                    for held in (
+                        header_ns_by_topic,
+                        log_time_by_topic,
+                        publish_time_by_topic,
+                        rows_by_topic,
+                        trajectories_by_topic,
+                        strings_by_topic,
+                        encoding_by_topic,
+                        joint_names_by_topic,
+                        long_by_topic,
+                        stamp_field_by_topic,
+                        dtypes_by_topic,
+                        elements_by_topic,
+                    ):
+                        held.pop(topic, None)
+                    logger.warning(
+                        "%s: topic %r could not be decoded (%s), skipping",
+                        path,
+                        topic,
+                        error,
+                    )
+
+                streams = []
+                long_arrays: list[LongArray] = []
+                # The channel types of element groups merged into their topic's stream.
+                merged_dtypes: dict[str, dict[str, str]] = {}
+
+                def topic_dtypes(how: _ReadableTopic, topic: str) -> dict[str, str]:
+                    """Each column's field type, by the topic's schema."""
+
+                    if how.encoding == _CDR:
+                        return _field_dtypes(how.schema_name, how.schema_text)
+                    return dict(dtypes_by_topic.get(topic) or {})
+
+                for topic in sorted(header_ns_by_topic):
+                    how = readable[topic]
+                    header_ns_list = header_ns_by_topic[topic]
+                    # A stream is on one clock or the other, never a mix:
+                    # a single unset header stamp — common while a driver comes up —
+                    # must not leave the rest of the topic on the other clock silently.
+                    from_header = all(ns is not None for ns in header_ns_list)
+                    publishes = publish_time_by_topic[topic]
+                    logs = log_time_by_topic[topic]
+                    # MCAP writers must copy log_time when publish time is absent.
+                    # Identical columns therefore cannot establish a publish clock.
+                    from_publish = (
+                        not from_header
+                        and all(p > 0 for p in publishes)
+                        and publishes != logs
+                    )
+                    raw_stamps = (
+                        [ns for ns in header_ns_list if ns is not None]
+                        if from_header
+                        else publishes
+                        if from_publish
+                        else logs
+                    )
+                    rows: list[dict[str, float]]
+                    element_long: dict[str, int] = {}
+                    stamp_field = stamp_field_by_topic.get(topic) or "header.stamp"
+
+                    if how.ros2_type in _BLOB_KINDS:
+                        stamps_ns = raw_stamps
+                        rows = []
+                    else:
+                        raw_rows: list[dict[str, float] | None]
+                        if how.ros2_type == _JOINT_TRAJECTORY:
+                            expanded = _expand_trajectories(
+                                raw_stamps, trajectories_by_topic[topic]
+                            )
+                            if expanded is None:
+                                logger.warning(
+                                    "%s: topic %r has a trajectory point with a "
+                                    "negative or non-increasing time_from_start, "
+                                    "skipping",
+                                    path,
+                                    topic,
+                                )
+                                continue
+                            stamps_ns, point_rows = expanded
+                            if not point_rows:
+                                logger.warning(
+                                    "%s: topic %r holds no trajectory point, skipping",
+                                    path,
+                                    topic,
+                                )
+                                continue
+                            raw_rows = list(point_rows)
+                        else:
+                            stamps_ns = raw_stamps
+                            raw_rows = rows_by_topic[topic]
+
+                        element_streams = 0
+                        if (elements := elements_by_topic.get(topic)) is not None:
+                            taken = {key for row in raw_rows if row for key in row}
+                            schema_dtypes = topic_dtypes(how, topic)
+                            for group in elements.groups(path, topic, sorted(taken)):
+                                if group.full:
+                                    # One group in every message is the topic's own.
+                                    for index, row in enumerate(raw_rows):
+                                        if row is None:
+                                            raw_rows[index] = {}
+                                    for name, values in group.columns.items():
+                                        for index, value in zip(
+                                            group.indices, values, strict=True
+                                        ):
+                                            raw_row = raw_rows[index]
+                                            assert raw_row is not None
+                                            raw_row[name] = value
+                                    merged_dtypes.setdefault(topic, {}).update(
+                                        _element_dtypes(group, schema_dtypes)
+                                    )
+                                    # A message without a stamp of its own
+                                    # is timed by its elements' shared one.
+                                    if (
+                                        not from_header
+                                        and group.stamps is not None
+                                        and group.stamp_field is not None
+                                    ):
+                                        from_header, from_publish = True, False
+                                        raw_stamps = stamps_ns = group.stamps
+                                        stamp_field = group.stamp_field
+                                    continue
+                                streams.append(
+                                    _group_stream(
+                                        topic,
+                                        how,
+                                        group,
+                                        header_ns_list,
+                                        publishes,
+                                        logs,
+                                        origin_ns,
+                                        dictionary,
+                                        path,
+                                        stamp_field=stamp_field,
+                                        dtypes=_element_dtypes(group, schema_dtypes),
+                                    )
+                                )
+                                element_streams += 1
+                            element_long = elements.long_arrays()
+
+                        # An array too long in one message is left out of them all,
+                        # so a varying length never leaves part of it graded.
+                        long = long_by_topic[topic]
+                        first_keys = [
+                            key
+                            for key in raw_rows[0] or ()
+                            if not _is_element_of(key, long)
+                        ]
+                        # Channels stable across every message, in first-message order:
+                        # a message-to-message key mismatch — say, `effort` arriving
+                        # empty before a controller warms up — drops just that channel
+                        # rather than corrupting the frame with nulls `check_adapter`
+                        # cannot see, or the whole topic with it.
+                        stable_keys = [
+                            key
+                            for key in first_keys
+                            if all(row is not None and key in row for row in raw_rows)
+                        ]
+                        if element_long:
+                            logger.warning(
+                                "%s: topic %r has element arrays over %d values with "
+                                "no joint name per value, leaving them out: %s",
+                                path,
+                                topic,
+                                _ARRAY_LIMIT,
+                                ", ".join(
+                                    f"{field} ({length})"
+                                    for field, length in sorted(element_long.items())
+                                ),
+                            )
+                            long_arrays.extend(
+                                LongArray(
+                                    feature=topic,
+                                    field=field,
+                                    length=length,
+                                    limit=_ARRAY_LIMIT,
+                                )
+                                for field, length in sorted(element_long.items())
+                            )
+                        if not stable_keys and not long:
+                            # A topic whose numbers all sit in element groups
+                            # is graded through those streams.
+                            if not element_streams:
+                                logger.warning(
+                                    "%s: topic %r flattened to nothing, skipping",
+                                    path,
+                                    topic,
+                                )
+                            continue
+                        if len(stable_keys) != len(first_keys):
+                            logger.warning(
+                                "%s: topic %r has a channel whose width changed "
+                                "across messages; keeping only the channels every "
+                                "message carries",
+                                path,
+                                topic,
+                            )
+                        if long:
+                            logger.warning(
+                                "%s: topic %r has arrays over %d values with no joint "
+                                "name per value, leaving them out: %s",
+                                path,
+                                topic,
+                                _ARRAY_LIMIT,
+                                ", ".join(
+                                    f"{field} ({length})"
+                                    for field, length in sorted(long.items())
+                                ),
+                            )
+                            long_arrays.extend(
+                                LongArray(
+                                    feature=topic,
+                                    field=field,
+                                    length=length,
+                                    limit=_ARRAY_LIMIT,
+                                )
+                                for field, length in sorted(long.items())
+                            )
+                        rows = (
+                            [
+                                {key: row[key] for key in stable_keys}
+                                for row in raw_rows
+                                if row is not None
+                            ]
+                            if stable_keys
+                            else []
+                        )
+
+                    joint_names = joint_names_by_topic.get(topic)
+                    if not rows:
+                        # No channel is left to name.
+                        pass
+                    elif topic in joint_names_by_topic and joint_names is None:
+                        logger.warning(
+                            "%s: topic %r changes its joint names across messages; "
+                            "naming its channels by index",
+                            path,
+                            topic,
+                        )
+                    elif joint_names is not None and not _joint_names_usable(
+                        joint_names
+                    ):
+                        logger.warning(
+                            "%s: topic %r repeats a joint name or leaves one blank; "
+                            "naming its channels by index",
+                            path,
+                            topic,
+                        )
+
+                    streams.append(
+                        _topic_stream(
+                            topic,
+                            how.schema_name,
+                            stamps_ns,
+                            from_header,
+                            rows,
+                            origin_ns,
+                            dictionary,
+                            path,
+                            ros2=how.encoding == _CDR,
+                            stamp_field=stamp_field,
+                            from_publish=from_publish,
+                            dtypes=topic_dtypes(how, topic)
+                            | merged_dtypes.get(topic, {}),
+                            image_encoding=encoding_by_topic.get(topic),
+                            joint_names=joint_names,
+                            clock_domain=_recorder_domain(
+                                path,
+                                not (from_header or from_publish),
+                                raw_stamps,
+                                logs,
+                            ),
+                        )
+                    )
+
+                if not streams and failed:
+                    reason = "no topic could be decoded: " + "; ".join(
+                        f"{topic}: {error}" for topic, error in sorted(failed.items())
+                    )
+                    if system_with_messages:
+                        reason += "; ROS 2 system topics, which are not graded: " + (
+                            ", ".join(system_with_messages)
+                        )
+                    raise AdapterRefusal(path, reason)
+                if not streams and system_with_messages:
+                    raise AdapterRefusal(
+                        path,
+                        "no topic yielded a stream apart from ROS 2 system topics, "
+                        f"which are not graded: {', '.join(system_with_messages)}",
+                    )
+                if not streams:
+                    raise AdapterRefusal(path, "no topic yielded a stream")
+                # A topic published once, such as a robot description or a log line,
+                # is constant whatever it holds.
+                labels = {
+                    f"{topic}.{field}": label
+                    for topic, held in strings_by_topic.items()
+                    if len(log_time_by_topic[topic]) > 1
+                    for field, value in held.items()
+                    if (label := constant_label([value])) is not None
+                }
+                yield Episode(
+                    id=path.stem,
+                    streams=streams,
+                    labels=labels,
+                    long_arrays=long_arrays,
+                )
+        except AdapterRefusal:
+            raise
+        except Exception as exc:
+            raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
+
+
+# ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
+# ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
+# ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
 def _readable_channels(summary: Summary) -> dict[str, _ReadableTopic]:
@@ -427,7 +1043,10 @@ def _flatten(
 
     Recurses into a nested field, naming each leaf by its dotted path;
     a `header` field is consumed as the stream's clock rather than flattened,
-    and a string, byte or non-numeric array field carries nothing to flatten.
+    and a string or non-numeric array field carries nothing to flatten.
+    A `uint8[]` or `byte[]` array decodes as `bytes`, which also carries ids,
+    encoded media and other payloads; it is read as numbers only when
+    `decoded` holds one string array of the same length to name its values.
 
     Parameters
     ----------
@@ -463,12 +1082,27 @@ def _flatten(
         elif isinstance(value, list):
             if value and isinstance(value[0], bool | int | float):
                 row.update(_array_columns(path, value, path in named, long))
+        elif isinstance(value, bytes | bytearray):
+            if _string_list_lengths(decoded) == [len(value)]:
+                row.update(_array_columns(path, list(value), path in named, long))
         elif nested_slots is not None:
             nested = _flatten(value, prefix=f"{path}.", long=long)
             if nested is not None:
                 row.update(nested)
 
     return row or None
+
+
+def _string_list_lengths(decoded: Any) -> list[int]:
+    """List the length of each non-empty string array in a decoded ROS 2 message."""
+
+    return [
+        len(value)
+        for name in decoded.__slots__
+        if isinstance(value := getattr(decoded, name), list)
+        and value
+        and isinstance(value[0], str)
+    ]
 
 
 def _strings(decoded: Any, prefix: str = "") -> dict[str, str]:
@@ -712,6 +1346,141 @@ def _long_type_name(type_name: str) -> str:
     return f"{parts[0]}/msg/{parts[1]}" if len(parts) == 2 else type_name
 
 
+def _ros2_blocks(root: str, schema_text: str) -> dict[str, list[str]]:
+    """Split a ros2msg schema's text into each type's field lines.
+
+    The text is the root message's definition,
+    then one block per type it depends on, each opened by a line of `=`
+    and a `MSG: pkg/Name` line.
+
+    Parameters
+    ----------
+    root : str
+        The root message type, spelled `pkg/Name`.
+    schema_text : str
+        The schema's ros2msg text.
+
+    Returns
+    -------
+    dict[str, list[str]]
+        Each type, spelled `pkg/Name`, to its stripped lines.
+    """
+
+    blocks: dict[str, list[str]] = {root: []}
+    current: list[str] | None = blocks[root]
+    for line in schema_text.splitlines():
+        stripped = line.strip()
+        if _BLOCK_SEPARATOR.match(stripped):
+            current = None
+        elif current is None:
+            if stripped.startswith("MSG:"):
+                current = blocks.setdefault(_type_key(stripped[4:].strip()), [])
+        else:
+            current.append(stripped)
+    return blocks
+
+
+def _ros2_fields(
+    type_key: str, lines: list[str]
+) -> Iterator[tuple[str, str, bool, str]]:
+    """Parse one type's ros2msg field lines, skipping comments, blanks and constants.
+
+    Parameters
+    ----------
+    type_key : str
+        The type the lines declare, spelled `pkg/Name`, to resolve a bare type name.
+    lines : list[str]
+        The type's stripped lines, from `_ros2_blocks`.
+
+    Yields
+    ------
+    tuple[str, str, bool, str]
+        Each field's name, its base type without an array suffix,
+        whether it is an array, and the base type spelled `pkg/Name`.
+    """
+
+    package = type_key.split("/")[0]
+    for line in lines:
+        text = line.split("#", 1)[0].strip()
+        parts = text.split()
+        if len(parts) < 2 or "=" in text:
+            continue
+        field_type, name = parts[0], parts[1]
+        base = _ARRAY_SUFFIX.sub("", field_type)
+        nested = _type_key(base) if "/" in base else f"{package}/{base}"
+        yield name, base, base != field_type, nested
+
+
+def _ros2_schema(schema_name: str, schema_text: str) -> tuple[str, SchemaTypes]:
+    """Describe a ROS 2 message type and every type below it for the naming rules.
+
+    Parameters
+    ----------
+    schema_name : str
+        The root message type.
+    schema_text : str
+        The schema's ros2msg text.
+
+    Returns
+    -------
+    tuple[str, SchemaTypes]
+        The root type spelled `pkg/Name`, and each type's fields.
+        A `std_msgs/Header` field named `header` is a `header`;
+        a type the text doesn't declare is `other`.
+    """
+
+    root = _type_key(schema_name)
+    blocks = _ros2_blocks(root, schema_text)
+    types: SchemaTypes = {}
+    for type_key, lines in blocks.items():
+        fields: list[SchemaField] = []
+        for name, base, array, nested in _ros2_fields(type_key, lines):
+            if base in _PRIMITIVES:
+                fields.append(SchemaField(name, "number", array))
+                continue
+            if base.startswith(("string", "wstring")):
+                fields.append(SchemaField(name, "string", array))
+                continue
+            if nested not in blocks:
+                fields.append(SchemaField(name, "other", array))
+            elif name == "header" and nested == "std_msgs/Header" and not array:
+                fields.append(SchemaField(name, "header", array, nested))
+            else:
+                fields.append(SchemaField(name, "message", array, nested))
+        types[type_key] = fields
+    return root, types
+
+
+def _ros2_leaves(item: Any, long: dict[str, int]) -> ElementLeaves:
+    """Read one decoded ROS 2 element's numbers and its `header.stamp`."""
+
+    stamp = _header_stamp_ns(item)
+    return _flatten(item, long=long) or {}, (
+        None if stamp is None else ("header.stamp", stamp)
+    )
+
+
+def _protobuf_leaves(item: Any, long: dict[str, int]) -> ElementLeaves:
+    """Read one decoded protobuf element's numbers and its own timestamp."""
+
+    fields = protobuf_fields(item)
+    return _fields_row(fields, long=long) or {}, fields.stamp
+
+
+def _element_dtypes(group: ElementGroup, dtypes: dict[str, str]) -> dict[str, str]:
+    """Type each channel of an element group from its field in the schema.
+
+    A protobuf type's field types are keyed without the `[]` of its arrays.
+    """
+
+    typed: dict[str, str] = {}
+    for channel, source in group.dtypes.items():
+        dtype = _dtype_of(source, dtypes) or _dtype_of(source.replace("[]", ""), dtypes)
+        if dtype is not None:
+            typed[channel] = dtype
+    return typed
+
+
 def _field_dtypes(schema_name: str, schema_text: str) -> dict[str, str]:
     """Map each numeric column `_flatten` would name to its ros2msg field type.
 
@@ -721,7 +1490,8 @@ def _field_dtypes(schema_name: str, schema_text: str) -> dict[str, str]:
     Comments, blank lines and constants carry no field.
     A nested type is followed into its block, and its fields named by dotted path;
     a `header` of type `std_msgs/Header` is skipped, as `_flatten` skips it.
-    An array of messages or strings flattens to nothing, so it is skipped.
+    An array of messages is followed under `<field>[].`, for its elements' channels;
+    an array of strings flattens to nothing, so it is skipped.
 
     Parameters
     ----------
@@ -738,39 +1508,22 @@ def _field_dtypes(schema_name: str, schema_text: str) -> dict[str, str]:
         A field whose type cannot be resolved is left out.
     """
 
-    # Step 1: split the text into the root's lines and each dependency's.
     root = _type_key(schema_name)
-    blocks: dict[str, list[str]] = {root: []}
-    current: list[str] | None = blocks[root]
-    for line in schema_text.splitlines():
-        stripped = line.strip()
-        if _BLOCK_SEPARATOR.match(stripped):
-            current = None
-        elif current is None:
-            if stripped.startswith("MSG:"):
-                current = blocks.setdefault(_type_key(stripped[4:].strip()), [])
-        else:
-            current.append(stripped)
+    blocks = _ros2_blocks(root, schema_text)
 
-    # Step 2: walk the root's fields, following nested types into their blocks.
     dtypes: dict[str, str] = {}
 
     def walk(type_key: str, prefix: str, seen: frozenset[str]) -> None:
         """Record every primitive field of `type_key` under `prefix`."""
 
-        package = type_key.split("/")[0]
-        for line in blocks[type_key]:
-            text = line.split("#", 1)[0].strip()
-            parts = text.split()
-            if len(parts) < 2 or "=" in text:
-                continue
-            field_type, name = parts[0], parts[1]
-            base = _ARRAY_SUFFIX.sub("", field_type)
+        for name, base, array, nested in _ros2_fields(type_key, blocks[type_key]):
             if base in _PRIMITIVES:
                 dtypes[f"{prefix}{name}"] = base
                 continue
-            nested = _type_key(base) if "/" in base else f"{package}/{base}"
-            if base != field_type or nested in seen or nested not in blocks:
+            if nested in seen or nested not in blocks:
+                continue
+            if array:
+                walk(nested, f"{prefix}{name}[].", seen | {nested})
                 continue
             if name == "header" and (nested == "std_msgs/Header" or base == "Header"):
                 continue
@@ -957,6 +1710,7 @@ def _topic_stream(
     image_encoding: str | None = None,
     joint_names: tuple[str, ...] | None = None,
     clock_domain: str | None = None,
+    source_field: str | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
 
@@ -1005,6 +1759,9 @@ def _topic_stream(
     clock_domain : str or None
         The clock domain the episodes loop measured for this topic,
         from `_recorder_domain`.
+    source_field : str or None
+        The stream's name when it holds one group of a topic's named elements,
+        `<topic>:<array>.<element>`; `None` names it after the topic.
 
     Returns
     -------
@@ -1126,7 +1883,7 @@ def _topic_stream(
         timestamps=timestamps,
         payload=payload,
         source_path=source_path,
-        source_field=topic,
+        source_field=source_field or topic,
         clock=clock_info.origin.compatibility_clock,
         clock_info=clock_info,
         native_timestamps=pl.Series(
@@ -1138,512 +1895,125 @@ def _topic_stream(
     )
 
 
-# ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
-# ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
-# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
+def _topic_elements(how: _ReadableTopic, decoded: Any) -> TopicElements | None:
+    """Set up the reading of a topic's named elements from its first message.
+
+    A trajectory's points keep their own reading, and JSON gives no schema to name by.
+
+    Parameters
+    ----------
+    how : _ReadableTopic
+        How the topic is read.
+    decoded : Any
+        The topic's first decoded message.
+
+    Returns
+    -------
+    TopicElements or None
+        `None` when the topic's schema holds no array of messages to read.
+    """
+
+    if how.encoding == _CDR:
+        if how.ros2_type in _BLOB_KINDS or how.ros2_type in (
+            _JOINT_TRAJECTORY,
+            _MULTI_DOF_TRAJECTORY,
+        ):
+            return None
+        root, types = _ros2_schema(how.schema_name, how.schema_text)
+        leaves = _ros2_leaves
+    elif how.encoding == _PROTOBUF:
+        root, types = protobuf_schema(decoded.DESCRIPTOR)
+        leaves = _protobuf_leaves
+    else:
+        return None
+    rules = element_rules(root, types)
+    return TopicElements(rules, leaves) if rules else None
 
 
-@adapter
-class McapAdapter:
-    """Reads one MCAP file as one episode, one stream per topic on its own clock."""
+def _group_stream(
+    topic: str,
+    how: _ReadableTopic,
+    group: ElementGroup,
+    header_ns: Sequence[int | None],
+    publishes: Sequence[int],
+    logs: Sequence[int],
+    origin_ns: int,
+    dictionary: Dictionary,
+    path: UPath,
+    *,
+    stamp_field: str,
+    dtypes: dict[str, str],
+) -> Stream:
+    """Build the stream of one element group, on the best clock its messages share.
 
-    name = "mcap"
+    The message's own timestamp comes first, then the elements' shared stamp,
+    then `publish_time`, then `log_time`.
 
-    def __init__(self, *, dictionary: Dictionary | None = None) -> None:
-        self._dictionary = dictionary
+    Parameters
+    ----------
+    topic : str
+        The topic the group was read from.
+    how : _ReadableTopic
+        How the topic is read.
+    group : ElementGroup
+        The group, from `TopicElements.groups`.
+    header_ns : Sequence[int or None]
+        Each topic message's own timestamp.
+    publishes : Sequence[int]
+        Each topic message's `publish_time`.
+    logs : Sequence[int]
+        Each topic message's `log_time`.
+    origin_ns : int
+        The file's earliest message time.
+    dictionary : Dictionary
+        The taxonomy to resolve the topic against.
+    path : UPath
+        The file the group was read from.
+    stamp_field : str
+        The field the messages' own timestamps come from.
+    dtypes : dict[str, str]
+        Each channel's field type, from `_element_dtypes`.
 
-    def _resolve_dictionary(self) -> Dictionary:
-        """Return the dictionary to resolve topic and message-type names against.
+    Returns
+    -------
+    Stream
+        The group's stream, named `<topic>:<group name>`.
+    """
 
-        Loads the packaged default lazily, on first use, so constructing this
-        adapter during plugin discovery never reads the packaged YAML.
-        """
-
-        if self._dictionary is None:
-            self._dictionary = load_default_dictionary()
-        return self._dictionary
-
-    def detect(self, path: UPath) -> float:
-        """Bid on any file starting with the MCAP magic number.
-
-        Deliberately does not check whether any channel is decodable:
-        a ROS 1 MCAP is still an MCAP this adapter should claim
-        and then refuse by name, rather than leave unclaimed.
-
-        Returns
-        -------
-        float
-            Confidence in `[0.0, 1.0]` that `path` is an MCAP file.
-        """
-
-        try:
-            if path.is_dir():
-                return 0.0
-            with path.open("rb") as handle:
-                return _CONFIDENCE if handle.read(len(_MAGIC)) == _MAGIC else 0.0
-        except Exception:
-            return 0.0
-
-    def describe(self, path: UPath) -> DatasetInfo:
-        """Report that the file holds one episode, without decoding a message.
-
-        MCAP declares no nominal rate; anything derived from the message
-        statistics would be inference, not a declared fact.
-
-        Returns
-        -------
-        DatasetInfo
-            The file's one episode, with no nominal rate or robot type.
-
-        Raises
-        ------
-        AdapterRefusal
-            If `path` cannot be opened as MCAP, has no summary section,
-            or holds no channel this adapter can decode.
-        """
-
-        try:
-            with path.open("rb") as handle:
-                summary = make_reader(handle).get_summary()
-                if summary is None:
-                    raise AdapterRefusal(path, "no summary section found")
-                if not _readable_channels(summary):
-                    raise AdapterRefusal(path, _nothing_readable(summary))
-                return DatasetInfo(
-                    adapter=self.name,
-                    path=path,
-                    episode_count=1,
-                    nominal_rate_hz=None,
-                    robot_type=None,
-                )
-        except AdapterRefusal:
-            raise
-        except Exception as exc:
-            raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
-
-    def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
-        """Yield the file's one episode, its streams built from readable data topics.
-
-        ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
-        Topics in an encoding this adapter can't decode are skipped with one warning.
-        An array of more than 256 values without a joint name for each,
-        in any message, gives no channel for the whole topic.
-        The topic keeps its other channels and its timestamps.
-
-        Parameters
-        ----------
-        path : UPath
-            The file to read.
-        sample : int or None
-            When `0` or less, yields nothing; otherwise this still yields the
-            file's one episode, since one MCAP file is always one episode.
-
-        Yields
-        ------
-        Episode
-            The file's one episode.
-
-        Raises
-        ------
-        AdapterRefusal
-            If the file could not be read, held no channel this adapter can decode,
-            or no topic yielded a stream. A topic whose schema or messages fail to
-            decode is skipped with a warning; when no topic yields a stream, the
-            reason names those decoder errors, and any system topics that held
-            messages.
-        """
-
-        if sample is not None and sample <= 0:
-            return
-
-        try:
-            with path.open("rb") as handle:
-                reader = make_reader(handle)
-                factories = {
-                    _CDR: DecoderFactory(),
-                    _PROTOBUF: ProtobufDecoderFactory(),
-                }
-                summary = reader.get_summary()
-                if summary is None:
-                    raise AdapterRefusal(path, "no summary section found")
-
-                readable = _readable_channels(summary)
-                if not readable:
-                    raise AdapterRefusal(path, _nothing_readable(summary))
-                if summary.statistics is None:
-                    raise AdapterRefusal(path, "no statistics section found")
-
-                system = {
-                    topic
-                    for topic, how in readable.items()
-                    if _type_key(how.schema_name) in _SYSTEM_TYPES
-                }
-                counts = summary.statistics.channel_message_counts
-                skipped = sorted(
-                    {
-                        f"{topic} ({encoding})"
-                        for channel_id, (topic, encoding) in _unreadable_encodings(
-                            summary, readable
-                        ).items()
-                        if counts.get(channel_id, 0) > 0
-                    }
-                )
-                if skipped:
-                    logger.warning(
-                        "%s: skipping topics in encodings this adapter does not "
-                        "decode: %s",
-                        path,
-                        ", ".join(skipped),
-                    )
-                system_with_messages = sorted(
-                    {
-                        channel.topic
-                        for channel in summary.channels.values()
-                        if channel.topic in system and counts.get(channel.id, 0) > 0
-                    }
-                )
-
-                dictionary = self._resolve_dictionary()
-                origin_ns = summary.statistics.message_start_time
-
-                header_ns_by_topic: dict[str, list[int | None]] = defaultdict(list)
-                log_time_by_topic: dict[str, list[int]] = defaultdict(list)
-                publish_time_by_topic: dict[str, list[int]] = defaultdict(list)
-                rows_by_topic: dict[str, list[dict[str, float] | None]] = defaultdict(
-                    list
-                )
-                # Each JointTrajectory topic's points, one list per message.
-                trajectories_by_topic: dict[
-                    str, list[list[tuple[int | None, dict[str, float]]]]
-                ] = defaultdict(list)
-                # Each topic's string fields as its first message holds them,
-                # set to `None` once a later message differs or lacks the field.
-                strings_by_topic: dict[str, dict[str, str | None]] = {}
-                # Each image topic's encoding as its first message gives it.
-                encoding_by_topic: dict[str, str] = {}
-                # Each JointState topic's `name` array, or JointTrajectory topic's
-                # `joint_names`, as its first message holds it,
-                # set to `None` once a later message differs.
-                joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
-                # Each topic's arrays left out for their length, to the longest seen.
-                long_by_topic: dict[str, dict[str, int]] = defaultdict(dict)
-                # Each protobuf or JSON topic's timestamp field, from its first message.
-                stamp_field_by_topic: dict[str, str | None] = {}
-                # Each protobuf topic's field types.
-                dtypes_by_topic: dict[str, dict[str, str]] = {}
-                # Each channel's decoder, built from its schema on first use.
-                decoders: dict[int, Callable[[bytes], Any]] = {}
-                # Each topic whose schema or a message failed to decode, to the error.
-                failed: dict[str, str] = {}
-
-                for schema, channel, message in reader.iter_messages(
-                    topics=[topic for topic in readable if topic not in system],
-                    log_time_order=False,
-                ):
-                    topic = channel.topic
-                    if topic in failed:
-                        continue
-                    how = readable[topic]
-                    fields: MessageFields | None = None
-                    row: dict[str, float] | None = None
-                    # Only the reading of a message is guarded: an error reading
-                    # the file itself must still refuse it through the handler below.
-                    try:
-                        decoder = decoders.get(channel.id)
-                        if decoder is None:
-                            decoder = _decoder_for(
-                                how.encoding,
-                                channel.message_encoding,
-                                schema,
-                                factories,
-                            )
-                            decoders[channel.id] = decoder
-                        decoded = decoder(message.data)
-                        if how.encoding == _PROTOBUF:
-                            fields = protobuf_fields(decoded)
-                            if topic not in dtypes_by_topic:
-                                dtypes_by_topic[topic] = protobuf_dtypes(
-                                    decoded.DESCRIPTOR
-                                )
-                        elif how.encoding == _JSON:
-                            fields = decoded
-                        if fields is not None:
-                            row = _fields_row(fields, long=long_by_topic[topic])
-                    except Exception as exc:
-                        failed[topic] = _decode_error(exc)
-                        continue
-                    log_time_by_topic[topic].append(message.log_time)
-                    publish_time_by_topic[topic].append(message.publish_time)
-                    if fields is not None:
-                        stamp_field, stamp_ns = fields.stamp or (None, None)
-                        held_field = stamp_field_by_topic.setdefault(topic, stamp_field)
-                        # Stamps from two fields would mix two clocks in one stream.
-                        header_ns_by_topic[topic].append(
-                            stamp_ns if stamp_field == held_field else None
-                        )
-                        rows_by_topic[topic].append(row)
-                        strings_by_topic[topic] = _track_strings(
-                            strings_by_topic.get(topic),
-                            lambda held=fields.strings: held,
-                        )
-                        continue
-                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
-                    schema_name = how.schema_name
-                    if (
-                        schema_name in (IMAGE, COMPRESSED_IMAGE)
-                        and topic not in encoding_by_topic
-                    ):
-                        encoding_by_topic[topic] = image_encoding(schema_name, decoded)
-                    if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
-                        # A custom schema may reuse the type without a names field.
-                        joint_names = tuple(getattr(decoded, per_joint[0], ()))
-                        if topic not in joint_names_by_topic:
-                            joint_names_by_topic[topic] = joint_names
-                        elif joint_names_by_topic[topic] != joint_names:
-                            joint_names_by_topic[topic] = None
-                    if schema_name not in _BLOB_KINDS:
-                        long = long_by_topic[topic]
-                        named = _named_joint_fields(schema_name, decoded)
-                        if schema_name == _JOINT_TRAJECTORY:
-                            trajectories_by_topic[topic].append(
-                                _trajectory_points(decoded, long=long, named=named)
-                            )
-                        else:
-                            rows_by_topic[topic].append(
-                                _flatten(decoded, long=long, named=named)
-                            )
-                        strings_by_topic[topic] = _track_strings(
-                            strings_by_topic.get(topic), partial(_strings, decoded)
-                        )
-
-                # A topic that failed partway already holds some messages' data;
-                # it is dropped whole, so none of it may reach a stream or a label.
-                for topic, error in sorted(failed.items()):
-                    for held in (
-                        header_ns_by_topic,
-                        log_time_by_topic,
-                        publish_time_by_topic,
-                        rows_by_topic,
-                        trajectories_by_topic,
-                        strings_by_topic,
-                        encoding_by_topic,
-                        joint_names_by_topic,
-                        long_by_topic,
-                        stamp_field_by_topic,
-                        dtypes_by_topic,
-                    ):
-                        held.pop(topic, None)
-                    logger.warning(
-                        "%s: topic %r could not be decoded (%s), skipping",
-                        path,
-                        topic,
-                        error,
-                    )
-
-                streams = []
-                long_arrays: list[LongArray] = []
-                for topic in sorted(header_ns_by_topic):
-                    how = readable[topic]
-                    header_ns_list = header_ns_by_topic[topic]
-                    # A stream is on one clock or the other, never a mix:
-                    # a single unset header stamp — common while a driver comes up —
-                    # must not leave the rest of the topic on the other clock silently.
-                    from_header = all(ns is not None for ns in header_ns_list)
-                    publishes = publish_time_by_topic[topic]
-                    logs = log_time_by_topic[topic]
-                    # MCAP writers must copy log_time when publish time is absent.
-                    # Identical columns therefore cannot establish a publish clock.
-                    from_publish = (
-                        not from_header
-                        and all(p > 0 for p in publishes)
-                        and publishes != logs
-                    )
-                    raw_stamps = (
-                        [ns for ns in header_ns_list if ns is not None]
-                        if from_header
-                        else publishes
-                        if from_publish
-                        else logs
-                    )
-                    rows: list[dict[str, float]]
-
-                    if how.ros2_type in _BLOB_KINDS:
-                        stamps_ns = raw_stamps
-                        rows = []
-                    else:
-                        raw_rows: list[dict[str, float] | None]
-                        if how.ros2_type == _JOINT_TRAJECTORY:
-                            expanded = _expand_trajectories(
-                                raw_stamps, trajectories_by_topic[topic]
-                            )
-                            if expanded is None:
-                                logger.warning(
-                                    "%s: topic %r has a trajectory point with a "
-                                    "negative or non-increasing time_from_start, "
-                                    "skipping",
-                                    path,
-                                    topic,
-                                )
-                                continue
-                            stamps_ns, point_rows = expanded
-                            if not point_rows:
-                                logger.warning(
-                                    "%s: topic %r holds no trajectory point, skipping",
-                                    path,
-                                    topic,
-                                )
-                                continue
-                            raw_rows = list(point_rows)
-                        else:
-                            stamps_ns = raw_stamps
-                            raw_rows = rows_by_topic[topic]
-
-                        # An array too long in one message is left out of them all,
-                        # so a varying length never leaves part of it graded.
-                        long = long_by_topic[topic]
-                        first_keys = [
-                            key
-                            for key in raw_rows[0] or ()
-                            if not _is_element_of(key, long)
-                        ]
-                        # Channels stable across every message, in first-message order:
-                        # a message-to-message key mismatch — say, `effort` arriving
-                        # empty before a controller warms up — drops just that channel
-                        # rather than corrupting the frame with nulls `check_adapter`
-                        # cannot see, or the whole topic with it.
-                        stable_keys = [
-                            key
-                            for key in first_keys
-                            if all(row is not None and key in row for row in raw_rows)
-                        ]
-                        if not stable_keys and not long:
-                            logger.warning(
-                                "%s: topic %r flattened to nothing, skipping",
-                                path,
-                                topic,
-                            )
-                            continue
-                        if len(stable_keys) != len(first_keys):
-                            logger.warning(
-                                "%s: topic %r has a channel whose width changed "
-                                "across messages; keeping only the channels every "
-                                "message carries",
-                                path,
-                                topic,
-                            )
-                        if long:
-                            logger.warning(
-                                "%s: topic %r has arrays over %d values with no joint "
-                                "name per value, leaving them out: %s",
-                                path,
-                                topic,
-                                _ARRAY_LIMIT,
-                                ", ".join(
-                                    f"{field} ({length})"
-                                    for field, length in sorted(long.items())
-                                ),
-                            )
-                            long_arrays.extend(
-                                LongArray(
-                                    feature=topic,
-                                    field=field,
-                                    length=length,
-                                    limit=_ARRAY_LIMIT,
-                                )
-                                for field, length in sorted(long.items())
-                            )
-                        rows = (
-                            [
-                                {key: row[key] for key in stable_keys}
-                                for row in raw_rows
-                                if row is not None
-                            ]
-                            if stable_keys
-                            else []
-                        )
-
-                    joint_names = joint_names_by_topic.get(topic)
-                    if not rows:
-                        # No channel is left to name.
-                        pass
-                    elif topic in joint_names_by_topic and joint_names is None:
-                        logger.warning(
-                            "%s: topic %r changes its joint names across messages; "
-                            "naming its channels by index",
-                            path,
-                            topic,
-                        )
-                    elif joint_names is not None and not _joint_names_usable(
-                        joint_names
-                    ):
-                        logger.warning(
-                            "%s: topic %r repeats a joint name or leaves one blank; "
-                            "naming its channels by index",
-                            path,
-                            topic,
-                        )
-
-                    streams.append(
-                        _topic_stream(
-                            topic,
-                            how.schema_name,
-                            stamps_ns,
-                            from_header,
-                            rows,
-                            origin_ns,
-                            dictionary,
-                            path,
-                            ros2=how.encoding == _CDR,
-                            stamp_field=stamp_field_by_topic.get(topic)
-                            or "header.stamp",
-                            from_publish=from_publish,
-                            dtypes=_field_dtypes(how.schema_name, how.schema_text)
-                            if how.encoding == _CDR
-                            else dtypes_by_topic.get(topic),
-                            image_encoding=encoding_by_topic.get(topic),
-                            joint_names=joint_names,
-                            clock_domain=_recorder_domain(
-                                path,
-                                not (from_header or from_publish),
-                                raw_stamps,
-                                logs,
-                            ),
-                        )
-                    )
-
-                if not streams and failed:
-                    reason = "no topic could be decoded: " + "; ".join(
-                        f"{topic}: {error}" for topic, error in sorted(failed.items())
-                    )
-                    if system_with_messages:
-                        reason += "; ROS 2 system topics, which are not graded: " + (
-                            ", ".join(system_with_messages)
-                        )
-                    raise AdapterRefusal(path, reason)
-                if not streams and system_with_messages:
-                    raise AdapterRefusal(
-                        path,
-                        "no topic yielded a stream apart from ROS 2 system topics, "
-                        f"which are not graded: {', '.join(system_with_messages)}",
-                    )
-                if not streams:
-                    raise AdapterRefusal(path, "no topic yielded a stream")
-                # A topic published once, such as a robot description or a log line,
-                # is constant whatever it holds.
-                labels = {
-                    f"{topic}.{field}": label
-                    for topic, held in strings_by_topic.items()
-                    if len(log_time_by_topic[topic]) > 1
-                    for field, value in held.items()
-                    if (label := constant_label([value])) is not None
-                }
-                yield Episode(
-                    id=path.stem,
-                    streams=streams,
-                    labels=labels,
-                    long_arrays=long_arrays,
-                )
-        except AdapterRefusal:
-            raise
-        except Exception as exc:
-            raise AdapterRefusal(path, f"could not read {path}: {exc}") from exc
+    own = [header_ns[index] for index in group.indices]
+    group_publishes = [publishes[index] for index in group.indices]
+    group_logs = [logs[index] for index in group.indices]
+    from_publish = False
+    stamps: list[int]
+    if all(ns is not None for ns in own):
+        stamps, from_header = [ns for ns in own if ns is not None], True
+    elif group.stamps is not None and group.stamp_field is not None:
+        stamps, from_header, stamp_field = group.stamps, True, group.stamp_field
+    else:
+        from_header = False
+        from_publish = (
+            all(p > 0 for p in group_publishes) and group_publishes != group_logs
+        )
+        stamps = group_publishes if from_publish else group_logs
+    rows = [
+        dict(zip(group.columns, values, strict=True))
+        for values in zip(*group.columns.values(), strict=True)
+    ]
+    return _topic_stream(
+        topic,
+        how.schema_name,
+        stamps,
+        from_header,
+        rows,
+        origin_ns,
+        dictionary,
+        path,
+        ros2=how.encoding == _CDR,
+        stamp_field=stamp_field,
+        from_publish=from_publish,
+        dtypes=dtypes,
+        clock_domain=_recorder_domain(
+            path, not (from_header or from_publish), stamps, group_logs
+        ),
+        source_field=f"{topic}:{group.name}",
+    )
