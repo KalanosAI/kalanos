@@ -836,6 +836,10 @@ class DatasetWarning(BaseModel):
         per frame than its shape declares, in at least one frame; its channels were
         not graded, and the message names the source, the feature, the declared width,
         the stored widths and the episode count.
+        `long_array_not_graded`: a feature holds numeric arrays with more values than
+        its adapter reads as channels and no joint name per value; the arrays were
+        not graded, and the message names the feature, the limit, the episode count
+        and each array with its longest length.
         `task_not_text`: some episodes store a task as a non-text value, such as an
         integer task id; it was not read as an instruction, and the message counts
         those episodes and gives one value.
@@ -862,6 +866,7 @@ class DatasetWarning(BaseModel):
         "task_label_not_assessed",
         "channel_count_undeclared",
         "channel_width_mismatch",
+        "long_array_not_graded",
         "task_not_text",
     ]
     message: str

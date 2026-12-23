@@ -26,6 +26,7 @@ from typer.testing import CliRunner
 from upath import UPath
 
 # Internal
+from kalanos.analysis.adapters.mcap import adapter as mcap_adapter
 from kalanos.analysis.adapters.mcap import images as mcap_images
 from kalanos.analysis.adapters.mcap.adapter import (
     McapAdapter,
@@ -44,6 +45,7 @@ from kalanos.analysis.models.domain import (
     ClockOrigin,
     FramePayload,
     Kind,
+    LongArray,
     OriginEvidence,
     Stream,
 )
@@ -149,6 +151,18 @@ _JOINT_TRAJECTORY_MSGDEF = "\n".join(
         *_TIME,
     ]
 )
+_LASER_SCAN = "sensor_msgs/msg/LaserScan"
+_LASER_SCAN_MSGDEF = "\n".join(
+    [
+        "std_msgs/Header header",
+        "float32 angle_min",
+        "float32 ranges_offset",
+        "float32[] ranges",
+        *_HEADER,
+        *_TIME,
+    ]
+)
+_FLOAT_ARRAY = "std_msgs/msg/Float32MultiArray"
 _POINT_CLOUD_MSGDEF = "\n".join(
     [
         "std_msgs/Header header",
@@ -2587,3 +2601,284 @@ def test_a_corrupt_frame_without_opencv_blocks_nothing(tmp_path, monkeypatch):
     assert _readable_findings(report) == []
     assert readable.status == MetricStatus.NOT_APPLICABLE
     assert "kalanos[video]" in readable.evidence["reason"]
+
+
+def _write_messages(
+    path, topic: str, schema_name: str, msgdef: str, messages: list[dict]
+) -> None:
+    """Write an MCAP bag of one topic, its messages 10 ms apart.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    topic, schema_name, msgdef : str
+        The topic, its message type and its definition.
+    messages : list of dict
+        The messages, in order.
+    """
+
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        schema = writer.register_msgdef(schema_name, msgdef)
+        for i, message in enumerate(messages):
+            log_time = 2_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic=topic,
+                schema=schema,
+                message=message,
+                log_time=log_time,
+                publish_time=log_time,
+            )
+        writer.finish()
+
+
+def _write_scans(path, lengths: list[int]) -> None:
+    """Write a bag whose `/scan` messages hold `lengths` ranges each."""
+
+    _write_messages(
+        path,
+        "/scan",
+        _LASER_SCAN,
+        _LASER_SCAN_MSGDEF,
+        [
+            {
+                "header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "laser"},
+                "angle_min": 0.5 + i,
+                "ranges_offset": 1.0,
+                "ranges": [float(k % 7) for k in range(length)],
+            }
+            for i, length in enumerate(lengths)
+        ],
+    )
+
+
+def _read_one(path) -> tuple[Stream, list[LongArray]]:
+    """Read a one-topic bag as its stream and its long arrays."""
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+    return stream, episode.long_arrays
+
+
+def test_an_array_over_the_limit_gives_no_channels(tmp_path):
+    """Verify a 257-value array is left out and the topic's scalars are kept.
+
+    `ranges_offset` shares the array's prefix and is a field of its own.
+    """
+
+    path = tmp_path / "scan.mcap"
+    _write_scans(path, [257] * 3)
+
+    stream, long_arrays = _read_one(path)
+
+    assert [c.name for c in stream.channels] == ["angle_min", "ranges_offset"]
+    assert len(stream.timestamps) == 3
+    assert long_arrays == [
+        LongArray(feature="/scan", field="ranges", length=257, limit=256)
+    ]
+
+
+def test_an_array_at_the_limit_keeps_a_channel_per_value(tmp_path):
+    """Verify a 256-value array gives 256 channels typed by its field."""
+
+    path = tmp_path / "scan.mcap"
+    _write_scans(path, [256] * 3)
+
+    stream, long_arrays = _read_one(path)
+
+    ranges = [c for c in stream.channels if c.name != "ranges_offset"][1:]
+    assert [c.name for c in ranges] == [f"ranges_{i}" for i in range(256)]
+    assert {c.source_dtype for c in ranges} == {"float32"}
+    assert long_arrays == []
+
+
+def _joint_state(names: list[str], n_values: int) -> dict:
+    """Build one JointState with `n_values` positions and no velocity or effort."""
+
+    return {
+        "header": {"stamp": _STAMP, "frame_id": "base"},
+        "name": names,
+        "position": [float(i) for i in range(n_values)],
+        "velocity": [],
+        "effort": [],
+    }
+
+
+@pytest.mark.parametrize("kind", ["state", "trajectory"])
+def test_named_joints_are_kept_whatever_their_number(tmp_path, kind):
+    """Verify 300 named joints give 300 position channels."""
+
+    path = tmp_path / "joints.mcap"
+    names = [f"j{i}" for i in range(300)]
+    if kind == "state":
+        _write_messages(
+            path,
+            "/joints",
+            "sensor_msgs/msg/JointState",
+            _JOINT_STATE_MSGDEF,
+            [_joint_state(names, 300)] * 3,
+        )
+    else:
+        point = _point(positions=tuple(float(i) for i in range(300)))
+        _write_messages(
+            path,
+            "/joints",
+            "trajectory_msgs/msg/JointTrajectory",
+            _JOINT_TRAJECTORY_MSGDEF,
+            [_trajectory([point], tuple(names))] * 3,
+        )
+
+    stream, long_arrays = _read_one(path)
+
+    assert [c.name for c in stream.channels] == [f"position.{name}" for name in names]
+    assert long_arrays == []
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[], ["j"] * 300, [f"j{i}" for i in range(299)]],
+    ids=["no names", "one repeated name", "one name short"],
+)
+@pytest.mark.parametrize("kind", ["state", "trajectory"])
+def test_unnamed_joints_over_the_limit_are_left_out(tmp_path, caplog, kind, names):
+    """Verify 300 positions without a joint name each are left out and listed.
+
+    No warning says how the channels are named, since the stream has none.
+    """
+
+    path = tmp_path / "joints.mcap"
+    if kind == "state":
+        _write_messages(
+            path,
+            "/joints",
+            "sensor_msgs/msg/JointState",
+            _JOINT_STATE_MSGDEF,
+            [_joint_state(names, 300)] * 3,
+        )
+    else:
+        point = _point(positions=tuple(float(i) for i in range(300)))
+        _write_messages(
+            path,
+            "/joints",
+            "trajectory_msgs/msg/JointTrajectory",
+            _JOINT_TRAJECTORY_MSGDEF,
+            [_trajectory([point], tuple(names))] * 3,
+        )
+
+    with caplog.at_level(logging.WARNING):
+        stream, long_arrays = _read_one(path)
+
+    [warning] = _warnings(caplog)
+    assert "leaving them out: position (300)" in warning
+    assert stream.channels == []
+    assert len(stream.timestamps) == 3
+    assert long_arrays == [
+        LongArray(feature="/joints", field="position", length=300, limit=256)
+    ]
+
+
+def test_a_joint_state_with_scalar_fields_is_still_read(tmp_path):
+    """Verify a custom JointState holding one scalar per field keeps its channels."""
+
+    path = tmp_path / "scalar.mcap"
+    _write_messages(
+        path,
+        "/joint",
+        "sensor_msgs/msg/JointState",
+        "string[] name\nfloat64 position\nfloat64 velocity",
+        [{"name": ["a"], "position": 0.5, "velocity": 0.0}] * 3,
+    )
+
+    stream, _ = _read_one(path)
+
+    assert [c.name for c in stream.channels] == ["position", "velocity"]
+
+
+def test_a_topic_of_only_a_long_array_keeps_its_timestamps(tmp_path):
+    """Verify a topic with nothing but a long array is read and graded for timing."""
+
+    path = tmp_path / "tactile.mcap"
+    _write_messages(
+        path, "/tactile", _FLOAT_ARRAY, "float32[] data", [{"data": [0.5] * 1000}] * 3
+    )
+
+    stream, long_arrays = _read_one(path)
+    [episode] = grade(path).episodes
+    [graded] = episode.streams
+
+    assert (stream.kind, stream.channels, stream.payload) == (Kind.SERIES, [], None)
+    assert stream.timestamps.to_list() == pytest.approx([0.0, 0.01, 0.02])
+    assert [array.length for array in long_arrays] == [1000]
+    assert graded.metrics["monotonic_violations"].value == 0
+
+
+@pytest.mark.parametrize("lengths", [[10, 300, 10], [300, 10, 10]])
+def test_an_array_long_in_one_message_is_left_out_of_all(tmp_path, caplog, lengths):
+    """Verify a varying length never leaves the first few values graded."""
+
+    path = tmp_path / "scan.mcap"
+    _write_scans(path, lengths)
+
+    with caplog.at_level(logging.WARNING):
+        stream, long_arrays = _read_one(path)
+
+    assert [c.name for c in stream.channels] == ["angle_min", "ranges_offset"]
+    assert [array.length for array in long_arrays] == [300]
+    [warning] = _warnings(caplog)
+    assert "leaving them out: ranges (300)" in warning
+
+
+def test_retained_values_do_not_grow_with_array_length(tmp_path, monkeypatch):
+    """Verify what the adapter keeps depends on the message count
+    and not on the array length.
+
+    Both the rows held during the read and the final frame are counted.
+    """
+
+    held: list[int] = []
+    flatten = mcap_adapter._flatten
+
+    def counting(*args, **kwargs):
+        """Count the values of each row `_flatten` returns."""
+
+        row = flatten(*args, **kwargs)
+        held.append(len(row or ()))
+        return row
+
+    monkeypatch.setattr(mcap_adapter, "_flatten", counting)
+
+    def kept(length: int, n_messages: int) -> tuple[int, int]:
+        """The values held during the read, and those in the stream's frame."""
+
+        held.clear()
+        path = tmp_path / f"{length}x{n_messages}.mcap"
+        _write_scans(path, [length] * n_messages)
+        stream, _ = _read_one(path)
+        assert isinstance(stream.payload, FramePayload)
+        frame = stream.payload.frame
+        return sum(held), frame.width * frame.height
+
+    base = kept(1000, 10)
+
+    assert min(base) > 0
+    assert kept(2000, 10) == base
+    assert kept(1000, 20) == tuple(2 * n for n in base)
+
+
+def test_a_long_array_is_named_in_the_report(tmp_path):
+    """Verify one warning covers a topic across bags, with its longest length."""
+
+    _write_scans(tmp_path / "a.mcap", [300] * 3)
+    _write_scans(tmp_path / "b.mcap", [1081] * 3)
+
+    warnings = [
+        w.message
+        for w in grade(tmp_path).dataset_warnings
+        if w.code == "long_array_not_graded"
+    ]
+
+    assert warnings == [
+        "/scan: arrays over 256 values with no joint name per value were not graded, "
+        "in 2 of 2 episodes: ranges (up to 1081 values)"
+    ]

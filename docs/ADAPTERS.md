@@ -20,6 +20,8 @@ An adapter teaches Kalanos to read a format. It is the main extension point, and
 
 **A feature of unknown width goes in `Episode.unsized_features`.** When the format declares a feature whose width is unknown, such as a LeRobot shape of `[-1]`, and which names no channels, leave it out of the streams and list it in `Episode.unsized_features`. The pipeline then raises a `channel_count_undeclared` dataset warning naming it.
 
+**An array too long to grade per value goes in `Episode.long_arrays`.** Each channel is graded on its own, so an array such as a laser scan or an occupancy grid would add thousands of channels. Leave its values out of the streams, keep the feature's other channels and its timestamps, and add a `LongArray` with the feature, the array's path in it, its longest length and your limit. Keep an array whose values are named joints, whatever its length. The pipeline then raises a `long_array_not_graded` dataset warning naming it. The MCAP adapter's limit is 256 values.
+
 ## Clock and row-order contract
 
 Preserve recorded row order and timestamp/payload alignment. Use `clock_info` to state origin, source field, native unit/dtype, known epoch/domain and transforms; leave unknown facts unset. `native_timestamps` retains numeric source ticks for precise differencing. For frame counters with a known rate, `tick_period_s` states seconds per native tick. These raw arrays stay inside the analysis stream.

@@ -794,6 +794,29 @@ class ElementCountCheck(BaseModel):
         }
 
 
+class LongArray(BaseModel):
+    """A numeric array an adapter left out of the streams for its length.
+
+    Attributes
+    ----------
+    feature : str
+        The stream's name in the source, such as an MCAP topic.
+    field : str
+        The array's dotted path inside the feature.
+    length : int
+        The most values one sample of the episode holds.
+    limit : int
+        The most values the adapter reads as one channel each.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    feature: str
+    field: str
+    length: int
+    limit: int
+
+
 class DoneFlagCheck(BaseModel):
     """The flag an episode's last row carries to mark the end of the episode.
 
@@ -970,6 +993,10 @@ class Episode(BaseModel):
         The series features the source declares with no fixed width and no channel
         names, which were not read as streams.
         Empty when every declared series feature was read.
+    long_arrays : list[LongArray]
+        The numeric arrays left out of the streams because they hold more values
+        than the adapter reads as channels and carry no name per value.
+        Empty when every array was read.
     non_text_tasks : list[str]
         The task values the source stored that are not text, which were not read as
         instructions. Empty when every stored task is text.
@@ -987,6 +1014,7 @@ class Episode(BaseModel):
     element_count_check: ElementCountCheck | None = None
     done_flag_check: DoneFlagCheck | None = None
     unsized_features: list[str] = Field(default_factory=list)
+    long_arrays: list[LongArray] = Field(default_factory=list)
     non_text_tasks: list[str] = Field(default_factory=list)
 
     @property
