@@ -1,4 +1,9 @@
-"""Default command tracking for action channels paired with same-named state."""
+"""Default command tracking for action channels paired with same-named state.
+
+Streams with identical timestamps are compared row for row.
+Streams on one declared clock domain are compared by nearest time.
+Any other pair is unavailable.
+"""
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
 # ░█░░░░█░░█▀▄░█▀▄░█▀█░█▀▄░░█░░█▀▀░▀▀█
@@ -9,7 +14,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 # External
 import polars as pl
@@ -35,6 +40,10 @@ ID_PREFIX = "paired:"
 MAX_SAMPLES = 200
 FORMULA = (
     "mean |action - state| over rows where both are finite, same source row, no lag"
+)
+FORMULA_NEAREST = (
+    "mean |action - state| over action samples, each with the state sample nearest"
+    " in time within one state sample interval, no lag"
 )
 PAIRING = "same channel name in the same source table"
 INTERPRETATION = (
@@ -135,6 +144,59 @@ def _column(stream: Stream, channel: Channel) -> pl.DataFrame:
     return pl.DataFrame({"row": rows, "value": values.cast(pl.Float64)})
 
 
+def _nearest_join(
+    action: tuple[Stream, Channel], state: tuple[Stream, Channel]
+) -> tuple[pl.DataFrame, int, float]:
+    """Join each action sample to the state sample nearest in time.
+
+    Parameters
+    ----------
+    action : tuple[Stream, Channel]
+        The action stream and channel.
+    state : tuple[Stream, Channel]
+        The position state stream and channel, on the action's clock domain.
+
+    Returns
+    -------
+    tuple[pl.DataFrame, int, float]
+        Columns `row` (the action's source row), `value` and `value_state`,
+        one row per action sample with a finite state sample within the tolerance;
+        the number of action samples; and the tolerance in seconds,
+        one median state sample interval.
+
+    Raises
+    ------
+    Unavailable
+        If either channel cannot be read,
+        or the state has fewer than two distinct sample times.
+    """
+
+    def timed(stream: Stream, channel: Channel) -> pl.DataFrame:
+        frame = _column(stream, channel).with_columns(
+            time=stream.timestamps.cast(pl.Float64)
+        )
+        # `join_asof` needs both sides sorted on the key.
+        return frame.sort("time")
+
+    commanded = timed(*action)
+    measured = timed(*state)
+    steps = measured["time"].diff().filter(measured["time"].diff() > 0)
+    if steps.is_empty():
+        raise Unavailable("state has fewer than two distinct sample times")
+    tolerance = float(cast(float, steps.median()))
+    # A missing reading must not hide a finite one within the tolerance,
+    # so the tolerance comes from every sample and the join from the finite ones.
+    joined = commanded.join_asof(
+        measured.filter(pl.col("value").is_finite()).select(
+            "time", pl.col("value").alias("value_state")
+        ),
+        on="time",
+        strategy="nearest",
+        tolerance=tolerance,
+    ).drop_nulls("value_state")
+    return joined.select("row", "value", "value_state"), commanded.height, tolerance
+
+
 def _runs(flags: list[bool]) -> list[tuple[int, int]]:
     """Group consecutive set positions into half-open ranges.
 
@@ -207,7 +269,11 @@ def _measure(
     state: tuple[Stream, Channel],
     threshold: float | None,
 ) -> DiagnosticResult:
-    """Compare one action channel with its paired state channel, row for row.
+    """Compare one action channel with its paired state channel.
+
+    Identical timestamps join by source row.
+    Different timestamps on one clock domain join by nearest time,
+    within one state sample interval.
 
     Parameters
     ----------
@@ -232,14 +298,35 @@ def _measure(
     Raises
     ------
     Unavailable
-        If either channel cannot be read as numeric values in source row order.
+        If either channel cannot be read as numeric values in source row order,
+        or the streams have different timestamps and no shared clock domain.
     """
 
-    commanded = _column(*action)
-    measured = _column(*state)
+    action_stream, state_stream = action[0], state[0]
+    alignment: dict[str, Any] = {}
+    if action_stream.timestamps.equals(state_stream.timestamps, check_names=False):
+        commanded = _column(*action)
+        paired = commanded.join(_column(*state), on="row", how="inner", suffix="_state")
+        action_samples = commanded.height
+    else:
+        action_clock, state_clock = action_stream.clock_info, state_stream.clock_info
+        if (
+            action_clock is None
+            or state_clock is None
+            or not action_clock.domain
+            or action_clock.domain != state_clock.domain
+        ):
+            raise Unavailable(
+                "action and state have different timestamps and no shared clock domain"
+            )
+        paired, action_samples, tolerance = _nearest_join(action, state)
+        alignment = {
+            "formula": FORMULA_NEAREST,
+            "alignment": "nearest_time",
+            "tolerance_s": tolerance,
+        }
     joined = (
-        commanded.join(measured, on="row", how="inner", suffix="_state")
-        .filter(pl.col("value").is_finite() & pl.col("value_state").is_finite())
+        paired.filter(pl.col("value").is_finite() & pl.col("value_state").is_finite())
         .sort("row")
         .with_columns((pl.col("value") - pl.col("value_state")).alias("error"))
         .with_columns(pl.col("error").abs().alias("abs_error"))
@@ -290,13 +377,14 @@ def _measure(
             "max_abs_error": float(stats["max"]),
             "signed_error_mean": float(stats["signed"]),
             "matched_samples": matched,
-            "unmatched_samples": commanded.height - matched,
+            "unmatched_samples": action_samples - matched,
             "native_unit": state_binding.unit if state_binding else None,
             "threshold": threshold,
         },
         evidence={
             "formula": FORMULA,
             "pairing": PAIRING,
+            **alignment,
             "interpretation": INTERPRETATION,
             "samples": samples,
         },
@@ -312,6 +400,10 @@ def paired_tracking(
 
     An action channel pairs with the one position state channel of the same name
     read from the same source table.
+    Streams with identical timestamps are compared row for row;
+    streams with different timestamps on one clock domain are compared
+    by the state sample nearest in time, within one state sample interval;
+    any other pair is unavailable.
     No lag, unit conversion or channel remapping is applied,
     so the error is in the channels' native units.
 
@@ -429,6 +521,7 @@ class _Totals:
 
     subject: dict[str, Any]
     native_unit: str | None
+    method: dict[str, Any]
     weighted: float = 0.0
     matched: int = 0
     episodes: int = 0
@@ -483,7 +576,14 @@ class PairedRollup:
         if totals is None:
             # One pair pools rows from every table the dataset is split over.
             subject = {**result.subject, "source_path": None}
-            totals = _Totals(subject=subject, native_unit=m["native_unit"])
+            method = {
+                k: v
+                for k, v in result.evidence.items()
+                if k in ("formula", "pairing", "alignment")
+            }
+            totals = _Totals(
+                subject=subject, native_unit=m["native_unit"], method=method
+            )
             self._totals[result.id] = totals
         totals.weighted += m["mean_abs_error"] * m["matched_samples"]
         totals.matched += m["matched_samples"]
@@ -531,11 +631,7 @@ class PairedRollup:
                         "threshold": self._threshold,
                         "native_unit": totals.native_unit,
                     },
-                    evidence={
-                        "formula": FORMULA,
-                        "pairing": PAIRING,
-                        "samples": totals.worst_samples,
-                    },
+                    evidence={**totals.method, "samples": totals.worst_samples},
                     consequence="report_only",
                 )
             )

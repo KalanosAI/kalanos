@@ -1943,6 +1943,22 @@ def test_findings_on_different_clock_domains_stay_apart():
     assert _merge_shared_timelines(findings, [first, second]) == findings
 
 
+def test_findings_on_one_clock_with_different_timestamps_stay_apart():
+    """Verify streams on one clock sampled at other times keep their own findings."""
+
+    first = _timeline_stream("robot.joint.position", _CLOCK)
+    second = _timeline_stream("robot.gripper.width", _CLOCK)
+    second = second.model_copy(
+        update={"timestamps": pl.Series([0.005, 0.105, 0.105, 0.205])}
+    )
+    findings = [
+        _order_finding(first, indices=[2]),
+        _order_finding(second, indices=[2]),
+    ]
+
+    assert _merge_shared_timelines(findings, [first, second]) == findings
+
+
 def test_a_stream_without_clock_information_keeps_its_finding():
     """Verify a stream with no clock information is never merged into another."""
 

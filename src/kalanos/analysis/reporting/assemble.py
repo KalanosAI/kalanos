@@ -11,6 +11,7 @@ and hands each level exactly what the stage below expects.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import hashlib
 import logging
 import re
 import zlib
@@ -950,7 +951,7 @@ def _merge_shared_timelines(
     """Keep one finding for streams that share one timeline, for the metrics listed.
 
     Two findings merge when their metric is in `ONE_FINDING_PER_CLOCK`,
-    their streams carry the same clock `domain` and `source_field`,
+    their streams carry the same clock `domain`, `source_field` and timestamps,
     and they report the same value with the same evidence.
     The first one stays where it was and lists the others under `shared_by`.
 
@@ -967,13 +968,17 @@ def _merge_shared_timelines(
         `findings` in the same order, without the merged ones.
     """
 
-    timelines: dict[tuple[str, str | None, str | None], tuple[str, str]] = {}
+    timelines: dict[tuple[str, str | None, str | None], tuple[str, str, bytes]] = {}
     for stream in streams:
         clock = stream.clock_info
         if clock is None or clock.domain is None or clock.source_field is None:
             continue
         location = (stream.taxonomy_type, stream.source_field, stream.instance)
-        timelines[location] = (clock.domain, clock.source_field)
+        # Every topic of a bag can share one domain, so the samples tell them apart.
+        digest = hashlib.blake2b(
+            stream.timestamps.to_numpy().tobytes(), digest_size=16
+        ).digest()
+        timelines[location] = (clock.domain, clock.source_field, digest)
 
     kept: list[Finding] = []
     shared: dict[tuple[Any, ...], tuple[int, list[dict[str, str | None]]]] = {}

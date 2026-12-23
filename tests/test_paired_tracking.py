@@ -15,7 +15,12 @@ from diagnostics_helpers import episode, signal
 
 # Internal
 import kalanos
-from kalanos.analysis.diagnostics.paired import PairedRollup, paired_tracking
+from kalanos.analysis.diagnostics.paired import (
+    FORMULA,
+    FORMULA_NEAREST,
+    PairedRollup,
+    paired_tracking,
+)
 from kalanos.analysis.models.binding import (
     Bundle,
     CommandSemantics,
@@ -45,8 +50,10 @@ def _stream(
     quantity: Quantity = Quantity.POSITION,
     command: str = "none",
     unit: str | None = "rad",
+    times: Sequence[float] | None = None,
+    domain: str | None = "fixture",
 ) -> Stream:
-    """One single-channel stream named `value`, typed and bound as given.
+    """One single-channel stream, typed and bound as given.
 
     Parameters
     ----------
@@ -62,6 +69,10 @@ def _stream(
         The binding's command semantics.
     unit : str or None
         The binding's unit.
+    times : Sequence[float] or None
+        The timestamps; `None` for 100 Hz rows from 0.
+    domain : str or None
+        The clock domain.
 
     Returns
     -------
@@ -69,7 +80,7 @@ def _stream(
         The stream.
     """
 
-    stream = signal(feature, values)
+    stream = signal(feature, values, times)
     binding = stream.channels[0].binding
     assert binding is not None
     binding = binding.model_copy(
@@ -81,7 +92,14 @@ def _stream(
         }
     )
     channel = stream.channels[0].model_copy(update={"binding": binding})
-    return stream.model_copy(update={"taxonomy_type": taxonomy, "channels": [channel]})
+    assert stream.clock_info is not None
+    return stream.model_copy(
+        update={
+            "taxonomy_type": taxonomy,
+            "channels": [channel],
+            "clock_info": stream.clock_info.model_copy(update={"domain": domain}),
+        }
+    )
 
 
 def _action(values: Sequence[float], **updates: object) -> Stream:
@@ -325,6 +343,155 @@ def test_no_state_channels_emits_nothing():
     """An episode with actions and no position state gets no paired result."""
 
     assert paired_tracking(episode(_action([1.0] * 10)), _review(0.5)) == []
+
+
+def _clocked(
+    action_times: Sequence[float], state_times: Sequence[float], error: float
+) -> Episode:
+    """An episode whose action leads a state ramp by `error`, each on its own times.
+
+    Parameters
+    ----------
+    action_times : Sequence[float]
+        The action's timestamps.
+    state_times : Sequence[float]
+        The state's timestamps.
+    error : float
+        The constant action minus state, at the same time.
+
+    Returns
+    -------
+    Episode
+        The episode, both streams on the `fixture` clock domain.
+    """
+
+    return episode(
+        _action([t + error for t in action_times], times=action_times),
+        _stream("state", list(state_times), times=state_times),
+    )
+
+
+def test_streams_on_one_clock_are_matched_by_nearest_time():
+    """A 50 Hz command against 100 Hz state, 3 ms off, meets its nearest reading."""
+
+    action_times = [0.003 + i / 50 for i in range(50)]
+    state_times = [i / 100 for i in range(100)]
+    # The state is a step per sample, so the nearest reading is exact.
+    state = _stream("state", [round(t, 2) for t in state_times], times=state_times)
+    action = _action([round(t, 2) + 0.25 for t in action_times], times=action_times)
+
+    (result,) = paired_tracking(episode(action, state), _review(None))
+
+    assert result.availability == Availability.COMPUTED
+    assert result.measurements["mean_abs_error"] == pytest.approx(0.25)
+    assert result.measurements["matched_samples"] == 50
+    assert result.measurements["unmatched_samples"] == 0
+    assert result.evidence["alignment"] == "nearest_time"
+    assert result.evidence["formula"] == FORMULA_NEAREST
+    assert result.evidence["tolerance_s"] == pytest.approx(0.01)
+
+
+def test_nearest_time_matching_sorts_interleaved_samples():
+    """Samples out of time order still find their nearest reading."""
+
+    action_times = [0.02, 0.0, 0.04, 0.01, 0.03]
+    state_times = [0.035, 0.005, 0.025, 0.015]
+
+    (result,) = paired_tracking(_clocked(action_times, state_times, 0.0), _review(None))
+
+    assert result.availability == Availability.COMPUTED
+    assert result.measurements["matched_samples"] == 5
+    assert result.measurements["mean_abs_error"] == pytest.approx(0.005)
+    rows = [sample["source_row"] for sample in result.evidence["samples"]]
+    assert rows == sorted(rows)
+
+
+def test_action_samples_outside_the_state_are_unmatched():
+    """Action samples further than one state interval from any reading are counted."""
+
+    state_times = [i / 100 for i in range(100)]
+    action_times = [i / 100 + 0.003 for i in range(150)]
+
+    (result,) = paired_tracking(_clocked(action_times, state_times, 0.1), _review(None))
+
+    # The last reading is at 0.99 s, so the action at 1.003 s is already too far.
+    assert result.measurements["unmatched_samples"] == 50
+    assert result.measurements["matched_samples"] == 100
+
+
+def test_a_missing_reading_does_not_hide_a_finite_one_in_time():
+    """A NaN reading nearest a command leaves it to the finite reading next to it."""
+
+    state_times = [i / 100 for i in range(100)]
+    action_times = [i / 50 for i in range(50)]
+    # Every reading at a command's own time is missing; its neighbours are 10 ms away.
+    state = [float("nan") if i % 2 == 0 else 0.0 for i in range(100)]
+
+    (result,) = paired_tracking(
+        episode(
+            _action([0.5] * 50, times=action_times),
+            _stream("state", state, times=state_times),
+        ),
+        _review(None),
+    )
+
+    assert result.availability == Availability.COMPUTED
+    assert result.measurements["mean_abs_error"] == 0.5
+    assert result.measurements["matched_samples"] == 50
+    assert result.evidence["tolerance_s"] == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize(
+    ("action_domain", "state_domain"),
+    [(None, "fixture"), ("fixture", None), (None, None), ("one", "other")],
+)
+def test_streams_with_different_timestamps_and_no_shared_clock_are_unavailable(
+    action_domain: str | None, state_domain: str | None
+):
+    """Different timestamps on no common clock cannot be lined up."""
+
+    times = [i / 100 for i in range(10)]
+    shifted = [t + 0.003 for t in times]
+
+    (result,) = paired_tracking(
+        episode(
+            _action([1.0] * 10, times=shifted, domain=action_domain),
+            _stream("state", [0.0] * 10, times=times, domain=state_domain),
+        ),
+        _review(None),
+    )
+
+    assert result.availability == Availability.UNAVAILABLE
+    assert result.reason == (
+        "action and state have different timestamps and no shared clock domain"
+    )
+
+
+def test_identical_timestamps_keep_the_row_join_evidence():
+    """A row-for-row pair states no alignment, as before."""
+
+    (result,) = paired_tracking(_offset(10, 0.5), _review(None))
+
+    assert result.evidence["formula"] == FORMULA
+    assert "alignment" not in result.evidence
+    assert "tolerance_s" not in result.evidence
+
+
+def test_rollup_keeps_the_pairs_method():
+    """The dataset result states the join its episodes used."""
+
+    review = _review(None)
+    rollup = PairedRollup(review)
+    times = [i / 100 for i in range(20)]
+    rollup.add(
+        paired_tracking(_clocked([t + 0.003 for t in times], times, 0.1), review)[0]
+    )
+
+    (dataset,) = rollup.results()
+
+    assert dataset.evidence["formula"] == FORMULA_NEAREST
+    assert dataset.evidence["alignment"] == "nearest_time"
+    assert "tolerance_s" not in dataset.evidence
 
 
 # ░█▀▀░█▀█░█▀▄░░░▀█▀░█▀█░░░█▀▀░█▀█░█▀▄

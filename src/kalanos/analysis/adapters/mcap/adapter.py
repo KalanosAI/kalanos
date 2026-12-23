@@ -13,10 +13,12 @@ TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import itertools
 import logging
 import re
+import statistics
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from typing import Any
 
 # External
@@ -106,9 +108,17 @@ _CAPTURE_STAMPED = frozenset({IMAGE, COMPRESSED_IMAGE, "sensor_msgs/msg/PointClo
 # A JointTrajectory point holds up to four commanded quantities, typed by field.
 # Positions take the topic's type, as a JointState's position does.
 _JOINT_TRAJECTORY = "trajectory_msgs/msg/JointTrajectory"
+# Each point field's channel prefix, in a JointState's words:
+# command tracking pairs a command with the state channel of the same name.
+_TRAJECTORY_CHANNELS: dict[str, str] = {
+    "positions": "position",
+    "velocities": "velocity",
+    "accelerations": "acceleration",
+    "effort": "effort",
+}
 _TRAJECTORY_FIELDS: dict[str, str] = {
-    "velocities": "action.joint_velocity_command",
-    "accelerations": "action.joint_acceleration_command",
+    "velocity": "action.joint_velocity_command",
+    "acceleration": "action.joint_acceleration_command",
     "effort": "action.joint_torque_command",
 }
 # JointTrajectoryPoint declares all four arrays `float64[]`.
@@ -118,7 +128,7 @@ _TRAJECTORY_DTYPE = "float64"
 # and its other fields' types.
 _PER_JOINT_FIELDS: dict[str, tuple[str, str, dict[str, str]]] = {
     _JOINT_STATE: ("name", "position", _JOINT_STATE_FIELDS),
-    _JOINT_TRAJECTORY: ("joint_names", "positions", _TRAJECTORY_FIELDS),
+    _JOINT_TRAJECTORY: ("joint_names", "position", _TRAJECTORY_FIELDS),
 }
 
 # A depth image is recognised by its encoding, whatever the topic is called.
@@ -328,7 +338,8 @@ def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]
     list[tuple[int or None, dict[str, float]]]
         One entry per point, in message order: its `time_from_start` in nanoseconds,
         and its `positions`, `velocities`, `accelerations` and `effort` values
-        named `<field>_<index>`. Empty for a message with no points.
+        named `<channel>_<index>` after `_TRAJECTORY_CHANNELS`.
+        Empty for a message with no points.
     """
 
     points = []
@@ -336,8 +347,8 @@ def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]
         offset = getattr(point, "time_from_start", None)
         offset_ns = None if offset is None else offset.sec * _NS_PER_S + offset.nanosec
         row = {
-            f"{field}_{index}": float(value)
-            for field in ("positions", *_TRAJECTORY_FIELDS)
+            f"{channel}_{index}": float(value)
+            for field, channel in _TRAJECTORY_CHANNELS.items()
             for index, value in enumerate(getattr(point, field, ()))
         }
         points.append((offset_ns, row))
@@ -594,6 +605,52 @@ def _taxonomy_type(schema_name: str, topic: str, dictionary: Dictionary) -> str:
     return next(filter(None, matches), f"{UNMAPPED_TAXONOMY_PREFIX}.{topic}")
 
 
+# `log_time` is the recorder's clock for every topic in a bag.
+# A header stamp or a `publish_time` comes from the sender's clock,
+# which on another host or on sim time sits at some offset from it
+# that nearest-time pairing can't see, so such a topic gets no domain.
+def _recorder_domain(
+    path: UPath, from_log: bool, stamps_ns: Sequence[int], log_ns: Sequence[int]
+) -> str | None:
+    """The clock domain of one topic: the bag's recorder clock, when it is on it.
+
+    Parameters
+    ----------
+    path : UPath
+        The bag the topic was read from, which names the domain.
+    from_log : bool
+        Whether the topic is timed by `log_time`.
+    stamps_ns : Sequence[int]
+        Each message's timestamp on the topic's clock, in nanoseconds,
+        in source message order: its header stamp or its `publish_time`.
+        Read only when `from_log` is unset.
+    log_ns : Sequence[int]
+        Each message's `log_time`, aligned with `stamps_ns`.
+
+    Returns
+    -------
+    str or None
+        `<path>#recorder` for a `log_time` topic,
+        and for a topic of at least two messages
+        whose median `log_time` minus its own timestamp
+        lies in `[0, one median interval of its own timestamps)`;
+        `None` otherwise.
+    """
+
+    domain = f"{path}#recorder"
+    if from_log:
+        return domain
+    if len(stamps_ns) < 2:
+        return None
+    offset = statistics.median(
+        log - stamp for log, stamp in zip(log_ns, stamps_ns, strict=True)
+    )
+    steps = [b - a for a, b in itertools.pairwise(stamps_ns) if b > a]
+    if not steps:
+        return None
+    return domain if 0 <= offset < statistics.median(steps) else None
+
+
 def _topic_stream(
     topic: str,
     schema_name: str,
@@ -608,6 +665,7 @@ def _topic_stream(
     dtypes: dict[str, str] | None = None,
     image_encoding: str | None = None,
     joint_names: tuple[str, ...] | None = None,
+    clock_domain: str | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
 
@@ -646,6 +704,9 @@ def _topic_stream(
         the same in every message;
         `None` for a topic of another type,
         or whose joint names changed between messages.
+    clock_domain : str or None
+        The clock domain the episodes loop measured for this topic,
+        from `_recorder_domain`.
 
     Returns
     -------
@@ -697,8 +758,10 @@ def _topic_stream(
         source_field=field,
         native_unit="ns",
         native_dtype="int64" if from_header else "uint64",
-        # A shared numeric epoch does not prove cross-topic clock alignment.
-        epoch=None,  # MCAP permits arbitrary producer epochs, including boot time.
+        domain=clock_domain,
+        # Cross-topic alignment is stated by `domain`, which is measured;
+        # MCAP permits arbitrary producer epochs, including boot time.
+        epoch=None,
         transforms=[
             *(
                 [
@@ -1147,6 +1210,12 @@ class McapAdapter:
                             dtypes=_field_dtypes(schema_name, schema_text),
                             image_encoding=encoding_by_topic.get(topic),
                             joint_names=joint_names,
+                            clock_domain=_recorder_domain(
+                                path,
+                                not (from_header or from_publish),
+                                raw_stamps,
+                                logs,
+                            ),
                         )
                     )
 

@@ -388,10 +388,10 @@ def _trajectory_stream(path) -> Stream:
 
 
 def _first_joint_positions(stream: Stream) -> list[float]:
-    """Return a trajectory stream's `positions.a` values, one per sample."""
+    """Return a trajectory stream's `position.a` values, one per sample."""
 
     assert isinstance(stream.payload, FramePayload)
-    return stream.payload.frame["positions.a"].to_list()
+    return stream.payload.frame["position.a"].to_list()
 
 
 def _system_only_bag(path) -> None:
@@ -709,6 +709,100 @@ def _joint_state_views(path, dictionary: Dictionary | None = None) -> dict:
     [stream] = episode.streams
     views = typed_views(resolve_stream(stream, dictionary=dictionary))
     return {v.taxonomy_type: [c.name for c in v.channels] for v in views}
+
+
+def _write_timed_bag(
+    path, topics: list[tuple[str, str, str, list[tuple[int, int, dict]]]]
+) -> None:
+    """Write an MCAP bag whose messages each carry their own times.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the bag.
+    topics : list of (str, str, str, list of (int, int, dict))
+        Each topic as its name, message type and msgdef,
+        and its messages as log time and publish time in nanoseconds, and message.
+    """
+
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        for topic, schema_name, msgdef, messages in topics:
+            schema = writer.register_msgdef(schema_name, msgdef)
+            for log_time, publish_time, message in messages:
+                writer.write_message(
+                    topic=topic,
+                    schema=schema,
+                    message=message,
+                    log_time=log_time,
+                    publish_time=publish_time,
+                )
+        writer.finish()
+
+
+def _stamp(ns: int) -> dict:
+    """Split a time in nanoseconds into a ROS 2 `builtin_interfaces/Time`."""
+
+    sec, nanosec = divmod(ns, 1_000_000_000)
+    return {"sec": sec, "nanosec": nanosec}
+
+
+def _joint_state_messages(
+    n: int, period_ns: int, positions, offset_ns: int = 0
+) -> list[tuple[int, int, dict]]:
+    """JointState messages for joints `a` and `b`, stamped `offset_ns` before logging.
+
+    Parameters
+    ----------
+    n : int
+        How many messages.
+    period_ns : int
+        The time between two messages.
+    positions : Callable[[float], tuple[float, float]]
+        Each joint's position at a time in seconds from the first message.
+    offset_ns : int
+        `log_time - header.stamp` of every message.
+
+    Returns
+    -------
+    list of (int, int, dict)
+        Each message's log time, publish time and message.
+    """
+
+    out = []
+    for i in range(n):
+        log_time = 2_000_000_000 + i * period_ns
+        message = {
+            "header": {"stamp": _stamp(log_time - offset_ns), "frame_id": ""},
+            "name": ["a", "b"],
+            "position": list(positions(i * period_ns / 1e9)),
+            "velocity": [0.0, 0.0],
+            "effort": [0.0, 0.0],
+        }
+        out.append((log_time, log_time, message))
+    return out
+
+
+def _clock_domain(path, topic: str) -> str | None:
+    """Read a bag and return one topic's clock domain."""
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = [s for s in episode.streams if s.source_field == topic]
+    assert stream.clock_info is not None
+    return stream.clock_info.domain
+
+
+def _tracking(report: Report, topic: str) -> dict:
+    """Map each per-episode tracking result of one command topic by its channel name."""
+
+    assert report.diagnostics is not None
+    return {
+        d.subject["name"]: d
+        for d in report.diagnostics.results
+        if d.kind == "tracking"
+        and d.episode_id is not None
+        and d.subject["feature"] == topic
+    }
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -1134,13 +1228,13 @@ def test_a_joint_trajectory_topic_is_named_and_typed_by_joint(tmp_path, schema_n
     views = _joint_state_views(path)
 
     assert views == {
-        "action.joint_position_command": ["positions.a", "positions.b"],
-        "action.joint_velocity_command": ["velocities.a", "velocities.b"],
-        "action.joint_acceleration_command": ["accelerations.a", "accelerations.b"],
+        "action.joint_position_command": ["position.a", "position.b"],
+        "action.joint_velocity_command": ["velocity.a", "velocity.b"],
+        "action.joint_acceleration_command": ["acceleration.a", "acceleration.b"],
         "action.joint_torque_command": ["effort.a", "effort.b"],
     }
     channels = {c.name: c for c in _trajectory_stream(path).channels}
-    assert channels["positions.a"].source_dtype == "float64"
+    assert channels["position.a"].source_dtype == "float64"
 
 
 def test_a_joint_trajectory_with_only_positions_has_only_position_channels(tmp_path):
@@ -1153,7 +1247,7 @@ def test_a_joint_trajectory_with_only_positions_has_only_position_channels(tmp_p
     _write_trajectory_bag(path, messages)
 
     assert _joint_state_views(path) == {
-        "action.joint_position_command": ["positions.a", "positions.b"],
+        "action.joint_position_command": ["position.a", "position.b"],
     }
 
 
@@ -1286,7 +1380,7 @@ def test_trajectory_joint_names_that_change_keep_index_names(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         views = _joint_state_views(path)
 
-    assert views == {"action.joint_position_command": ["positions_0", "positions_1"]}
+    assert views == {"action.joint_position_command": ["position_0", "position_1"]}
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
     assert "changes its joint names" in warnings[0]
@@ -1325,11 +1419,210 @@ def test_a_map_on_a_joint_trajectory_topic_retypes_its_positions_only(tmp_path, 
     )
 
     assert {v.taxonomy_type: [c.name for c in v.channels] for v in views} == {
-        "proprio.joint_position": ["positions.a", "positions.b"],
-        "action.joint_velocity_command": ["velocities.a", "velocities.b"],
-        "action.joint_acceleration_command": ["accelerations.a", "accelerations.b"],
+        "proprio.joint_position": ["position.a", "position.b"],
+        "action.joint_velocity_command": ["velocity.a", "velocity.b"],
+        "action.joint_acceleration_command": ["acceleration.a", "acceleration.b"],
         "action.joint_torque_command": ["effort.a", "effort.b"],
     }
+
+
+def test_a_log_time_topic_is_on_the_recorder_clock(tmp_path):
+    """Verify a topic timed by the recorder states the bag's recorder clock."""
+
+    path = tmp_path / "cmd.mcap"
+    _write_bag(path, [("/cmd_vel", "geometry_msgs/msg/Twist", _TWIST_MSGDEF, {})])
+
+    assert _clock_domain(path, "/cmd_vel") == f"{UPath(path)}#recorder"
+
+
+def test_a_header_topic_near_log_time_joins_the_recorder_clock(tmp_path):
+    """Verify header stamps that match the log time join the recorder clock."""
+
+    path = tmp_path / "s.mcap"
+    messages = _joint_state_messages(10, 10_000_000, lambda t: (t, t))
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                messages,
+            )
+        ],
+    )
+
+    assert _clock_domain(path, "/joint_states") == f"{UPath(path)}#recorder"
+
+
+@pytest.mark.parametrize(
+    ("n", "offset_ns"),
+    [(10, 5_000_000_000), (10, -5_000_000), (1, 0)],
+    ids=["five-seconds-behind", "ahead", "one-message"],
+)
+def test_a_header_topic_off_log_time_has_no_clock_domain(tmp_path, n, offset_ns):
+    """Verify a header clock that the log time can't vouch for states no domain."""
+
+    path = tmp_path / "s.mcap"
+    messages = _joint_state_messages(n, 10_000_000, lambda t: (t, t), offset_ns)
+    _write_timed_bag(
+        path,
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                messages,
+            )
+        ],
+    )
+
+    assert _clock_domain(path, "/joint_states") is None
+
+
+@pytest.mark.parametrize(
+    ("offset_ns", "domain"),
+    [(1_000_000, True), (1_000_000_000, False)],
+    ids=["one-millisecond-before-log", "one-second-before-log"],
+)
+def test_a_publish_time_topic_joins_the_recorder_clock_only_near_log_time(
+    tmp_path, offset_ns, domain
+):
+    """Verify a sender's publish time joins the recorder clock only near log time."""
+
+    path = tmp_path / "cmd.mcap"
+    messages = [
+        (2_000_000_000 + i * 10_000_000, 2_000_000_000 + i * 10_000_000 - offset_ns, {})
+        for i in range(3)
+    ]
+    _write_timed_bag(
+        path, [("/cmd_vel", "geometry_msgs/msg/Twist", _TWIST_MSGDEF, messages)]
+    )
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "publish_time"
+    assert _clock_domain(path, "/cmd_vel") == (
+        f"{UPath(path)}#recorder" if domain else None
+    )
+
+
+def test_a_joint_state_topic_raises_one_order_finding_for_its_views(tmp_path):
+    """Verify position, velocity and effort of one topic share one backwards stamp."""
+
+    (tmp_path / "bag").mkdir()
+    messages = _joint_state_messages(20, 10_000_000, lambda t: (t, -t))
+    # Message 10 is stamped before message 9, on every view of the topic.
+    log_time, publish_time, message = messages[10]
+    message["header"]["stamp"] = _stamp(log_time - 15_000_000)
+    _write_timed_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                messages,
+            )
+        ],
+    )
+
+    report = grade(tmp_path / "bag")
+    order = [
+        f for f in report.findings if f.metric_id.endswith(".monotonic_violations")
+    ]
+
+    assert len(order) == 1
+    assert {entry["stream"] for entry in order[0].evidence["shared_by"]} == {
+        "proprio.joint_velocity",
+        "proprio.joint_torque",
+    }
+
+
+def _state_ramp(t: float) -> tuple[float, float]:
+    """The positions `/joint_states` reads at `t` seconds: `a` rises, `b` falls."""
+
+    return (t, -t)
+
+
+def test_a_command_topic_is_tracked_against_joint_states(tmp_path):
+    """Verify a 50 Hz trajectory command meets 100 Hz joint state, joint by joint."""
+
+    (tmp_path / "bag").mkdir()
+    states = _joint_state_messages(100, 10_000_000, _state_ramp)
+    commands = []
+    for i in range(50):
+        log_time = 2_000_000_000 + i * 20_000_000
+        a, b = _state_ramp(i * 0.02)
+        point = _point(positions=(a + 0.1, b + 0.1), velocities=(1.0, -1.0))
+        commands.append((log_time, log_time, _trajectory([point])))
+    _write_timed_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                states,
+            ),
+            (
+                "/cmd",
+                "trajectory_msgs/msg/JointTrajectory",
+                _JOINT_TRAJECTORY_MSGDEF,
+                commands,
+            ),
+        ],
+    )
+
+    tracked = _tracking(grade(tmp_path / "bag"), "/cmd")
+
+    for name in ("position.a", "position.b"):
+        result = tracked[name]
+        assert result.availability == Availability.COMPUTED, result.reason
+        assert result.subject["state_feature"] == "/joint_states"
+        assert result.measurements["mean_abs_error"] == pytest.approx(0.1)
+        assert result.measurements["matched_samples"] == 50
+        assert result.evidence["alignment"] == "nearest_time"
+    # A velocity command has no position reading of its name to compare with.
+    for name in ("velocity.a", "velocity.b"):
+        assert tracked[name].availability == Availability.SKIPPED
+        assert tracked[name].reason == (
+            f"no position state channel named '{name}' in the same table"
+        )
+
+
+def test_a_mapped_joint_state_command_topic_is_tracked(tmp_path):
+    """Verify a JointState topic mapped as a command is compared with joint state."""
+
+    (tmp_path / "bag").mkdir()
+    states = _joint_state_messages(100, 10_000_000, _state_ramp)
+    commands = _joint_state_messages(
+        50, 20_000_000, lambda t: tuple(v + 0.1 for v in _state_ramp(t))
+    )
+    _write_timed_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                states,
+            ),
+            ("/joint_cmd", "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF, commands),
+        ],
+    )
+
+    report = grade(
+        tmp_path / "bag", mapping={"/joint_cmd": "action.joint_position_command"}
+    )
+    tracked = _tracking(report, "/joint_cmd")
+
+    for name in ("position.a", "position.b"):
+        result = tracked[name]
+        assert result.availability == Availability.COMPUTED, result.reason
+        assert result.subject["state_feature"] == "/joint_states"
+        assert result.measurements["mean_abs_error"] == pytest.approx(0.1)
 
 
 @pytest.mark.parametrize("folder", ["msg/", ""])
