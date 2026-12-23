@@ -948,6 +948,33 @@ def test_a_width_mismatch_warning_gets_a_channel_width_row(csv_report):
     assert not any(row.strip().startswith("channel width") for row in unwarned)
 
 
+def test_a_long_array_warning_gets_a_wrapped_long_arrays_row(csv_report):
+    """Verify arrays left out for their length render whole at the default width."""
+
+    message = (
+        "/scan: arrays over 256 values with no joint name per value were not graded, "
+        "in 1 of 1 episodes: intensities (up to 1081 values), "
+        "ranges (up to 1081 values)"
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="long_array_not_graded", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned), "Coverage")
+    start = next(i for i, r in enumerate(rows) if r.split()[:2] == ["long", "arrays"])
+    end = start + 1
+    while end < len(rows) and rows[end][:3].isspace():
+        end += 1
+    joined = " ".join(row.strip() for row in rows[start:end])
+
+    assert end - start > 1
+    assert joined.removeprefix("long arrays").strip() == message
+
+
 def test_a_non_text_task_warning_gets_an_instructions_row(csv_report):
     """Verify task values that are not text render as an instructions row."""
 

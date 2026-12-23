@@ -4,6 +4,9 @@ Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
 Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
 Image topics carry their frames lazily, decoded only when a camera check reads them.
+A numeric array gives one channel per value up to 256 values.
+A longer one is left out and listed in `Episode.long_arrays`,
+unless the message names a joint for each value.
 
 TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 """
@@ -48,6 +51,7 @@ from kalanos.analysis.models.domain import (
     Episode,
     FramePayload,
     Kind,
+    LongArray,
     OriginEvidence,
     Stream,
     TimestampDtype,
@@ -130,6 +134,12 @@ _PER_JOINT_FIELDS: dict[str, tuple[str, str, dict[str, str]]] = {
     _JOINT_STATE: ("name", "position", _JOINT_STATE_FIELDS),
     _JOINT_TRAJECTORY: ("joint_names", "position", _TRAJECTORY_FIELDS),
 }
+
+# The most values an array without joint names may hold to give a channel per value.
+# Each channel is graded on its own, which suits joints and small sensor pads.
+# Laser scans and maps are longer, and grading each beam or cell
+# exhausts memory and time.
+_ARRAY_LIMIT = 256
 
 # A depth image is recognised by its encoding, whatever the topic is called.
 _DEPTH_TAXONOMY = "extero.depth"
@@ -243,7 +253,96 @@ def _header_stamp_ns(decoded: Any) -> int | None:
     return nanoseconds or None
 
 
-def _flatten(decoded: Any, prefix: str = "") -> dict[str, float] | None:
+def _named_joint_fields(schema_name: str, decoded: Any) -> frozenset[str]:
+    """Find a message's fields that hold one value per named joint.
+
+    Parameters
+    ----------
+    schema_name : str
+        The message type.
+    decoded : Any
+        The decoded message.
+
+    Returns
+    -------
+    frozenset[str]
+        The fields, by channel prefix, whose values each have a joint name of their own.
+        A JointTrajectory field counts when every point leaves it empty or fills it.
+        Empty for another message type, or when the names are missing,
+        blank or repeated.
+    """
+
+    per_joint = _PER_JOINT_FIELDS.get(schema_name)
+    if per_joint is None:
+        return frozenset()
+    names_field, position_field, other_fields = per_joint
+    # A custom schema may reuse the type without some of its fields,
+    # or with a scalar where the standard one holds an array.
+    names = tuple(getattr(decoded, names_field, ()))
+    if not names or not _joint_names_usable(names):
+        return frozenset()
+    if schema_name == _JOINT_TRAJECTORY:
+        points = getattr(decoded, "points", [])
+        return frozenset(
+            channel
+            for field, channel in _TRAJECTORY_CHANNELS.items()
+            if all(len(getattr(p, field, ())) in (0, len(names)) for p in points)
+        )
+    return frozenset(
+        field
+        for field in (position_field, *other_fields)
+        if isinstance(values := getattr(decoded, field, None), list)
+        and len(values) == len(names)
+    )
+
+
+def _array_columns(
+    path: str, values: Sequence[Any], named: bool, long: dict[str, int]
+) -> dict[str, float]:
+    """Name a numeric array's values as columns, unless the array is too long.
+
+    Parameters
+    ----------
+    path : str
+        The array's column prefix.
+    values : Sequence[Any]
+        The array's values.
+    named : bool
+        Whether each value has a joint name, which exempts the array from the limit.
+    long : dict[str, int]
+        The longest length seen of each array left out, by column prefix;
+        updated when this one is.
+
+    Returns
+    -------
+    dict[str, float]
+        Each value under `<path>_<index>`; empty when the array is left out.
+    """
+
+    if not named and len(values) > _ARRAY_LIMIT:
+        long[path] = max(long.get(path, 0), len(values))
+        return {}
+    return {f"{path}_{index}": float(value) for index, value in enumerate(values)}
+
+
+def _is_element_of(column: str, arrays: Collection[str]) -> bool:
+    """Tell whether a column is one value of an array in `arrays`.
+
+    The index suffix is checked, so a scalar field such as `data_offset`
+    does not pass for a value of `data`.
+    """
+
+    path, _, index = column.rpartition("_")
+    return index.isdigit() and path in arrays
+
+
+def _flatten(
+    decoded: Any,
+    prefix: str = "",
+    *,
+    long: dict[str, int],
+    named: Collection[str] = (),
+) -> dict[str, float] | None:
     """Flatten a decoded ROS 2 message's numeric fields into named columns.
 
     Recurses into a nested field, naming each leaf by its dotted path;
@@ -256,6 +355,12 @@ def _flatten(decoded: Any, prefix: str = "") -> dict[str, float] | None:
         A decoded ROS 2 message, or one of its nested fields.
     prefix : str
         The dotted path from the message root to `decoded`.
+    long : dict[str, int]
+        The longest length seen of each array left out for its length, by dotted path;
+        updated with this message's.
+    named : Collection[str]
+        The fields of `decoded` exempt from the length limit,
+        from `_named_joint_fields`.
 
     Returns
     -------
@@ -274,14 +379,12 @@ def _flatten(decoded: Any, prefix: str = "") -> dict[str, float] | None:
             continue
         if isinstance(value, bool | int | float):
             row[path] = float(value)
-        elif isinstance(value, list) and all(
-            isinstance(item, bool | int | float) for item in value
-        ):
-            row.update(
-                {f"{path}_{index}": float(item) for index, item in enumerate(value)}
-            )
+        # An array holds one type, so its first value tells whether it is numeric.
+        elif isinstance(value, list):
+            if value and isinstance(value[0], bool | int | float):
+                row.update(_array_columns(path, value, path in named, long))
         elif nested_slots is not None:
-            nested = _flatten(value, prefix=f"{path}.")
+            nested = _flatten(value, prefix=f"{path}.", long=long)
             if nested is not None:
                 row.update(nested)
 
@@ -322,7 +425,9 @@ def _strings(decoded: Any, prefix: str = "") -> dict[str, str]:
     return found
 
 
-def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]]:
+def _trajectory_points(
+    decoded: Any, *, long: dict[str, int], named: Collection[str] = ()
+) -> list[tuple[int | None, dict[str, float]]]:
     """Read each point of a decoded JointTrajectory as its offset and its row.
 
     A custom schema may reuse the type name, so a missing field reads as empty,
@@ -332,6 +437,12 @@ def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]
     ----------
     decoded : Any
         A decoded `trajectory_msgs/msg/JointTrajectory`.
+    long : dict[str, int]
+        The longest length seen of each array left out for its length,
+        by channel prefix; updated with this message's.
+    named : Collection[str]
+        The channel prefixes exempt from the length limit,
+        from `_named_joint_fields`.
 
     Returns
     -------
@@ -346,11 +457,10 @@ def _trajectory_points(decoded: Any) -> list[tuple[int | None, dict[str, float]]
     for point in getattr(decoded, "points", []):
         offset = getattr(point, "time_from_start", None)
         offset_ns = None if offset is None else offset.sec * _NS_PER_S + offset.nanosec
-        row = {
-            f"{channel}_{index}": float(value)
-            for field, channel in _TRAJECTORY_CHANNELS.items()
-            for index, value in enumerate(getattr(point, field, ()))
-        }
+        row: dict[str, float] = {}
+        for field, channel in _TRAJECTORY_CHANNELS.items():
+            values = getattr(point, field, ())
+            row.update(_array_columns(channel, values, channel in named, long))
         points.append((offset_ns, row))
     return points
 
@@ -683,8 +793,9 @@ def _topic_stream(
         and for a JointState with a stable, usable `name` array.
     rows : list[dict[str, float]]
         Each message's flattened row, aligned index-for-index with
-        `stamps_ns`; empty for a blob-payload topic, which carries
-        timestamps but no channels.
+        `stamps_ns`; empty for a blob-payload topic
+        and for one whose only numbers are arrays left out for their length,
+        which carry timestamps but no channels.
     origin_ns : int
         The file's earliest message time, subtracted so the timestamps stay
         within float64 precision while every topic keeps a common zero.
@@ -712,7 +823,8 @@ def _topic_stream(
     -------
     Stream
         One stream, its `kind` a blob kind when `schema_name` names one.
-        An image topic carries a `BagImagePayload`; a point cloud carries no payload.
+        An image topic carries a `BagImagePayload`; a point cloud carries no payload,
+        and neither does a topic with no `rows`.
         A JointState topic's channels are named `<field>.<joint>`
         when its `name` array holds one distinct name per value,
         the same in every message.
@@ -790,6 +902,8 @@ def _topic_stream(
             taxonomy_type = _DEPTH_TAXONOMY
     elif blob_kind is not None:
         kind, payload, channels = blob_kind, None, []
+    elif not rows:
+        kind, payload, channels = Kind.SERIES, None, []
     else:
         index_names = list(rows[0].keys())
         dtypes = dict(dtypes or {})
@@ -925,6 +1039,9 @@ class McapAdapter:
         """Yield the file's one episode, its streams built from readable data topics.
 
         ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
+        An array of more than 256 values without a joint name for each,
+        in any message, gives no channel for the whole topic.
+        The topic keeps its other channels and its timestamps.
 
         Parameters
         ----------
@@ -1002,6 +1119,8 @@ class McapAdapter:
                 # `joint_names`, as its first message holds it,
                 # set to `None` once a later message differs.
                 joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
+                # Each topic's arrays left out for their length, to the longest seen.
+                long_by_topic: dict[str, dict[str, int]] = defaultdict(dict)
                 # Each channel's decoder, built from its schema on first use.
                 decoders: dict[int, Callable[[bytes], Any]] = {}
                 # Each topic whose schema or a message failed to decode, to the error.
@@ -1047,11 +1166,17 @@ class McapAdapter:
                             joint_names_by_topic[topic] = joint_names
                         elif joint_names_by_topic[topic] != joint_names:
                             joint_names_by_topic[topic] = None
-                    if schema_name == _JOINT_TRAJECTORY:
-                        trajectories_by_topic[topic].append(_trajectory_points(decoded))
-                    elif schema_name not in _BLOB_KINDS:
-                        rows_by_topic[topic].append(_flatten(decoded))
                     if schema_name not in _BLOB_KINDS:
+                        long = long_by_topic[topic]
+                        named = _named_joint_fields(schema_name, decoded)
+                        if schema_name == _JOINT_TRAJECTORY:
+                            trajectories_by_topic[topic].append(
+                                _trajectory_points(decoded, long=long, named=named)
+                            )
+                        else:
+                            rows_by_topic[topic].append(
+                                _flatten(decoded, long=long, named=named)
+                            )
                         held = strings_by_topic.get(topic)
                         if held is None:
                             strings_by_topic[topic] = dict(_strings(decoded))
@@ -1073,6 +1198,7 @@ class McapAdapter:
                         strings_by_topic,
                         encoding_by_topic,
                         joint_names_by_topic,
+                        long_by_topic,
                     ):
                         held.pop(topic, None)
                     logger.warning(
@@ -1083,6 +1209,7 @@ class McapAdapter:
                     )
 
                 streams = []
+                long_arrays: list[LongArray] = []
                 for topic in sorted(header_ns_by_topic):
                     schema_name, schema_text = readable[topic]
                     header_ns_list = header_ns_by_topic[topic]
@@ -1139,14 +1266,14 @@ class McapAdapter:
                             stamps_ns = raw_stamps
                             raw_rows = rows_by_topic[topic]
 
-                        first_row = raw_rows[0]
-                        if not first_row:
-                            logger.warning(
-                                "%s: topic %r flattened to nothing, skipping",
-                                path,
-                                topic,
-                            )
-                            continue
+                        # An array too long in one message is left out of them all,
+                        # so a varying length never leaves part of it graded.
+                        long = long_by_topic[topic]
+                        first_keys = [
+                            key
+                            for key in raw_rows[0] or ()
+                            if not _is_element_of(key, long)
+                        ]
                         # Channels stable across every message, in first-message order:
                         # a message-to-message key mismatch — say, `effort` arriving
                         # empty before a controller warms up — drops just that channel
@@ -1154,17 +1281,17 @@ class McapAdapter:
                         # cannot see, or the whole topic with it.
                         stable_keys = [
                             key
-                            for key in first_row
+                            for key in first_keys
                             if all(row is not None and key in row for row in raw_rows)
                         ]
-                        if not stable_keys:
+                        if not stable_keys and not long:
                             logger.warning(
                                 "%s: topic %r flattened to nothing, skipping",
                                 path,
                                 topic,
                             )
                             continue
-                        if len(stable_keys) != len(first_row):
+                        if len(stable_keys) != len(first_keys):
                             logger.warning(
                                 "%s: topic %r has a channel whose width changed "
                                 "across messages; keeping only the channels every "
@@ -1172,14 +1299,42 @@ class McapAdapter:
                                 path,
                                 topic,
                             )
-                        rows = [
-                            {key: row[key] for key in stable_keys}
-                            for row in raw_rows
-                            if row is not None
-                        ]
+                        if long:
+                            logger.warning(
+                                "%s: topic %r has arrays over %d values with no joint "
+                                "name per value, leaving them out: %s",
+                                path,
+                                topic,
+                                _ARRAY_LIMIT,
+                                ", ".join(
+                                    f"{field} ({length})"
+                                    for field, length in sorted(long.items())
+                                ),
+                            )
+                            long_arrays.extend(
+                                LongArray(
+                                    feature=topic,
+                                    field=field,
+                                    length=length,
+                                    limit=_ARRAY_LIMIT,
+                                )
+                                for field, length in sorted(long.items())
+                            )
+                        rows = (
+                            [
+                                {key: row[key] for key in stable_keys}
+                                for row in raw_rows
+                                if row is not None
+                            ]
+                            if stable_keys
+                            else []
+                        )
 
                     joint_names = joint_names_by_topic.get(topic)
-                    if topic in joint_names_by_topic and joint_names is None:
+                    if not rows:
+                        # No channel is left to name.
+                        pass
+                    elif topic in joint_names_by_topic and joint_names is None:
                         logger.warning(
                             "%s: topic %r changes its joint names across messages; "
                             "naming its channels by index",
@@ -1245,7 +1400,12 @@ class McapAdapter:
                     for field, value in held.items()
                     if (label := constant_label([value])) is not None
                 }
-                yield Episode(id=path.stem, streams=streams, labels=labels)
+                yield Episode(
+                    id=path.stem,
+                    streams=streams,
+                    labels=labels,
+                    long_arrays=long_arrays,
+                )
         except AdapterRefusal:
             raise
         except Exception as exc:

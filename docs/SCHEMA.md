@@ -9,9 +9,10 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | Field | Type | What it is |
 |---|---|---|
 | `DatasetWarning.code` | `"camera_not_checked"` | Takes a new value: a graded pixel check (`sharpness_score`, `exposure_shift_pct`, `corrupt_frame_pct` or `frozen_frame_pct`) was not applicable or unavailable on a camera. One warning per camera and reason. The message names the camera, the checks, how many of the graded episodes it affects and the metric's reason, as in `observation.images.up: not checked for freezes, in 2 of 2 episodes: no action stream to tell a frozen camera from an idle robot`. Feeds no score. |
+| `DatasetWarning.code` | `"long_array_not_graded"` | Takes a new value: a feature holds numeric arrays with more values than its adapter reads as channels, and no joint name per value. The `mcap` adapter reads up to 256. The arrays were not graded, and the feature's other channels and timestamps were. One warning per feature across the run. The message names the feature, the limit, how many of the graded episodes it affects and each array with its longest length, as in `/scan: arrays over 256 values with no joint name per value were not graded, in 1 of 1 episodes: ranges (up to 1081 values)`. Feeds no score. |
 | `skipped[].reason` | `"no_time_axis"` | Takes a new value: a `.json` file the `json` adapter found no time axis in, in a run that graded at least one episode through the `mcap` adapter and none through the `json` adapter. A file with one JSON object per line is read by the `jsonl` adapter, so it is never skipped this way and grading one doesn't change the rule. In any other run such a file stays in `unresolved` and `inventory.refused_sources`. |
 
-An 8.4.0 report loads unchanged: it holds no `camera_not_checked` warning, and lists a JSON file with no time axis beside graded bags in `unresolved` and `inventory.refused_sources`.
+An 8.4.0 report loads unchanged: it holds no `camera_not_checked` or `long_array_not_graded` warning, and lists a JSON file with no time axis beside graded bags in `unresolved` and `inventory.refused_sources`.
 
 ## Added in 8.4.0
 

@@ -982,6 +982,8 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
         a `channel count` row for each `channel_count_undeclared` dataset warning,
         a `channel width` row for each `channel_width_mismatch` dataset warning,
+        a `long arrays` row for each `long_array_not_graded` dataset warning,
+        wrapped onto further lines instead of cut,
         a row for each container hint warning, labelled by its kind,
         a `mapping` row when any stream type went unmapped,
         a `files` row when the run graded `--include`/`--exclude`,
@@ -1045,13 +1047,13 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     )
     # Wrapped after every row is added, since the right column's width depends on
     # the widest label.
-    not_checked = [
-        (len(pairs) + k, warning.message)
+    wrapped = [
+        (len(pairs) + k, "not checked", warning.message)
         for k, warning in enumerate(
             w for w in report.dataset_warnings if w.code == "camera_not_checked"
         )
     ]
-    pairs.extend(("not checked", "") for _ in not_checked)
+    pairs.extend((label, "") for _, label, _ in wrapped)
     pairs.extend(
         ("episode count", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
@@ -1077,6 +1079,14 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         for warning in report.dataset_warnings
         if warning.code == "channel_width_mismatch"
     )
+    long_arrays = [
+        (len(pairs) + k, "long arrays", warning.message)
+        for k, warning in enumerate(
+            w for w in report.dataset_warnings if w.code == "long_array_not_graded"
+        )
+    ]
+    pairs.extend((label, "") for _, label, _ in long_arrays)
+    wrapped.extend(long_arrays)
     pairs.extend(
         ("identical motion", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
@@ -1129,10 +1139,10 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
     pairs.append(("inventory", inventory))
 
     width = _right_width(pairs, ctx)
-    for index, message in reversed(not_checked):
+    for index, label, message in reversed(wrapped):
         lines = textwrap.wrap(message, max(width, 1)) or [message]
         pairs[index : index + 1] = [
-            ("not checked" if k == 0 else "", Text(line, style=theme.style("warn")))
+            (label if k == 0 else "", Text(line, style=theme.style("warn")))
             for k, line in enumerate(lines)
         ]
     return _rows(pairs, ctx)
