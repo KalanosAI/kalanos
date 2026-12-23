@@ -2,13 +2,12 @@
 
 Specification: https://mcap.dev/spec
 Each file is read as one episode, and each topic as one stream.
+Messages are read in three encodings: ROS 2 CDR, protobuf, and JSON with a schema.
 Topics ROS 2 writes for itself (logs, parameter events, clock, splits) are left out.
 Image topics carry their frames lazily, decoded only when a camera check reads them.
 A numeric array gives one channel per value up to 256 values.
 A longer one is left out and listed in `Episode.long_arrays`,
 unless the message names a joint for each value.
-
-TODO: decode encodings beyond CDR-encoded ROS 2 messages.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -22,7 +21,8 @@ import re
 import statistics
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Sequence
-from typing import Any
+from functools import partial
+from typing import Any, NamedTuple
 
 # External
 import polars as pl
@@ -35,6 +35,12 @@ from kalanos.analysis.adapters.mcap.images import (
     BagImagePayload,
     image_encoding,
     is_depth,
+)
+from kalanos.analysis.adapters.mcap.messages import (
+    MessageFields,
+    json_fields,
+    protobuf_dtypes,
+    protobuf_fields,
 )
 from kalanos.analysis.adapters.registry import adapter
 from kalanos.analysis.entry_points import MissingDependency
@@ -63,7 +69,9 @@ from kalanos.assets.dictionary import load_default_dictionary
 # Optional better error handling
 try:
     from mcap.reader import make_reader
+    from mcap.records import Schema
     from mcap.summary import Summary
+    from mcap_protobuf.decoder import DecoderFactory as ProtobufDecoderFactory
     from mcap_ros2.decoder import DecoderFactory
 except ImportError as exc:
     raise MissingDependency("kalanos", "mcap") from exc
@@ -159,11 +167,15 @@ _SYSTEM_TYPES = frozenset(
 # not one of its channels, so a field of this shape is consumed rather than flattened.
 _HEADER_SLOTS = ("stamp", "frame_id")
 
-# The only encoding pair this adapter can decode:
-# - CDR is the wire format ROS 2 messages are serialized with;
-# - ros2msg is the IDL dialect describing their layout.
+# Each message encoding this adapter decodes, with the schema encoding it needs:
+# - CDR is the wire format ROS 2 messages are serialized with,
+#   and ros2msg the IDL dialect describing their layout;
+# - a protobuf schema is the message's compiled descriptors;
+# - a JSON message needs no schema to be parsed, and is read only when it has one.
 _CDR = "cdr"
-_ROS2MSG = "ros2msg"
+_PROTOBUF = "protobuf"
+_JSON = "json"
+_SCHEMA_ENCODINGS = {_CDR: "ros2msg", _PROTOBUF: "protobuf", _JSON: "jsonschema"}
 
 # The ros2msg primitive types a decoded message carries as a number or a bool.
 _PRIMITIVES = frozenset(
@@ -183,36 +195,104 @@ _BLOCK_SEPARATOR = re.compile(r"^=+$")
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
-def _readable_channels(summary: Summary) -> dict[str, tuple[str, str]]:
-    """Map every topic this adapter can decode to its message type and schema text.
+class _ReadableTopic(NamedTuple):
+    """How to read one topic.
 
-    Everything else — a channel not encoded as CDR, or backed by a schema not
-    encoded as ros2msg — is dropped and logged at debug:
-    a protobuf topic sitting beside a ROS 2 one is ordinary, not a fault.
-    A type is returned in its `pkg/msg/Name` spelling, whichever one the bag uses.
+    Attributes
+    ----------
+    encoding : str
+        The topic's message encoding, a key of `_SCHEMA_ENCODINGS`.
+    schema_name : str
+        The message type; a ROS 2 type is in its `pkg/msg/Name` spelling,
+        whichever one the bag uses.
+    schema_text : str
+        A ROS 2 type's ros2msg text; empty for another encoding.
     """
 
-    readable: dict[str, tuple[str, str]] = {}
-    for channel in summary.channels.values():
+    encoding: str
+    schema_name: str
+    schema_text: str
+
+    @property
+    def ros2_type(self) -> str:
+        """The ROS 2 message type, or an empty string for another encoding.
+
+        Rules keyed on a message type assume the fields ROS 2 defines for it,
+        which a protobuf or JSON schema of the same name need not have.
+        """
+
+        return self.schema_name if self.encoding == _CDR else ""
+
+
+def _readable_channels(summary: Summary) -> dict[str, _ReadableTopic]:
+    """Map every topic this adapter can decode to how to read it.
+
+    When channels share a topic, one with messages decides how it is read.
+    """
+
+    counts = summary.statistics.channel_message_counts if summary.statistics else {}
+    readable: dict[str, _ReadableTopic] = {}
+    # A later channel replaces an earlier one, so idle channels come first.
+    for channel in sorted(
+        summary.channels.values(), key=lambda channel: counts.get(channel.id, 0) > 0
+    ):
         schema = summary.schemas.get(channel.schema_id)
-        if (
-            channel.message_encoding != _CDR
-            or schema is None
-            or schema.encoding != _ROS2MSG
-        ):
-            logger.debug(
-                "%r: message_encoding=%r schema_encoding=%r not decodable, skipping",
-                channel.topic,
-                channel.message_encoding,
-                schema.encoding if schema else None,
-            )
+        encoding = channel.message_encoding
+        if schema is None or schema.encoding != _SCHEMA_ENCODINGS.get(encoding):
             continue
-        # The text only fills `source_dtype`, so bad bytes must not refuse the file.
-        readable[channel.topic] = (
-            _long_type_name(schema.name),
-            schema.data.decode(errors="replace"),
+        ros2 = encoding == _CDR
+        readable[channel.topic] = _ReadableTopic(
+            encoding,
+            _long_type_name(schema.name) if ros2 else schema.name,
+            # The text only fills `source_dtype`, so bad bytes must not refuse the file.
+            schema.data.decode(errors="replace") if ros2 else "",
         )
     return readable
+
+
+def _unreadable_encodings(
+    summary: Summary, readable: Collection[str]
+) -> dict[int, tuple[str, str]]:
+    """Describe the encoding of every channel whose topic can't be decoded.
+
+    Parameters
+    ----------
+    summary : Summary
+        The file's summary.
+    readable : Collection[str]
+        The topics `_readable_channels` found.
+
+    Returns
+    -------
+    dict[int, tuple[str, str]]
+        Each channel's id to its topic and its encoding,
+        such as `ros1 with ros1msg schema` or `json without a schema`.
+    """
+
+    described: dict[int, tuple[str, str]] = {}
+    for channel in summary.channels.values():
+        if channel.topic in readable:
+            continue
+        schema = summary.schemas.get(channel.schema_id)
+        # MCAP allows both encodings to be left empty.
+        encoding = channel.message_encoding or "unnamed encoding"
+        described[channel.id] = (
+            channel.topic,
+            f"{encoding} without a schema"
+            if schema is None
+            else f"{encoding} with {schema.encoding or 'unnamed'} schema",
+        )
+    return described
+
+
+def _nothing_readable(summary: Summary) -> str:
+    """Say why a file with no decodable channel is refused, naming its encodings."""
+
+    found = {encoding for _, encoding in _unreadable_encodings(summary, ()).values()}
+    reason = "no channel this adapter can decode"
+    if not found:
+        return f"{reason}: the file declares none"
+    return f"{reason}; encodings found: {', '.join(sorted(found))}"
 
 
 def _decode_error(exc: Exception) -> str:
@@ -423,6 +503,105 @@ def _strings(decoded: Any, prefix: str = "") -> dict[str, str]:
         elif nested_slots is not None:
             found.update(_strings(value, prefix=f"{path}."))
     return found
+
+
+def _track_strings(
+    held: dict[str, str | None] | None, read: Callable[[], dict[str, str]]
+) -> dict[str, str | None]:
+    """Keep a topic's string fields that hold one value in every message so far.
+
+    Parameters
+    ----------
+    held : dict[str, str or None] or None
+        What the earlier messages held; `None` for the topic's first message.
+    read : Callable[[], dict[str, str]]
+        Reads this message's strings; not called once every held field has varied.
+
+    Returns
+    -------
+    dict[str, str or None]
+        The first message's fields,
+        each `None` once a later message differs or lacks it.
+    """
+
+    if held is None:
+        return dict(read())
+    if any(value is not None for value in held.values()):
+        strings = read()
+        for field, value in held.items():
+            if value is not None and strings.get(field) != value:
+                held[field] = None
+    return held
+
+
+def _fields_row(
+    fields: MessageFields, *, long: dict[str, int]
+) -> dict[str, float] | None:
+    """Name a protobuf or JSON message's numbers as columns, as `_flatten` does.
+
+    Parameters
+    ----------
+    fields : MessageFields
+        The message's fields.
+    long : dict[str, int]
+        The longest length seen of each array left out for its length, by dotted path;
+        updated with this message's.
+
+    Returns
+    -------
+    dict[str, float] or None
+        Every number, an array's values under `<path>_<index>`;
+        `None` when the message holds none.
+    """
+
+    row: dict[str, float] = {}
+    for path, value in fields.numbers.items():
+        if isinstance(value, list):
+            row.update(_array_columns(path, value, False, long))
+        else:
+            row[path] = float(value)
+    return row or None
+
+
+def _decoder_for(
+    expected: str, encoding: str, schema: Schema | None, factories: dict[str, Any]
+) -> Callable[[bytes], Any]:
+    """Build the decoder of one channel.
+
+    Parameters
+    ----------
+    expected : str
+        The encoding the channel's topic is read in.
+    encoding : str
+        The channel's own message encoding.
+    schema : Schema or None
+        The channel's schema.
+    factories : dict[str, Any]
+        The decoder factory of each encoding that decodes through a library.
+
+    Returns
+    -------
+    Callable[[bytes], Any]
+        Turns a message's bytes into a decoded message,
+        or into its `MessageFields` for JSON.
+
+    Raises
+    ------
+    ValueError
+        If the channel can't be decoded, or its encoding differs from its topic's:
+        two channels may share a topic, and their rows would not line up.
+    """
+
+    if encoding != expected:
+        raise ValueError(f"the topic mixes {expected} and {encoding} channels")
+    if schema is None or schema.encoding != _SCHEMA_ENCODINGS[expected]:
+        raise ValueError(f"no decoder for {encoding}")
+    if encoding == _JSON:
+        return json_fields
+    decoder = factories[encoding].decoder_for(encoding, schema)
+    if decoder is None:
+        raise ValueError(f"no decoder for {encoding}")
+    return decoder
 
 
 def _trajectory_points(
@@ -771,6 +950,8 @@ def _topic_stream(
     dictionary: Dictionary,
     source_path: UPath,
     *,
+    ros2: bool = True,
+    stamp_field: str = "header.stamp",
     from_publish: bool = False,
     dtypes: dict[str, str] | None = None,
     image_encoding: str | None = None,
@@ -788,7 +969,8 @@ def _topic_stream(
     stamps_ns : list[int]
         Each message's chosen timestamp, in nanoseconds, in source message order.
     from_header : bool
-        Whether `stamps_ns` came from `header.stamp` rather than `log_time`.
+        Whether `stamps_ns` came from the messages' own timestamp, `stamp_field`,
+        rather than `log_time`.
         A header stamp is read as capture time for the types in `_CAPTURE_STAMPED`,
         and for a JointState with a stable, usable `name` array.
     rows : list[dict[str, float]]
@@ -803,6 +985,11 @@ def _topic_stream(
         The taxonomy to resolve `schema_name` and `topic` against.
     source_path : UPath
         The file this stream was read from.
+    ros2 : bool
+        Whether `schema_name` is a ROS 2 type.
+        The rules of a ROS 2 type don't apply to another encoding's type of that name.
+    stamp_field : str
+        The message field a `from_header` stamp was read from.
     from_publish : bool
         Whether `stamps_ns` came from `publish_time` rather than `log_time`.
     dtypes : dict[str, str] or None
@@ -832,14 +1019,15 @@ def _topic_stream(
         its channels named `<field>.<joint>` and typed by field.
     """
 
+    ros2_type = schema_name if ros2 else ""
     timestamps = pl.Series(
         [(ns - origin_ns) / _NS_PER_S for ns in stamps_ns], dtype=pl.Float64
     )
     is_regular = regularity(entity_split_gaps([timestamps.to_list()])).is_regular
     captured = from_header and (
-        schema_name in _CAPTURE_STAMPED
+        ros2_type in _CAPTURE_STAMPED
         or (
-            schema_name == _JOINT_STATE
+            ros2_type == _JOINT_STATE
             and bool(joint_names)
             and _joint_names_usable(joint_names)
         )
@@ -854,11 +1042,7 @@ def _topic_stream(
         else ClockOrigin.LOG
     )
     field = (
-        "header.stamp"
-        if from_header
-        else "publish_time"
-        if from_publish
-        else "log_time"
+        stamp_field if from_header else "publish_time" if from_publish else "log_time"
     )
     clock_info = ClockInfo(
         origin=origin,
@@ -880,7 +1064,7 @@ def _topic_stream(
                     "add each point's time_from_start",
                     "drop points a later message replaces",
                 ]
-                if schema_name == _JOINT_TRAJECTORY
+                if ros2_type == _JOINT_TRAJECTORY
                 else []
             ),
             f"subtract log origin {origin_ns} ns",
@@ -889,8 +1073,8 @@ def _topic_stream(
     )
 
     taxonomy_type = _taxonomy_type(schema_name, topic, dictionary)
-    blob_kind = _BLOB_KINDS.get(schema_name)
-    if schema_name in (IMAGE, COMPRESSED_IMAGE):
+    blob_kind = _BLOB_KINDS.get(ros2_type)
+    if ros2_type in (IMAGE, COMPRESSED_IMAGE):
         kind, channels = Kind.IMAGE, []
         payload = BagImagePayload(
             path=source_path,
@@ -909,9 +1093,9 @@ def _topic_stream(
         dtypes = dict(dtypes or {})
         field_types: dict[str, str] = {}
         mapping: dict[str, str] = {}
-        if (per_joint := _PER_JOINT_FIELDS.get(schema_name)) is not None:
+        if (per_joint := _PER_JOINT_FIELDS.get(ros2_type)) is not None:
             _, position_field, other_fields = per_joint
-            if schema_name == _JOINT_TRAJECTORY:
+            if ros2_type == _JOINT_TRAJECTORY:
                 dtypes |= dict.fromkeys(
                     (position_field, *other_fields), _TRAJECTORY_DTYPE
                 )
@@ -983,7 +1167,7 @@ class McapAdapter:
         """Bid on any file starting with the MCAP magic number.
 
         Deliberately does not check whether any channel is decodable:
-        a protobuf-only MCAP is still an MCAP this adapter should claim
+        a ROS 1 MCAP is still an MCAP this adapter should claim
         and then refuse by name, rather than leave unclaimed.
 
         Returns
@@ -1014,15 +1198,17 @@ class McapAdapter:
         Raises
         ------
         AdapterRefusal
-            If `path` cannot be opened as MCAP,
+            If `path` cannot be opened as MCAP, has no summary section,
             or holds no channel this adapter can decode.
         """
 
         try:
             with path.open("rb") as handle:
                 summary = make_reader(handle).get_summary()
-                if summary is None or not _readable_channels(summary):
-                    raise AdapterRefusal(path, "no channel this adapter can decode")
+                if summary is None:
+                    raise AdapterRefusal(path, "no summary section found")
+                if not _readable_channels(summary):
+                    raise AdapterRefusal(path, _nothing_readable(summary))
                 return DatasetInfo(
                     adapter=self.name,
                     path=path,
@@ -1039,6 +1225,7 @@ class McapAdapter:
         """Yield the file's one episode, its streams built from readable data topics.
 
         ROS 2 system topics (logs, parameter events, clock, splits) are not decoded.
+        Topics in an encoding this adapter can't decode are skipped with one warning.
         An array of more than 256 values without a joint name for each,
         in any message, gives no channel for the whole topic.
         The topic keeps its other channels and its timestamps.
@@ -1072,23 +1259,42 @@ class McapAdapter:
         try:
             with path.open("rb") as handle:
                 reader = make_reader(handle)
-                factory = DecoderFactory()
+                factories = {
+                    _CDR: DecoderFactory(),
+                    _PROTOBUF: ProtobufDecoderFactory(),
+                }
                 summary = reader.get_summary()
                 if summary is None:
                     raise AdapterRefusal(path, "no summary section found")
 
                 readable = _readable_channels(summary)
                 if not readable:
-                    raise AdapterRefusal(path, "no channel this adapter can decode")
+                    raise AdapterRefusal(path, _nothing_readable(summary))
                 if summary.statistics is None:
                     raise AdapterRefusal(path, "no statistics section found")
 
                 system = {
                     topic
-                    for topic, (schema_name, _) in readable.items()
-                    if _type_key(schema_name) in _SYSTEM_TYPES
+                    for topic, how in readable.items()
+                    if _type_key(how.schema_name) in _SYSTEM_TYPES
                 }
                 counts = summary.statistics.channel_message_counts
+                skipped = sorted(
+                    {
+                        f"{topic} ({encoding})"
+                        for channel_id, (topic, encoding) in _unreadable_encodings(
+                            summary, readable
+                        ).items()
+                        if counts.get(channel_id, 0) > 0
+                    }
+                )
+                if skipped:
+                    logger.warning(
+                        "%s: skipping topics in encodings this adapter does not "
+                        "decode: %s",
+                        path,
+                        ", ".join(skipped),
+                    )
                 system_with_messages = sorted(
                     {
                         channel.topic
@@ -1121,6 +1327,10 @@ class McapAdapter:
                 joint_names_by_topic: dict[str, tuple[str, ...] | None] = {}
                 # Each topic's arrays left out for their length, to the longest seen.
                 long_by_topic: dict[str, dict[str, int]] = defaultdict(dict)
+                # Each protobuf or JSON topic's timestamp field, from its first message.
+                stamp_field_by_topic: dict[str, str | None] = {}
+                # Each protobuf topic's field types.
+                dtypes_by_topic: dict[str, dict[str, str]] = {}
                 # Each channel's decoder, built from its schema on first use.
                 decoders: dict[int, Callable[[bytes], Any]] = {}
                 # Each topic whose schema or a message failed to decode, to the error.
@@ -1133,27 +1343,52 @@ class McapAdapter:
                     topic = channel.topic
                     if topic in failed:
                         continue
-                    # Only the decoder calls are guarded: an error reading the file
-                    # itself must still refuse it through the handler below.
+                    how = readable[topic]
+                    fields: MessageFields | None = None
+                    row: dict[str, float] | None = None
+                    # Only the reading of a message is guarded: an error reading
+                    # the file itself must still refuse it through the handler below.
                     try:
                         decoder = decoders.get(channel.id)
                         if decoder is None:
-                            decoder = factory.decoder_for(
-                                channel.message_encoding, schema
+                            decoder = _decoder_for(
+                                how.encoding,
+                                channel.message_encoding,
+                                schema,
+                                factories,
                             )
-                            if decoder is None:
-                                raise ValueError(
-                                    f"no decoder for {channel.message_encoding}"
-                                )
                             decoders[channel.id] = decoder
                         decoded = decoder(message.data)
+                        if how.encoding == _PROTOBUF:
+                            fields = protobuf_fields(decoded)
+                            if topic not in dtypes_by_topic:
+                                dtypes_by_topic[topic] = protobuf_dtypes(
+                                    decoded.DESCRIPTOR
+                                )
+                        elif how.encoding == _JSON:
+                            fields = decoded
+                        if fields is not None:
+                            row = _fields_row(fields, long=long_by_topic[topic])
                     except Exception as exc:
                         failed[topic] = _decode_error(exc)
                         continue
-                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
                     log_time_by_topic[topic].append(message.log_time)
                     publish_time_by_topic[topic].append(message.publish_time)
-                    schema_name = readable[topic][0]
+                    if fields is not None:
+                        stamp_field, stamp_ns = fields.stamp or (None, None)
+                        held_field = stamp_field_by_topic.setdefault(topic, stamp_field)
+                        # Stamps from two fields would mix two clocks in one stream.
+                        header_ns_by_topic[topic].append(
+                            stamp_ns if stamp_field == held_field else None
+                        )
+                        rows_by_topic[topic].append(row)
+                        strings_by_topic[topic] = _track_strings(
+                            strings_by_topic.get(topic),
+                            lambda held=fields.strings: held,
+                        )
+                        continue
+                    header_ns_by_topic[topic].append(_header_stamp_ns(decoded))
+                    schema_name = how.schema_name
                     if (
                         schema_name in (IMAGE, COMPRESSED_IMAGE)
                         and topic not in encoding_by_topic
@@ -1177,14 +1412,9 @@ class McapAdapter:
                             rows_by_topic[topic].append(
                                 _flatten(decoded, long=long, named=named)
                             )
-                        held = strings_by_topic.get(topic)
-                        if held is None:
-                            strings_by_topic[topic] = dict(_strings(decoded))
-                        elif any(value is not None for value in held.values()):
-                            strings = _strings(decoded)
-                            for field, value in held.items():
-                                if value is not None and strings.get(field) != value:
-                                    held[field] = None
+                        strings_by_topic[topic] = _track_strings(
+                            strings_by_topic.get(topic), partial(_strings, decoded)
+                        )
 
                 # A topic that failed partway already holds some messages' data;
                 # it is dropped whole, so none of it may reach a stream or a label.
@@ -1199,6 +1429,8 @@ class McapAdapter:
                         encoding_by_topic,
                         joint_names_by_topic,
                         long_by_topic,
+                        stamp_field_by_topic,
+                        dtypes_by_topic,
                     ):
                         held.pop(topic, None)
                     logger.warning(
@@ -1211,7 +1443,7 @@ class McapAdapter:
                 streams = []
                 long_arrays: list[LongArray] = []
                 for topic in sorted(header_ns_by_topic):
-                    schema_name, schema_text = readable[topic]
+                    how = readable[topic]
                     header_ns_list = header_ns_by_topic[topic]
                     # A stream is on one clock or the other, never a mix:
                     # a single unset header stamp — common while a driver comes up —
@@ -1235,12 +1467,12 @@ class McapAdapter:
                     )
                     rows: list[dict[str, float]]
 
-                    if schema_name in _BLOB_KINDS:
+                    if how.ros2_type in _BLOB_KINDS:
                         stamps_ns = raw_stamps
                         rows = []
                     else:
                         raw_rows: list[dict[str, float] | None]
-                        if schema_name == _JOINT_TRAJECTORY:
+                        if how.ros2_type == _JOINT_TRAJECTORY:
                             expanded = _expand_trajectories(
                                 raw_stamps, trajectories_by_topic[topic]
                             )
@@ -1354,15 +1586,20 @@ class McapAdapter:
                     streams.append(
                         _topic_stream(
                             topic,
-                            schema_name,
+                            how.schema_name,
                             stamps_ns,
                             from_header,
                             rows,
                             origin_ns,
                             dictionary,
                             path,
+                            ros2=how.encoding == _CDR,
+                            stamp_field=stamp_field_by_topic.get(topic)
+                            or "header.stamp",
                             from_publish=from_publish,
-                            dtypes=_field_dtypes(schema_name, schema_text),
+                            dtypes=_field_dtypes(how.schema_name, how.schema_text)
+                            if how.encoding == _CDR
+                            else dtypes_by_topic.get(topic),
                             image_encoding=encoding_by_topic.get(topic),
                             joint_names=joint_names,
                             clock_domain=_recorder_domain(

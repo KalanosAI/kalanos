@@ -10,12 +10,22 @@ and that topics ROS 2 writes for itself are left out.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import logging
+import math
+from collections.abc import Sequence
 
 # External
 import cv2
 import numpy
 import pytest
+from google.protobuf import (
+    descriptor_pb2,
+    duration_pb2,
+    message_factory,
+    timestamp_pb2,
+)
+from google.protobuf.descriptor_pool import DescriptorPool
 from mcap.exceptions import McapError
 from mcap.reader import SeekingReader, make_reader
 from mcap.writer import CompressionType
@@ -1710,8 +1720,8 @@ def test_a_nested_message_flattens_to_axis_channels():
     assert next(c for c in channels if c.name == "linear.x").axis == "x"
 
 
-def test_a_non_ros2_channel_is_skipped_and_the_rest_still_read(tmp_path):
-    """Verify a channel no factory can decode is skipped rather than fatal."""
+def test_a_channel_in_another_encoding_is_skipped_and_named(tmp_path, caplog):
+    """Verify a skipped topic is named in one warning, and only when it has messages."""
 
     path = tmp_path / "mixed.mcap"
     with path.open("wb") as handle:
@@ -1728,45 +1738,67 @@ def test_a_non_ros2_channel_is_skipped_and_the_rest_still_read(tmp_path):
             publish_time=1_000_000_000,
         )
         raw_schema_id = writer._writer.register_schema(
-            "my/JsonThing", "jsonschema", b'{"type": "object"}'
+            "std_msgs/Bool", "ros1msg", b"bool data"
+        )
+        writer._writer.register_channel(
+            topic="/idle", message_encoding="ros1", schema_id=raw_schema_id
         )
         raw_channel_id = writer._writer.register_channel(
-            topic="/diagnostics", message_encoding="json", schema_id=raw_schema_id
+            topic="/diagnostics", message_encoding="ros1", schema_id=raw_schema_id
         )
         writer._writer.add_message(
             channel_id=raw_channel_id,
             log_time=1_000_000_000,
             publish_time=1_000_000_000,
             sequence=0,
-            data=b'{"ok": true}',
+            data=b"\x01",
         )
         writer.finish()
 
-    [episode] = list(McapAdapter().episodes(UPath(path)))
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
 
     assert [s.source_field for s in episode.streams] == ["/cmd_vel"]
+    [warning] = _warnings(caplog)
+    assert warning.endswith(
+        "skipping topics in encodings this adapter does not decode: "
+        "/diagnostics (ros1 with ros1msg schema)"
+    )
 
 
-def test_a_file_with_no_readable_channel_is_refused(tmp_path):
-    """Verify a file holding only an undecodable channel is refused, not misread."""
+@pytest.mark.parametrize("read", ["describe", "episodes"])
+def test_a_file_with_no_readable_channel_is_refused(tmp_path, read):
+    """Verify the refusal names each encoding found, once."""
 
     path = tmp_path / "undecodable.mcap"
     with path.open("wb") as handle:
         writer = McapWriter(handle, compression=CompressionType.NONE)
         writer.start()
-        schema_id = writer.register_schema(
-            "my/JsonThing", "jsonschema", b'{"type": "object"}'
-        )
-        channel_id = writer.register_channel(
-            topic="/diagnostics", message_encoding="json", schema_id=schema_id
-        )
-        writer.add_message(
-            channel_id=channel_id, log_time=0, publish_time=0, sequence=0, data=b"{}"
-        )
+        schema_id = writer.register_schema("std_msgs/Bool", "ros1msg", b"bool data")
+        for topic, encoding, schema in [
+            ("/a", "ros1", schema_id),
+            ("/b", "ros1", schema_id),
+            ("/c", "json", 0),
+        ]:
+            channel_id = writer.register_channel(
+                topic=topic, message_encoding=encoding, schema_id=schema
+            )
+            writer.add_message(
+                channel_id=channel_id, log_time=1, publish_time=1, data=b"{}"
+            )
         writer.finish()
 
-    with pytest.raises(AdapterRefusal):
-        list(McapAdapter().episodes(UPath(path)))
+    adapter = McapAdapter()
+    with pytest.raises(AdapterRefusal) as refusal:
+        if read == "describe":
+            adapter.describe(UPath(path))
+        else:
+            list(adapter.episodes(UPath(path)))
+
+    assert refusal.value.reason == (
+        "no channel this adapter can decode; encodings found: "
+        "json without a schema, ros1 with ros1msg schema"
+    )
 
 
 def _write_undecodable_bag(
@@ -2882,3 +2914,495 @@ def test_a_long_array_is_named_in_the_report(tmp_path):
         "/scan: arrays over 256 values with no joint name per value were not graded, "
         "in 2 of 2 episodes: ranges (up to 1081 values)"
     ]
+
+
+_FIELD = descriptor_pb2.FieldDescriptorProto
+
+
+def _sample_schema() -> tuple[bytes, type]:
+    """Build the `test.Sample` protobuf type, holding each kind of field.
+
+    Returns
+    -------
+    tuple[bytes, type]
+        The serialized descriptors MCAP stores as the schema, and the message class.
+    """
+
+    file = descriptor_pb2.FileDescriptorProto(
+        name="sample.proto",
+        package="test",
+        syntax="proto3",
+        dependency=[
+            "google/protobuf/duration.proto",
+            "google/protobuf/timestamp.proto",
+        ],
+    )
+    mode = file.enum_type.add(name="Mode")
+    mode.value.add(name="IDLE", number=0)
+    mode.value.add(name="RUN", number=1)
+    vector = file.message_type.add(name="Vector")
+    vector.field.add(name="x", number=1, type=_FIELD.TYPE_DOUBLE, label=1)
+    vector.field.add(name="y", number=2, type=_FIELD.TYPE_DOUBLE, label=1)
+    # A type that holds itself, as a tree node does.
+    vector.field.add(
+        name="parent",
+        number=3,
+        type=_FIELD.TYPE_MESSAGE,
+        type_name=".test.Vector",
+        label=1,
+    )
+
+    sample = file.message_type.add(name="Sample")
+    sample.oneof_decl.add(name="_maybe")
+    entry = sample.nested_type.add(name="GainsEntry")
+    entry.options.map_entry = True
+    entry.field.add(name="key", number=1, type=_FIELD.TYPE_STRING, label=1)
+    entry.field.add(name="value", number=2, type=_FIELD.TYPE_DOUBLE, label=1)
+    for number, (name, field_type, type_name, label) in enumerate(
+        [
+            ("timestamp", _FIELD.TYPE_MESSAGE, ".google.protobuf.Timestamp", 1),
+            ("velocity", _FIELD.TYPE_MESSAGE, ".test.Vector", 1),
+            ("position", _FIELD.TYPE_FLOAT, None, 3),
+            ("count", _FIELD.TYPE_UINT64, None, 1),
+            ("ok", _FIELD.TYPE_BOOL, None, 1),
+            ("robot", _FIELD.TYPE_STRING, None, 1),
+            ("mode", _FIELD.TYPE_ENUM, ".test.Mode", 1),
+            ("modes", _FIELD.TYPE_ENUM, ".test.Mode", 3),
+            ("blob", _FIELD.TYPE_BYTES, None, 1),
+            ("points", _FIELD.TYPE_MESSAGE, ".test.Vector", 3),
+            ("gains", _FIELD.TYPE_MESSAGE, ".test.Sample.GainsEntry", 3),
+            ("sent", _FIELD.TYPE_MESSAGE, ".google.protobuf.Timestamp", 1),
+            ("elapsed", _FIELD.TYPE_MESSAGE, ".google.protobuf.Duration", 1),
+        ],
+        start=1,
+    ):
+        sample.field.add(
+            name=name, number=number, type=field_type, type_name=type_name, label=label
+        )
+    sample.field.add(
+        name="maybe",
+        number=20,
+        type=_FIELD.TYPE_DOUBLE,
+        label=1,
+        proto3_optional=True,
+        oneof_index=0,
+    )
+
+    files = descriptor_pb2.FileDescriptorSet()
+    duration_pb2.DESCRIPTOR.CopyToProto(files.file.add())
+    timestamp_pb2.DESCRIPTOR.CopyToProto(files.file.add())
+    files.file.append(file)
+    pool = DescriptorPool()
+    for each in files.file:
+        pool.Add(each)
+    message_class = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName("test.Sample")
+    )
+    return files.SerializeToString(), message_class
+
+
+def _protobuf_topic(messages: list[dict], topic: str = "/pb") -> tuple:
+    """Lay out `test.Sample` messages as a topic for `_write_encoded`."""
+
+    schema, message_class = _sample_schema()
+    data = [message_class(**message).SerializeToString() for message in messages]
+    return topic, "protobuf", "test.Sample", "protobuf", schema, data
+
+
+def _json_topic(
+    messages: Sequence[object], topic: str = "/json", schema_name: str = "test.Json"
+) -> tuple:
+    """Lay out JSON messages as a topic for `_write_encoded`; bytes go in as given."""
+
+    data = [
+        message if isinstance(message, bytes) else json.dumps(message).encode()
+        for message in messages
+    ]
+    return topic, "json", schema_name, "jsonschema", b'{"type": "object"}', data
+
+
+def _write_encoded(path, topics: list[tuple]) -> None:
+    """Write an MCAP file from raw topics, each topic's messages 10 ms apart.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the file.
+    topics : list of tuple
+        Each topic as its name, message encoding, schema name, schema encoding,
+        schema bytes and message bytes. The first message is logged at 2 s.
+    """
+
+    with path.open("wb") as handle:
+        writer = McapWriter(handle, compression=CompressionType.NONE)
+        writer.start()
+        for topic, encoding, schema_name, schema_encoding, schema, data in topics:
+            schema_id = writer.register_schema(schema_name, schema_encoding, schema)
+            channel_id = writer.register_channel(
+                topic=topic, message_encoding=encoding, schema_id=schema_id
+            )
+            for i, each in enumerate(data):
+                log_time = 2_000_000_000 + i * 10_000_000
+                writer.add_message(
+                    channel_id=channel_id,
+                    log_time=log_time,
+                    publish_time=log_time,
+                    data=each,
+                )
+        writer.finish()
+
+
+def _sample(i: int) -> dict:
+    """Build the `i`-th `test.Sample`, with every field but `maybe` set."""
+
+    return {
+        "timestamp": {"seconds": 5, "nanos": i * 20_000_000},
+        "velocity": {"x": float(i), "y": 0.0},
+        "position": [0.5 * i, 1.0],
+        "count": i,
+        "ok": True,
+        "robot": "arm",
+        "mode": 1,
+        "modes": [1, 0],
+        "blob": b"\x01\x02",
+        "points": [{"x": 1.0}],
+        "gains": {"p": 1.0},
+        "sent": {"seconds": 5, "nanos": i},
+        "elapsed": {"seconds": 1, "nanos": i},
+    }
+
+
+def _json_sample(i: int) -> dict:
+    """Build the `i`-th JSON message, holding each kind of value."""
+
+    return {
+        "timestamp": {"sec": 5, "nsec": i * 20_000_000},
+        "velocity": {"x": float(i), "y": 0},
+        "position": [0.5 * i, None],
+        "ok": True,
+        "robot": "arm",
+        "missing": None,
+        "mixed": [1, "a"],
+        "nulls": [None, None],
+        "nested": [[1, 2], [3, 4]],
+        "hands": [{"x": 1}],
+        "empty": [],
+        "sent": {"sec": 5, "nanosec": i},
+    }
+
+
+def _frame(stream: Stream) -> dict[str, list[float]]:
+    """Read a stream's values by channel name."""
+
+    assert isinstance(stream.payload, FramePayload)
+    return stream.payload.frame.to_dict(as_series=False)
+
+
+def test_a_protobuf_file_is_graded(tmp_path):
+    """Verify numeric fields become typed channels, zeros included, and only those."""
+
+    path = tmp_path / "pb.mcap"
+    _write_encoded(path, [_protobuf_topic([_sample(i) for i in range(3)])])
+
+    check_adapter(McapAdapter(), UPath(path), UPath(CSV_FIXTURE))
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert {c.name: c.source_dtype for c in stream.channels} == {
+        "velocity.x": "float64",
+        "velocity.y": "float64",
+        "position_0": "float32",
+        "position_1": "float32",
+        "count": "uint64",
+        "ok": "bool",
+    }
+    assert _frame(stream)["velocity.x"] == [0.0, 1.0, 2.0]
+    assert _frame(stream)["velocity.y"] == [0.0, 0.0, 0.0]
+    assert episode.labels == {"/pb.robot": "arm"}
+
+    report = grade(path)
+    assert report.unresolved == []
+    assert [e.streams[0].source_field for e in report.episodes] == ["/pb"]
+
+
+def test_a_json_file_is_graded(tmp_path):
+    """Verify numbers and numeric arrays become channels, with `null` in one as NaN."""
+
+    path = tmp_path / "json.mcap"
+    _write_encoded(path, [_json_topic([_json_sample(i) for i in range(3)])])
+
+    check_adapter(McapAdapter(), UPath(path), UPath(CSV_FIXTURE))
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    [stream] = episode.streams
+
+    assert {c.name: c.source_dtype for c in stream.channels} == dict.fromkeys(
+        ["velocity.x", "velocity.y", "position_0", "position_1", "ok"]
+    )
+    assert _frame(stream)["position_0"] == [0.0, 0.5, 1.0]
+    assert all(math.isnan(value) for value in _frame(stream)["position_1"])
+    assert episode.labels == {"/json.robot": "arm"}
+
+    report = grade(path)
+    assert report.unresolved == []
+    assert [e.streams[0].source_field for e in report.episodes] == ["/json"]
+
+
+def test_three_encodings_share_one_episode(tmp_path):
+    """Verify ROS 2, protobuf and JSON topics in one file each give a stream."""
+
+    path = tmp_path / "mixed.mcap"
+    with path.open("wb") as handle:
+        writer = Ros2Writer(handle, compression=CompressionType.NONE)
+        topic, schema_name, msgdef, message = _JOINT_STATES
+        schema = writer.register_msgdef(schema_name, msgdef)
+        raw = writer._writer
+        others = [
+            _protobuf_topic([_sample(i) for i in range(3)]),
+            _json_topic([_json_sample(i) for i in range(3)]),
+        ]
+        channel_ids = [
+            raw.register_channel(
+                topic=name,
+                message_encoding=encoding,
+                schema_id=raw.register_schema(type_name, schema_encoding, text),
+            )
+            for name, encoding, type_name, schema_encoding, text, _ in others
+        ]
+        for i in range(3):
+            log_time = 2_000_000_000 + i * 10_000_000
+            writer.write_message(
+                topic=topic,
+                schema=schema,
+                message=message,
+                log_time=log_time,
+                publish_time=log_time,
+            )
+            for channel_id, other in zip(channel_ids, others, strict=True):
+                raw.add_message(
+                    channel_id=channel_id,
+                    log_time=log_time,
+                    publish_time=log_time,
+                    data=other[-1][i],
+                )
+        writer.finish()
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == [
+        "/joint_states",
+        "/json",
+        "/pb",
+    ]
+    assert all(stream.channels for stream in episode.streams)
+
+
+@pytest.mark.parametrize(
+    ("topic", "field"),
+    [
+        (_protobuf_topic([_sample(i) for i in range(3)]), "timestamp"),
+        (_json_topic([_json_sample(i) for i in range(3)]), "timestamp"),
+        (
+            _json_topic(
+                [
+                    {
+                        "header": {"stamp": {"sec": 5, "nanosec": i * 20_000_000}},
+                        "value": i,
+                    }
+                    for i in range(3)
+                ]
+            ),
+            "header.stamp",
+        ),
+    ],
+    ids=["protobuf", "json", "json header"],
+)
+def test_a_message_timestamp_times_the_stream(tmp_path, topic, field):
+    """Verify the stream follows the messages' own timestamp, not certified as capture.
+
+    The messages are logged from 2 s, 10 ms apart, and stamped from 5 s, 20 ms apart.
+    """
+
+    path = tmp_path / "stamped.mcap"
+    _write_encoded(path, [topic])
+
+    stream, _ = _read_one(path)
+
+    assert stream.timestamps.to_list() == pytest.approx([3.0, 3.02, 3.04])
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == field
+    assert stream.clock_info.origin is ClockOrigin.UNKNOWN
+    assert stream.clock_info.origin_evidence is OriginEvidence.NONE
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"value": 1},
+        {"timestamp": {"sec": 0, "nsec": 0}, "value": 1},
+        {"header": {"stamp": {"sec": 5, "nsec": 1}}, "value": 1},
+        {"timestamp": {"sec": 5.5, "nsec": 1}, "value": 1},
+        {"timestamp": {"sec": 10**10, "nsec": 1}, "value": 1},
+    ],
+    ids=["missing", "zero", "another field", "not an integer", "over 64 bits"],
+)
+def test_one_message_without_the_timestamp_moves_the_topic_to_log_time(tmp_path, odd):
+    """Verify a stream never mixes the messages' own timestamps with the log's."""
+
+    path = tmp_path / "partly_stamped.mcap"
+    stamped = {"timestamp": {"sec": 5, "nsec": 1}, "value": 0}
+    _write_encoded(path, [_json_topic([stamped, odd, stamped])])
+
+    stream, _ = _read_one(path)
+
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "log_time"
+    assert stream.timestamps.to_list() == pytest.approx([0.0, 0.01, 0.02])
+
+
+def test_a_bare_number_named_timestamp_is_a_channel(tmp_path):
+    """Verify a timestamp that states no unit does not time the stream."""
+
+    path = tmp_path / "bare.mcap"
+    _write_encoded(path, [_json_topic([{"timestamp": 100 + i} for i in range(3)])])
+
+    stream, _ = _read_one(path)
+
+    assert [c.name for c in stream.channels] == ["timestamp"]
+    assert stream.clock_info is not None
+    assert stream.clock_info.source_field == "log_time"
+
+
+def test_a_protobuf_field_set_in_every_message_is_kept(tmp_path):
+    """Verify an optional field gives a channel only when every message sets it."""
+
+    path = tmp_path / "optional.mcap"
+    always = [{"maybe": 0.0, "count": i} for i in range(3)]
+    _write_encoded(
+        path,
+        [
+            _protobuf_topic(always, "/always"),
+            _protobuf_topic([always[0], {"count": 1}, always[2]], "/sometimes"),
+        ],
+    )
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert {
+        stream.source_field: [c.name for c in stream.channels]
+        for stream in episode.streams
+    } == {"/always": ["count", "ok", "maybe"], "/sometimes": ["count", "ok"]}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"not json",
+        b"[1, 2]",
+        b'{"value": 1' + b"0" * 400 + b"}",
+        b'{"\\ud800": 1}',
+    ],
+    ids=["invalid", "not an object", "too large for a float", "unencodable name"],
+)
+def test_an_unreadable_json_message_drops_only_its_topic(tmp_path, caplog, bad):
+    """Verify one bad message leaves the file's other topics graded."""
+
+    path = tmp_path / "bad.mcap"
+    good = [{"value": i} for i in range(3)]
+    _write_encoded(path, [_json_topic([bad, bad], "/bad"), _json_topic(good, "/good")])
+
+    with caplog.at_level(logging.WARNING):
+        stream, _ = _read_one(path)
+
+    assert stream.source_field == "/good"
+    [warning] = _warnings(caplog)
+    assert "topic '/bad' could not be decoded" in warning
+
+
+@pytest.mark.parametrize("encoding", ["protobuf", "json"])
+def test_the_array_limit_holds_in_every_encoding(tmp_path, encoding):
+    """Verify 256 values give a channel each, and 257 are left out and listed."""
+
+    path = tmp_path / "arrays.mcap"
+    lay_out = _protobuf_topic if encoding == "protobuf" else _json_topic
+    _write_encoded(
+        path,
+        [
+            lay_out([{"position": [1.0] * 256, "count": 1}] * 3, "/at"),
+            lay_out([{"position": [1.0] * 257, "count": 1}] * 3, "/over"),
+        ],
+    )
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    names = {s.source_field: {c.name for c in s.channels} for s in episode.streams}
+
+    assert {f"position_{i}" for i in range(256)} <= names["/at"]
+    assert not any(name.startswith("position") for name in names["/over"])
+    assert episode.long_arrays == [
+        LongArray(feature="/over", field="position", length=257, limit=256)
+    ]
+
+
+@pytest.mark.parametrize(
+    "schema_name",
+    [
+        "sensor_msgs/msg/Image",
+        "sensor_msgs/msg/JointState",
+        "trajectory_msgs/msg/JointTrajectory",
+    ],
+)
+def test_a_ros2_type_name_brings_no_ros2_rule_to_json(tmp_path, schema_name):
+    """Verify a JSON topic named after a ROS 2 type is read by its own fields."""
+
+    path = tmp_path / "named.mcap"
+    message = {
+        "header": {"stamp": {"sec": 5, "nanosec": 1}},
+        "name": ["a", "b"],
+        "position": [1.0, 2.0],
+        "height": 4,
+    }
+    _write_encoded(path, [_json_topic([message] * 3, schema_name=schema_name)])
+
+    stream, _ = _read_one(path)
+
+    assert stream.kind is Kind.SERIES
+    assert [c.name for c in stream.channels] == ["position_0", "position_1", "height"]
+    assert stream.clock_info is not None
+    assert stream.clock_info.origin is ClockOrigin.UNKNOWN
+
+
+def test_a_topic_mixing_encodings_is_dropped(tmp_path, caplog):
+    """Verify two channels of one topic in different encodings drop that topic."""
+
+    path = tmp_path / "shared.mcap"
+    _write_encoded(
+        path,
+        [
+            _protobuf_topic([_sample(0)], "/shared"),
+            _json_topic([{"value": 1}], "/shared"),
+            _json_topic([{"value": 1}], "/good"),
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING):
+        stream, _ = _read_one(path)
+
+    assert stream.source_field == "/good"
+    [warning] = _warnings(caplog)
+    assert "the topic mixes json and protobuf channels" in warning
+
+
+def test_an_idle_channel_does_not_decide_how_its_topic_is_read(tmp_path):
+    """Verify a topic is read in the encoding of the channel that has messages."""
+
+    path = tmp_path / "idle.mcap"
+    _write_encoded(
+        path,
+        [
+            _protobuf_topic([_sample(i) for i in range(3)], "/shared"),
+            _json_topic([], "/shared"),
+        ],
+    )
+
+    stream, _ = _read_one(path)
+
+    assert "velocity.x" in {c.name for c in stream.channels}
