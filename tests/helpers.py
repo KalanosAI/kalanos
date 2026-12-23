@@ -5,6 +5,7 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import base64
 import json
 import math
 import random
@@ -929,3 +930,179 @@ def raw_image(pixels: "np.ndarray", encoding: str, padding: int = 0) -> dict:
         "step": width * channels + padding,
         "data": rows.tobytes(),
     }
+
+
+# Each Foxglove image type's fields other than `timestamp`, in their published order,
+# as `(name, ros2msg type, protobuf type)`.
+_FOXGLOVE_IMAGE_FIELDS = {
+    "CompressedImage": [
+        ("frame_id", "string", "TYPE_STRING"),
+        ("data", "uint8[]", "TYPE_BYTES"),
+        ("format", "string", "TYPE_STRING"),
+    ],
+    "RawImage": [
+        ("frame_id", "string", "TYPE_STRING"),
+        ("width", "uint32", "TYPE_FIXED32"),
+        ("height", "uint32", "TYPE_FIXED32"),
+        ("encoding", "string", "TYPE_STRING"),
+        ("step", "uint32", "TYPE_FIXED32"),
+        ("data", "uint8[]", "TYPE_BYTES"),
+    ],
+}
+
+
+def _foxglove_encoder(encoding: str, name: str) -> tuple:
+    """Build the MCAP schema of a Foxglove image type and its message encoder.
+
+    Parameters
+    ----------
+    encoding : str
+        `cdr`, `protobuf` or `json`.
+    name : str
+        `CompressedImage` or `RawImage`.
+
+    Returns
+    -------
+    tuple
+        The schema's name, encoding and bytes,
+        and a function from a timestamp in nanoseconds and the message's other fields
+        to the message's bytes.
+    """
+
+    fields = _FOXGLOVE_IMAGE_FIELDS[name]
+    if encoding == "json":
+
+        def encode_json(ns: int, message: dict) -> bytes:
+            """Write one message, its image bytes in base64 unless given as text."""
+
+            data = message["data"]
+            if isinstance(data, bytes):
+                data = base64.b64encode(data).decode()
+            stamp = {"sec": ns // 10**9, "nsec": ns % 10**9}
+            return json.dumps({"timestamp": stamp, **message, "data": data}).encode()
+
+        return f"foxglove.{name}", "jsonschema", b'{"type": "object"}', encode_json
+
+    if encoding == "cdr":
+        from mcap_ros2._dynamic import serialize_dynamic
+
+        schema_name = f"foxglove_msgs/msg/{name}"
+        msgdef = "\n".join(
+            [
+                "builtin_interfaces/Time timestamp",
+                *(f"{kind} {field}" for field, kind, _ in fields),
+                *_ROS2_HEADER[-4:],
+            ]
+        )
+        serialize = serialize_dynamic(schema_name, msgdef)[schema_name]
+
+        def encode_cdr(ns: int, message: dict) -> bytes:
+            """Write one message."""
+
+            stamp = {"sec": ns // 10**9, "nanosec": ns % 10**9}
+            return serialize({"timestamp": stamp, **message})
+
+        return schema_name, "ros2msg", msgdef.encode(), encode_cdr
+
+    from google.protobuf import descriptor_pb2, message_factory, timestamp_pb2
+    from google.protobuf.descriptor_pool import DescriptorPool
+
+    field_type = descriptor_pb2.FieldDescriptorProto
+    files = descriptor_pb2.FileDescriptorSet()
+    timestamp_pb2.DESCRIPTOR.CopyToProto(files.file.add())
+    file = files.file.add(
+        name=f"foxglove/{name}.proto",
+        package="foxglove",
+        syntax="proto3",
+        dependency=["google/protobuf/timestamp.proto"],
+    )
+    image = file.message_type.add(name=name)
+    image.field.add(
+        name="timestamp",
+        number=1,
+        type=field_type.TYPE_MESSAGE,
+        type_name=".google.protobuf.Timestamp",
+        label=1,
+    )
+    for number, (field, _, kind) in enumerate(fields, start=2):
+        image.field.add(
+            name=field, number=number, type=getattr(field_type, kind), label=1
+        )
+    pool = DescriptorPool()
+    for each in files.file:
+        pool.Add(each)
+    message_class = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName(f"foxglove.{name}")
+    )
+
+    def encode_protobuf(ns: int, message: dict) -> bytes:
+        """Write one message."""
+
+        stamp = {"seconds": ns // 10**9, "nanos": ns % 10**9}
+        return message_class(timestamp=stamp, **message).SerializeToString()
+
+    return f"foxglove.{name}", "protobuf", files.SerializeToString(), encode_protobuf
+
+
+def write_foxglove_bag(
+    path: Path,
+    encoding: str,
+    messages: Sequence[dict],
+    topic: str = "/camera/color/image_raw",
+    stamps_ns: Sequence[int] | None = None,
+) -> None:
+    """Write an MCAP file with one Foxglove image topic beside joint states.
+
+    Both topics hold one message per index, 1/30 s apart from 1 s.
+    `/joint_states` is a JSON topic: the vision profile grades a camera
+    only next to a joint-state stream.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the file.
+    encoding : str
+        `cdr`, `protobuf` or `json`.
+    messages : Sequence[dict]
+        Each image message's fields other than `timestamp`.
+        One with an `encoding` is written as a `RawImage`,
+        and any other as a `CompressedImage`.
+    topic : str
+        The image topic's name.
+    stamps_ns : Sequence[int] or None
+        Each message's `timestamp`; its log time when `None`.
+    """
+
+    import numpy
+    from mcap.writer import Writer
+
+    name = "RawImage" if "encoding" in messages[0] else "CompressedImage"
+    kept = {field for field, _, _ in _FOXGLOVE_IMAGE_FIELDS[name]}
+    schema_name, schema_encoding, schema, encode = _foxglove_encoder(encoding, name)
+    joints = numpy.random.default_rng(0).normal(0, 0.01, (len(messages), 3))
+    positions = numpy.cumsum(joints, axis=0).tolist()
+
+    with path.open("wb") as handle:
+        writer = Writer(handle)
+        writer.start()
+        images = writer.register_channel(
+            topic,
+            encoding,
+            writer.register_schema(schema_name, schema_encoding, schema),
+        )
+        states = writer.register_channel(
+            "/joint_states",
+            "json",
+            writer.register_schema("Joints", "jsonschema", b'{"type": "object"}'),
+        )
+        for i, message in enumerate(messages):
+            ns = 1_000_000_000 + i * (1_000_000_000 // 30)
+            fields = {key: value for key, value in message.items() if key in kept}
+            data = encode(
+                ns if stamps_ns is None else stamps_ns[i],
+                {"frame_id": "camera", **fields},
+            )
+            writer.add_message(images, ns, data, ns)
+            row = json.dumps({"position": positions[i]}).encode()
+            writer.add_message(states, ns, row, ns)
+        writer.finish()

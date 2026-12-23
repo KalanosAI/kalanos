@@ -10,6 +10,7 @@ and that topics ROS 2 writes for itself are left out.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import base64
 import json
 import logging
 import math
@@ -78,6 +79,7 @@ from helpers import (
     IMAGE_MSGDEF,
     MCAP_FIXTURE,
     raw_image,
+    write_foxglove_bag,
     write_image_bag,
 )
 
@@ -743,7 +745,9 @@ def _write_cameras_bag(folder, cameras: dict[str, list[dict]]) -> None:
         writer.finish()
 
 
-def _grade_bag(tmp_path, tier: str = "full", exit_code: int | None = None) -> Report:
+def _grade_bag(
+    tmp_path, tier: str = "full", exit_code: int | None = None, options: Sequence = ()
+) -> Report:
     """Grade `tmp_path / "bag"` through the CLI under the vision profile.
 
     Parameters
@@ -754,6 +758,8 @@ def _grade_bag(tmp_path, tier: str = "full", exit_code: int | None = None) -> Re
         The execution tier to grade under.
     exit_code : int or None
         The exit code the grade must end with; `None` accepts 0 or 1.
+    options : Sequence of str
+        More options for the command.
 
     Returns
     -------
@@ -775,6 +781,7 @@ def _grade_bag(tmp_path, tier: str = "full", exit_code: int | None = None) -> Re
             "--report",
             str(report_path),
             "--no-color",
+            *options,
         ],
     )
     expected = (0, 1) if exit_code is None else (exit_code,)
@@ -4543,3 +4550,236 @@ def test_a_name_list_of_another_length_is_reported(tmp_path, caplog):
         "has a different number of elements than the names beside it, leaving it out"
     ) in warnings
     assert not any("repeats an element name" in w for w in warnings)
+
+
+_FRONT = "/camera/front"
+_ENCODINGS = ["cdr", "protobuf", "json"]
+
+
+def _png(pixels: numpy.ndarray) -> dict:
+    """Lay out an image as the fields of a PNG compressed image."""
+
+    return {"format": "png", "data": cv2.imencode(".png", pixels)[1].tobytes()}
+
+
+def _write_foxglove(folder, encoding: str, messages: list[dict]) -> None:
+    """Write `folder / "bag"` with a Foxglove image topic `_FRONT` for `_grade_bag`."""
+
+    (folder / "bag").mkdir()
+    write_foxglove_bag(folder / "bag" / "camera.mcap", encoding, messages, topic=_FRONT)
+
+
+def _stream_of(report: Report, topic: str):
+    """Return the one episode's stream of a topic."""
+
+    [episode] = report.episodes
+    [stream] = [s for s in episode.streams if s.source_field == topic]
+    return stream
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+@pytest.mark.parametrize(
+    "lay_out",
+    [_jpeg, _png, lambda frame: raw_image(frame, "rgb8")],
+    ids=["jpeg", "png", "rgb8"],
+)
+def test_a_foxglove_camera_is_graded(tmp_path, encoding, lay_out):
+    """Verify every frame of a Foxglove camera topic is decoded and checked."""
+
+    _write_foxglove(tmp_path, encoding, [lay_out(f) for f in _moving_frames(60)])
+
+    report = _grade_bag(tmp_path)
+    camera = _stream_of(report, _FRONT)
+
+    assert [c.source_field for c in report.cameras] == [_FRONT]
+    assert camera.metrics["frames_readable"].value == 1.0
+    assert camera.metrics["exposure_shift_pct"].evidence["n_frames"] == 60
+    assert camera.metrics["sharpness_score"].value is not None
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+def test_a_foxglove_image_has_no_channels_or_labels(tmp_path, encoding):
+    """Verify an image's layout and format fields reach no channel and no label."""
+
+    path = tmp_path / "camera.mcap"
+    frame = raw_image(_moving_frames(1)[0], "rgb8")
+    write_foxglove_bag(path, encoding, [frame] * 3, topic=_FRONT)
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    camera = next(s for s in episode.streams if s.source_field == _FRONT)
+
+    assert camera.kind is Kind.IMAGE
+    assert camera.channels == []
+    assert not [label for label in episode.labels if label.startswith(_FRONT)]
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+@pytest.mark.parametrize(("depth", "width"), [("16UC1", 2), ("32FC1", 4)])
+def test_a_foxglove_depth_topic_is_not_camera_footage(tmp_path, encoding, depth, width):
+    """Verify a Foxglove raw image in a depth encoding is typed as depth."""
+
+    path = tmp_path / "depth.mcap"
+    frame = raw_image(numpy.zeros((4, 4, width), dtype=numpy.uint8), depth)
+    write_foxglove_bag(path, encoding, [frame] * 3, topic=_FRONT)
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    stream = next(s for s in episode.streams if s.source_field == _FRONT)
+
+    assert stream.taxonomy_type == "extero.depth"
+    assert not is_camera_footage(stream.kind.value, stream.taxonomy_type)
+
+
+@pytest.mark.parametrize("encoding", ["sensor_msgs", *_ENCODINGS])
+@pytest.mark.parametrize(
+    ("shape", "dtype", "is_depth"),
+    [
+        ((8, 8), numpy.uint16, True),
+        ((8, 8), numpy.uint8, False),
+        ((8, 8, 3), numpy.uint16, False),
+    ],
+    ids=["gray16", "gray8", "colour16"],
+)
+def test_a_16_bit_grayscale_png_is_depth(tmp_path, encoding, shape, dtype, is_depth):
+    """Verify a compressed topic is depth when its PNG is 16-bit grayscale."""
+
+    path = tmp_path / "images.mcap"
+    frames = [_png(numpy.full(shape, 200, dtype=dtype))] * 3
+    if encoding == "sensor_msgs":
+        write_image_bag(path, _COMPRESSED, frames, topic=_FRONT)
+    else:
+        write_foxglove_bag(path, encoding, frames, topic=_FRONT)
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    stream = next(s for s in episode.streams if s.source_field == _FRONT)
+
+    assert (stream.taxonomy_type == "extero.depth") is is_depth
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+@pytest.mark.parametrize(
+    ("message", "named"),
+    [
+        ({"format": "h264", "data": b"\x00\x00\x00\x01" + bytes(64)}, "h264"),
+        (
+            raw_image(numpy.zeros((8, 8, 1), dtype=numpy.uint8), "bayer_rggb8"),
+            "bayer_rggb8",
+        ),
+    ],
+    ids=["compressed", "raw"],
+)
+def test_an_unsupported_foxglove_image_is_named(tmp_path, encoding, message, named):
+    """Verify an image Kalanos can't decode is named and the other topic is graded."""
+
+    _write_foxglove(tmp_path, encoding, [message] * 60)
+
+    report = _grade_bag(tmp_path)
+    camera = _stream_of(report, _FRONT)
+
+    assert _readable_findings(report) == []
+    for metric in ("frames_readable", "sharpness_score"):
+        assert camera.metrics[metric].status == MetricStatus.NOT_APPLICABLE
+        assert named in camera.metrics[metric].evidence["reason"]
+    assert len(_stream_of(report, "/joint_states").channels) == 3
+
+
+def test_a_radar_mapping_takes_a_topic_out_of_the_camera_checks(tmp_path):
+    """Verify a `mono8` topic is a camera until it is mapped as a radar image."""
+
+    frames = [raw_image(f[..., :1], "mono8") for f in _moving_frames(60)]
+    _write_foxglove(tmp_path, "protobuf", frames)
+
+    unmapped = _grade_bag(tmp_path)
+    mapped = _grade_bag(tmp_path, options=["--map", f"{_FRONT}=extero.radar"])
+    radar = _stream_of(mapped, _FRONT)
+
+    assert [c.source_field for c in unmapped.cameras] == [_FRONT]
+    assert _stream_of(unmapped, _FRONT).metrics["frames_readable"].value == 1.0
+    assert mapped.cameras == []
+    assert radar.taxonomy_type == "extero.radar"
+    assert radar.metrics["sharpness_score"].evidence["reason"] == (
+        "the stream is a radar image, not camera footage"
+    )
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+def test_a_foxglove_image_is_timed_by_its_own_timestamp(tmp_path, encoding):
+    """Verify `timestamp` times the topic, unless one message leaves it unset."""
+
+    frames = [_png(_moving_frames(1)[0])] * 3
+    clocks = {}
+    for name, stamps in {
+        "stamped": [5_000_000_001, 5_100_000_002, 5_200_000_003],
+        "one_unset": [5_000_000_001, 0, 5_200_000_003],
+    }.items():
+        path = tmp_path / f"{name}.mcap"
+        write_foxglove_bag(path, encoding, frames, topic=_FRONT, stamps_ns=stamps)
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+        stream = next(s for s in episode.streams if s.source_field == _FRONT)
+        assert stream.clock_info is not None and stream.native_timestamps is not None
+        clocks[name] = (
+            stream.clock_info.origin,
+            stream.clock_info.source_field,
+            stream.native_timestamps.to_list(),
+        )
+
+    assert clocks == {
+        "stamped": (
+            ClockOrigin.UNKNOWN,
+            "timestamp",
+            [5_000_000_001, 5_100_000_002, 5_200_000_003],
+        ),
+        "one_unset": (
+            ClockOrigin.LOG,
+            "log_time",
+            [1_000_000_000, 1_033_333_333, 1_066_666_666],
+        ),
+    }
+
+
+def test_json_base64_wrapped_over_lines_decodes(tmp_path):
+    """Verify line breaks inside a JSON frame's base64 don't break the frame."""
+
+    frames = [_jpeg(frame) for frame in _moving_frames(60)]
+    wrapped = [
+        {**f, "data": base64.encodebytes(f["data"]).decode().replace("\n", "\r\n")}
+        for f in frames
+    ]
+    _write_foxglove(tmp_path, "json", wrapped)
+
+    camera = _stream_of(_grade_bag(tmp_path), _FRONT)
+
+    assert camera.metrics["frames_readable"].value == 1.0
+
+
+@pytest.mark.parametrize("broken", ["not base64!", 7], ids=["text", "number"])
+def test_a_json_frame_without_valid_base64_blocks_the_episode(tmp_path, broken):
+    """Verify a declared JPEG whose JSON data can't be read is a broken frame."""
+
+    frames = [_jpeg(frame) for frame in _moving_frames(60)]
+    frames[30] = {"format": "jpeg", "data": broken}
+    _write_foxglove(tmp_path, "json", frames)
+
+    _assert_blocked_by_frame(_grade_bag(tmp_path), 30, topic=_FRONT)
+
+
+@pytest.mark.parametrize(
+    "schema_name", ["sensor_msgs/msg/CompressedImage", "foxglove_msgs/msg/RawImage"]
+)
+def test_an_image_type_without_its_fields_drops_its_topic(
+    tmp_path, caplog, schema_name
+):
+    """Verify a custom schema reusing an image type's name costs only its topic."""
+
+    path = tmp_path / "custom.mcap"
+    _write_bag(
+        path,
+        [
+            ("/odd", schema_name, "float64 value\n", {"value": 1.0}),
+            _JOINT_STATES,
+        ],
+    )
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/joint_states"]
+    assert "topic '/odd' could not be decoded" in caplog.text

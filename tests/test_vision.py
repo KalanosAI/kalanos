@@ -1912,11 +1912,12 @@ def test_frame_count_vs_timebase_skips_in_memory_frames():
         clean_recording(),
         clean_frames(frames=30).model_copy(update={"payload": None}),
         clean_frames(frames=30, taxonomy_type="extero.depth"),
+        clean_frames(frames=30, taxonomy_type="extero.radar"),
     ],
-    ids=["series", "no_payload", "depth"],
+    ids=["series", "no_payload", "depth", "radar"],
 )
 def test_vision_metrics_skip_what_is_not_camera_footage(func, stream):
-    """A series, an image stream with no frames, and a depth map are not graded."""
+    """A series, an image stream with no frames, a depth map and a radar are skipped."""
 
     ctx = stream_context(stream, episode_streams=[_moving_actions(100)])
 
