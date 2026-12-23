@@ -2,7 +2,8 @@
 
 Both encodings give the same result: numbers and strings by dotted path,
 and the message's own timestamp when it holds one whose unit is known.
-Arrays of messages, maps, enums and binary data are left out.
+Maps, enums and binary data are left out,
+and so are arrays of messages, which `elements` reads by name.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -15,6 +16,7 @@ import math
 from typing import Any, NamedTuple
 
 # Internal
+from kalanos.analysis.adapters.mcap.elements import SchemaField, SchemaTypes
 from kalanos.analysis.entry_points import MissingDependency
 
 
@@ -200,6 +202,71 @@ def protobuf_dtypes(descriptor: Any) -> dict[str, str]:
 
     walk(descriptor, "", frozenset({descriptor.full_name}))
     return dtypes
+
+
+def _repeated(field: Any) -> bool:
+    """Whether a protobuf field holds a sequence.
+
+    protobuf 6.31 added `is_repeated` and later releases dropped `label`,
+    so each version reads the one it has.
+    """
+
+    is_repeated = getattr(field, "is_repeated", None)
+    if is_repeated is not None:
+        return bool(is_repeated)
+    return field.label == FieldDescriptor.LABEL_REPEATED
+
+
+def protobuf_schema(descriptor: Any) -> tuple[str, SchemaTypes]:
+    """Describe a protobuf message type and every type below it for the naming rules.
+
+    Parameters
+    ----------
+    descriptor : Any
+        The message type's descriptor.
+
+    Returns
+    -------
+    tuple[str, SchemaTypes]
+        The type's full name, and each type's fields by full name.
+        A timestamp, a duration, a map, an enum and binary data are `other`.
+    """
+
+    types: SchemaTypes = {}
+
+    def walk(node: Any) -> None:
+        """Describe `node` and the types it holds, each once."""
+
+        fields: list[SchemaField] = []
+        types[node.full_name] = fields
+        for field in node.fields:
+            nested = field.message_type
+            if field.enum_type is not None:
+                kind, type_key = "other", None
+            elif nested is not None:
+                plain = (
+                    nested.full_name
+                    not in (
+                        _PROTOBUF_TIMESTAMP,
+                        _PROTOBUF_DURATION,
+                    )
+                    and not nested.GetOptions().map_entry
+                )
+                kind, type_key = (
+                    ("message", nested.full_name) if plain else ("other", None)
+                )
+                if plain and nested.full_name not in types:
+                    walk(nested)
+            elif field.type == FieldDescriptor.TYPE_STRING:
+                kind, type_key = "string", None
+            elif field.type in _PROTOBUF_DTYPES:
+                kind, type_key = "number", None
+            else:
+                kind, type_key = "other", None
+            fields.append(SchemaField(field.name, kind, _repeated(field), type_key))
+
+    walk(descriptor)
+    return descriptor.full_name, types
 
 
 def _json_time(value: dict[str, Any]) -> int | None:
