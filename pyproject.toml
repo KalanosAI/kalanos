@@ -57,7 +57,7 @@ dependencies = [
 all = ["kalanos[video]", "kalanos[hdf5]", "kalanos[mcap]", "kalanos[hf]", "kalanos[numeric]"]
 video = ["av>=13,<19", "numpy>=2.2.6", "opencv-python-headless>=4.10.0.84"]
 hdf5 = ["h5py>=3"]
-mcap = ["mcap>=1.4", "mcap-ros2-support>=0.5"]
+mcap = ["mcap>=1.4", "mcap-protobuf-support>=0.5", "mcap-ros2-support>=0.5"]
 hf = ["huggingface-hub>=1.31.0"]
 numeric = [
     "numpy>=2.2.6",
@@ -133,6 +133,7 @@ dev = [
     "h5py>=3.16.0",
     "huggingface-hub>=1.31.0",
     "mcap>=1.4",
+    "mcap-protobuf-support>=0.5",
     "mcap-ros2-support>=0.5",
     "numpy",
     "opencv-python-headless>=4.10.0.84",
