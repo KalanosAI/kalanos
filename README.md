@@ -8,15 +8,29 @@
 
 ## See one real finding
 
-**Episode 13: 99.8% of left-wrist frames are frozen, repeating the previous frame while the arm moves, compared with 0% from the front camera.**
+**Episode 13: 99.8% of sampled left-wrist frames were near-static while the front view showed the moving arm (0% near-static).**
 
-[![WetLab episode 13, frame 200: front, left-wrist, and right-wrist camera views. The audit flagged 99.8% of left-wrist frames as frozen, compared with 0% from the front camera.](https://raw.githubusercontent.com/KalanosAI/kalanos/main/docs/assets/wetlab-episode-13.jpg)](https://kalanos.ai/resources/episode-replay/wetlab-cap)
+[![WetLab episode 13, frame 200: front, left-wrist, and right-wrist camera views. The audit flagged 99.8% of sampled left-wrist frames as near-static, compared with 0% from the front camera.](https://raw.githubusercontent.com/KalanosAI/kalanos/main/docs/assets/wetlab-episode-13.jpg)](https://kalanos.ai/resources/episode-replay/wetlab-cap)
 
 [Watch the replay](https://kalanos.ai/resources/episode-replay/wetlab-cap) · [Open the full audit](https://hub.kalanos.ai/d/@kalanos/hf/wetlabrobodata/lerobot-data-cap)
 
 <sub>Source: <a href="https://huggingface.co/datasets/WetLabRoboData/lerobot-data-cap">WetLabRoboData/lerobot-data-cap</a>, episode 13. Scope: frozen-frame check on this episode. Left-wrist footage is a replay cue; see the audit for coverage and limitations.</sub>
 
 ## Quickstart
+
+### Validate a local LeRobot v3 dataset
+
+In a Python 3.10+ virtual environment, point Kalanos at the dataset root (the directory containing `meta/info.json`).
+
+```bash
+python -m pip install "kalanos[video]"
+kalanos grade ./my_lerobot_v3 --profile vision-imitation-v1 --tier full --report audit.html
+# Open audit.html in your browser to review flagged episodes and check coverage.
+```
+
+The report shows episode-level Pass, Review, Blocked, and Unknown verdicts; the original recordings are unchanged. Use `--report audit.json` for automation. See the [LeRobot dataset validator guide](https://kalanos.ai/resources/lerobot-dataset-validator) or browse [precomputed public LeRobot dataset audits](https://hub.kalanos.ai).
+
+### Try a public numeric example
 
 No local dataset needed. In a Python 3.10+ virtual environment, run a numeric audit on the first 10 episodes of the public LeRobot PushT dataset:
 
@@ -25,7 +39,7 @@ python -m pip install "kalanos[hf]"
 kalanos grade 'hf://datasets/lerobot/pusht@7628202a2180972f291ba1bc6723834921e72c19' --episodes 0:9 --profile numeric-core-v1 --report audit.html
 ```
 
-![The generated audit.html for PushT, showing an expanded episode with its score, measurements, and reasons checks were unavailable](docs/assets/audit-html-preview.png)
+![The generated audit.html for PushT, showing an expanded episode with its score, measurements, and reasons checks were unavailable](https://raw.githubusercontent.com/KalanosAI/kalanos/main/docs/assets/audit-html-preview.png)
 
 Open `audit.html` in a browser to expand episodes and inspect findings and coverage. This example fetches public data and runs locally. It checks numeric signals, not camera frames. Use `--report audit.json` for scripts and CI.
 
@@ -36,7 +50,7 @@ python -m pip install kalanos
 kalanos grade ./my_recordings --report audit.html
 ```
 
-Replace `./my_recordings` with your local dataset folder or recording file. For camera checks, install `"kalanos[video]"` and add `--profile vision-imitation-v1 --tier full` to the grade command. The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) shows the pinned camera example.
+Replace `./my_recordings` with your local dataset folder or recording file. For camera checks, use the LeRobot v3 quickstart above (also supported for v2). The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) shows the pinned camera example.
 
 **Prefer a notebook?** Run the numeric audit on 50 simulated ALOHA episodes in Colab.
 
@@ -53,13 +67,13 @@ Replace `./my_recordings` with your local dataset folder or recording file. For 
 
 [![WidowX baseline Kalanos dataset audit badge: 100/100, 100 of 100 episodes passed the numeric and video checks that ran](https://hub.kalanos.ai/badge/@kalanos/hf/ayushtara/widowx_pickcube_baseline.svg?style=seal&v=0MXF6YZ7L05F4F82A07704FE1B)](https://hub.kalanos.ai/d/@kalanos/hf/ayushtara/widowx_pickcube_baseline)
 
-Kalanos reads local LeRobot datasets, CSV, and JSON out of the box. For HDF5 or MCAP/ROS 2, install `"kalanos[hdf5,mcap]"` and see [adapters](https://github.com/KalanosAI/kalanos/blob/main/docs/ADAPTERS.md). For sampled camera checks, install `"kalanos[video]"` and choose a [vision profile](https://github.com/KalanosAI/kalanos/blob/main/docs/PROFILES.md).
+Kalanos reads local LeRobot v2/v3 datasets, CSV, and JSON out of the box. Install `"kalanos[hdf5]"` for HDF5 or `"kalanos[mcap]"` for individual ROS 2 MCAP files with supported CDR messages and embedded `ros2msg` schemas. Each MCAP file is one episode; split rosbag2 directories are not audited as one logical bag, and SQLite bags are not supported. MCAP image topics provide timing evidence, not decoded pixel-quality checks. See [adapters](https://github.com/KalanosAI/kalanos/blob/main/docs/ADAPTERS.md).
 
 | What you want to check | Where to start |
 | --- | --- |
 | Flatlined signals, missing samples, or timing issues | Run the local quickstart. Results depend on the recorded signals and timestamps. |
-| Repeated or blurry camera footage | Use the video extra and vision profile above; follow the WetLab walkthrough for the pinned example. |
-| Cross-camera capture timing | Use a recording with real capture timestamps and the evidence required to compare clocks. Nominal FPS is not capture evidence. |
+| Per-camera video quality | With `kalanos[video]`, inspect supported video files and episode windows for near-static/frozen-frame candidates, blur, exposure, and frame-count/timebase discrepancies. Full tier attempts to decode every declared frame; missing or unreadable video cannot satisfy full coverage. Flags are replay cues, not camera-fault diagnoses. |
+| Cross-camera or camera/action timing | Declared stream pairs can be compared on compatible timestamp axes, given the required clock evidence. Frame counts and playback timestamps alone do not establish physical capture synchronization; nominal FPS is not capture evidence. See [timing diagnostics](https://github.com/KalanosAI/kalanos/blob/main/docs/DIAGNOSTICS.md#timing-and-synchronization). |
 
 ## Numeric example: compare two ALOHA episodes
 
@@ -71,7 +85,7 @@ In the [Colab quickstart](https://github.com/KalanosAI/kalanos/blob/main/noteboo
 
 ## Go further
 
-[How decisions work](https://github.com/KalanosAI/kalanos/blob/main/docs/DECISIONS.md) · [Experiment tracking](https://github.com/KalanosAI/kalanos-tracking) · [More notebooks](https://github.com/KalanosAI/kalanos/blob/main/notebooks/README.md)
+[Kalanos website](https://kalanos.ai) · [Public audit Hub](https://hub.kalanos.ai) · [How decisions work](https://github.com/KalanosAI/kalanos/blob/main/docs/DECISIONS.md) · [Experiment tracking](https://github.com/KalanosAI/kalanos-tracking) · [More notebooks](https://github.com/KalanosAI/kalanos/blob/main/notebooks/README.md)
 
 [Report a bug](https://github.com/KalanosAI/kalanos/issues/new/choose) · Private feedback: [hello@kalanos.ai](mailto:hello@kalanos.ai)
 
@@ -83,11 +97,15 @@ Add this step after checkout and after your recordings are available on the runn
 - name: Audit robot recordings
   uses: KalanosAI/kalanos-action@v1
   with:
-    path: ./my_recordings
+    path: ./my_lerobot_v3
+    version: '0.11.1'
+    extras: video
+    profile: vision-imitation-v1
+    tier: full
     fail-on: blocked,review,unknown
 ```
 
-The [GitHub Action](https://github.com/KalanosAI/kalanos-action) writes a JSON audit and can stop the job before training. For experiment tracking, [Kalanos Tracking](https://github.com/KalanosAI/kalanos-tracking) attaches an existing audit to a W&B, MLflow, Trackio, or TensorBoard run.
+The [GitHub Action](https://github.com/KalanosAI/kalanos-action) writes a local JSON audit and can stop the job before training on the configured verdicts. This strict example gates on review and unknown as well as blocked; choose your team's policy explicitly. Pin the Action to a full commit SHA in production. Neither the gate nor its score proves policy success. For experiment tracking, [Kalanos Tracking](https://github.com/KalanosAI/kalanos-tracking) attaches an existing audit to a W&B, MLflow, Trackio, or TensorBoard run.
 
 ## Use Kalanos in your editor
 
