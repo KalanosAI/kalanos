@@ -4,7 +4,7 @@ A `tf2_msgs/TFMessage` holds an array of transforms, a `control_msgs/DynamicJoin
 an array of interface values: each element is one frame pair, joint or body,
 and its numbers mean something only under its name.
 Whether and how an array's elements are named is read once from the message schema,
-so it holds for any message type, in ROS 2 or protobuf:
+so it holds for any message type, in ROS 2, protobuf or JSON:
 
 1. a frame pair, `<parent frame>-><child frame>`, from a `header.frame_id`
    or a `parent_frame_id`, and a `child_frame_id`;
@@ -59,6 +59,9 @@ _RARE_SHARE = 0.05
 # The suffix that marks an array of messages in a field template.
 _ARRAY = "[]"
 
+# What a JSON message holds besides objects, none of which has fields.
+_JSON_VALUES = (str, int, float, list)
+
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
@@ -73,7 +76,8 @@ class SchemaField(NamedTuple):
     name : str
         The field's name.
     kind : str
-        `number`, `string`, `message`, `header` for a `std_msgs/Header`,
+        `number`, `string`, `message`, `header` for a `std_msgs/Header`
+        or a JSON `header` object with a `frame_id`,
         or `other` for anything carrying no value to name or grade.
     array : bool
         Whether the field holds a sequence.
@@ -224,8 +228,8 @@ class TopicElements:
         if rule.kind == "frame_pair":
             return [_frame_pair(item, rule) for item in items]
         if rule.kind == "name_field":
-            return [str(_attribute(item, rule.name_path)) for item in items]
-        names = list(_attribute(node, rule.name_path))
+            return [_text(_attribute(item, rule.name_path)) for item in items]
+        names = [_text(name) for name in _items(node, rule.name_path)]
         return names if len(names) == len(items) else None
 
     def _visit(
@@ -236,7 +240,7 @@ class TopicElements:
         for rule in self._children.get(parent, ()):
             if rule.template in self.unusable or rule.template in self.mismatched:
                 continue
-            items = _attribute(node, rule.path)
+            items = _items(node, rule.path)
             if not items:
                 continue
             if rule.kind == "unnamed":
@@ -679,20 +683,48 @@ def element_rules(root: str, types: SchemaTypes) -> list[ElementRule]:
 
 
 def _attribute(node: Any, path: Sequence[str]) -> Any:
-    """Follow a path of attributes from `node`."""
+    """Follow a path of fields from `node`; `None` where a JSON message lacks one."""
 
     for name in path:
-        node = getattr(node, name)
+        if isinstance(node, dict):
+            node = node.get(name)
+        elif node is None or isinstance(node, _JSON_VALUES):
+            return None
+        else:
+            node = getattr(node, name)
     return node
+
+
+def _items(node: Any, path: Sequence[str]) -> Any:
+    """Read the array at `path`; empty where a JSON message holds no array there."""
+
+    value = _attribute(node, path)
+    if value is None or (isinstance(node, dict) and not isinstance(value, list)):
+        return ()
+    return value
+
+
+def _text(value: Any) -> str:
+    """Read an element's name; blank when it can't be a channel's.
+
+    A JSON message may hold another type where its schema declares a string,
+    or half of a surrogate pair, which no column name can hold.
+    """
+
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return ""
+    return value
 
 
 def _frame_pair(item: Any, rule: ElementRule) -> str:
     """Name a transform `<parent>-><child>`; blank when either frame is."""
 
-    parent = (
-        _attribute(item, rule.name_path) if rule.name_path else item.header.frame_id
-    )
-    child = item.child_frame_id
+    parent = _text(_attribute(item, rule.name_path or ("header", "frame_id")))
+    child = _text(_attribute(item, ("child_frame_id",)))
     return f"{parent}->{child}" if parent and child else ""
 
 
@@ -720,7 +752,7 @@ def _name_inner(
 
     field, names_field = inner
     columns, sources = _inner_columns(
-        field, tuple(getattr(item, names_field, ())), tuple(row)
+        field, tuple(_text(name) for name in _items(item, (names_field,))), tuple(row)
     )
     return dict(zip(columns, row.values(), strict=True)), sources
 

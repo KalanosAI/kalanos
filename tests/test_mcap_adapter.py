@@ -46,6 +46,7 @@ from kalanos.analysis.adapters.mcap.adapter import (
     _field_dtypes,
     _long_type_name,
 )
+from kalanos.analysis.adapters.mcap.messages import json_schema
 from kalanos.analysis.adapters.video import DecodeFailed, SampledFrames
 from kalanos.analysis.bindings import resolve_stream, typed_views
 from kalanos.analysis.metrics import vision
@@ -3334,15 +3335,22 @@ def _protobuf_topic(messages: list[dict], topic: str = "/pb") -> tuple:
 
 
 def _json_topic(
-    messages: Sequence[object], topic: str = "/json", schema_name: str = "test.Json"
+    messages: Sequence[object],
+    topic: str = "/json",
+    schema_name: str = "test.Json",
+    schema: object = None,
 ) -> tuple:
-    """Lay out JSON messages as a topic for `_write_encoded`; bytes go in as given."""
+    """Lay out JSON messages as a topic for `_write_encoded`; bytes go in as given.
+
+    The schema says only that a message is an object, unless one is given.
+    """
 
     data = [
         message if isinstance(message, bytes) else json.dumps(message).encode()
         for message in messages
     ]
-    return topic, "json", schema_name, "jsonschema", b'{"type": "object"}', data
+    text = json.dumps(schema or {"type": "object"}).encode()
+    return topic, "json", schema_name, "jsonschema", text, data
 
 
 def _write_encoded(path, topics: list[tuple]) -> None:
@@ -4873,3 +4881,308 @@ def test_an_image_type_without_its_fields_drops_its_topic(
 
     assert [s.source_field for s in episode.streams] == ["/joint_states"]
     assert "topic '/odd' could not be decoded" in caplog.text
+
+
+# ░▀▀█░█▀▀░█▀█░█▀█░░░█▀▀░█░░░█▀▀░█▄█░█▀▀░█▀█░▀█▀░█▀▀
+# ░░░█░▀▀█░█░█░█░█░░░█▀▀░█░░░█▀▀░█░█░█▀▀░█░█░░█░░▀▀█
+# ░▀▀░░▀▀▀░▀▀▀░▀░▀░░░▀▀▀░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀░▀░░▀░░▀▀▀
+
+
+_NUMBER = {"type": "number"}
+_STRING = {"type": "string"}
+
+
+def _object(**properties: object) -> dict:
+    """Write the JSON schema of an object."""
+
+    return {"type": "object", "properties": properties}
+
+
+def _array(items: object) -> dict:
+    """Write the JSON schema of an array."""
+
+    return {"type": "array", "items": items}
+
+
+_JSON_STAMP = _object(sec={"type": "integer"}, nsec={"type": "integer"})
+_JSON_XYZW = _object(x=_NUMBER, y=_NUMBER, z=_NUMBER, w=_NUMBER)
+_JSON_JOINT = _object(
+    name=_STRING,
+    confidence=_NUMBER,
+    pose=_object(position=_array(_NUMBER), orientation=_JSON_XYZW),
+)
+
+
+def _json_streams(path, caplog, messages, schema) -> tuple[dict[str, Stream], list]:
+    """Read one JSON topic `/json` as its streams and warnings."""
+
+    _write_encoded(path, [_json_topic(messages, schema=schema)])
+    return _streams_of(path, caplog)
+
+
+def test_json_elements_with_names_become_channels(tmp_path, caplog):
+    """Verify a hand's joints give their numbers under each joint's name."""
+
+    def joint(name: str, i: int) -> dict:
+        return {
+            "name": name,
+            "confidence": 0.5 + i,
+            "pose": {
+                "position": [1.0 * i, 2.0, 3.0],
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            },
+        }
+
+    messages = [
+        {"seq": i, "joints": [joint("wrist", i), joint("thumb", 10 + i)]}
+        for i in range(3)
+    ]
+    schema = _object(seq={"type": "integer"}, joints=_array(_JSON_JOINT))
+
+    streams, warnings = _json_streams(tmp_path / "h.mcap", caplog, messages, schema)
+
+    fields = [
+        "confidence",
+        *(f"pose.position_{i}" for i in range(3)),
+        *(f"pose.orientation.{axis}" for axis in "xyzw"),
+    ]
+    frame = _frame(streams["/json"])
+    assert set(frame) == {
+        "seq",
+        *(f"joints.{name}.{field}" for name in ("wrist", "thumb") for field in fields),
+    }
+    assert frame["joints.wrist.pose.position_0"] == [0.0, 1.0, 2.0]
+    assert frame["joints.thumb.confidence"] == [10.5, 11.5, 12.5]
+    assert warnings == []
+
+    # A place in space is not a joint angle.
+    bound = resolve_stream(streams["/json"], dictionary=load_default_dictionary())
+    types = {c.binding.taxonomy_type for c in bound.channels if c.binding is not None}
+    assert types == {"unmapped./json"}
+
+
+def test_each_json_publisher_becomes_one_stream(tmp_path, caplog):
+    """Verify status names that alternate split the topic, each on its own stamps."""
+
+    names = ("Sensors", "Steering Angle")
+    messages = [
+        {
+            "header": {"stamp": {"sec": 5, "nsec": i * 1000}},
+            "status": [
+                {
+                    "level": i,
+                    "name": names[i % 2],
+                    "values": [{"key": "brake", "value": "0.1"}],
+                }
+            ],
+        }
+        for i in range(6)
+    ]
+    schema = _object(
+        header=_object(stamp=_JSON_STAMP),
+        status=_array(
+            _object(
+                level={"type": "integer"},
+                name=_STRING,
+                values=_array(_object(key=_STRING, value=_STRING)),
+            )
+        ),
+    )
+
+    streams, warnings = _json_streams(tmp_path / "d.mcap", caplog, messages, schema)
+
+    assert set(streams) == {f"/json:status.{name}" for name in names}
+    steering = streams["/json:status.Steering Angle"]
+    assert _frame(steering) == {"status.Steering Angle.level": [1.0, 3.0, 5.0]}
+    assert steering.native_timestamps is not None
+    assert steering.native_timestamps.to_list() == [
+        5_000_000_000 + i * 1000 for i in (1, 3, 5)
+    ]
+    assert warnings == []
+
+
+def test_json_elements_without_names_are_left_out_with_a_warning(tmp_path, caplog):
+    """Verify only an array that holds numbers is worth a warning."""
+
+    messages = [
+        {"seq": i, "poses": [{"x": 1.0}], "notes": [{"text": "a"}]} for i in range(3)
+    ]
+    schema = _object(
+        seq=_NUMBER,
+        poses=_array(_object(x=_NUMBER)),
+        notes=_array(_object(text=_STRING)),
+    )
+
+    streams, warnings = _json_streams(tmp_path / "u.mcap", caplog, messages, schema)
+
+    assert set(_frame(streams["/json"])) == {"seq"}
+    [warning] = warnings
+    assert "field 'poses[]' is an array of messages without names" in warning
+
+
+def test_json_elements_are_named_by_frames_or_by_a_list_beside_them(tmp_path, caplog):
+    """Verify the frame pair and parallel list rules read JSON messages."""
+
+    transform = {"header": {"frame_id": "odom"}, "child_frame_id": "base", "x": 1.0}
+    messages = [
+        {
+            "transforms": [transform],
+            "arm": {"ids": ["a", "b"], "motors": [{"amps": 1.0}, {"amps": 2.0}]},
+            "sensors": [{"name": "s", "keys": ["p", "q"], "values": [3.0, 4.0]}],
+        }
+    ] * 3
+    schema = _object(
+        transforms=_array(
+            _object(header=_object(frame_id=_STRING), child_frame_id=_STRING, x=_NUMBER)
+        ),
+        arm=_object(ids=_array(_STRING), motors=_array(_object(amps=_NUMBER))),
+        sensors=_array(
+            _object(name=_STRING, keys=_array(_STRING), values=_array(_NUMBER))
+        ),
+    )
+
+    streams, warnings = _json_streams(tmp_path / "n.mcap", caplog, messages, schema)
+
+    assert {name: values[0] for name, values in _frame(streams["/json"]).items()} == {
+        "transforms.odom->base.x": 1.0,
+        "arm.motors.a.amps": 1.0,
+        "arm.motors.b.amps": 2.0,
+        "sensors.s.p": 3.0,
+        "sensors.s.q": 4.0,
+    }
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [
+        ({}, None),
+        ({"joints": None}, None),
+        ({"joints": {"name": "a"}}, None),
+        ({"joints": "wrist"}, None),
+        ({"joints": ["wrist"]}, "leaves one blank"),
+        ({"joints": [{"confidence": 1.0}]}, "leaves one blank"),
+        ({"joints": [{"name": 7, "confidence": 1.0}]}, "leaves one blank"),
+        ({"joints": [{"name": "\ud800", "confidence": 1.0}]}, "leaves one blank"),
+        ({"hand": 3, "joints": []}, None),
+    ],
+    ids=[
+        "missing",
+        "null",
+        "object",
+        "string",
+        "bare-item",
+        "no-name",
+        "numeric-name",
+        "half-surrogate",
+        "path-through-a-number",
+    ],
+)
+def test_json_that_contradicts_its_schema_keeps_its_other_channels(
+    tmp_path, caplog, held, expected
+):
+    """Verify an array that isn't what the schema says costs only that array."""
+
+    schema = _object(
+        seq=_NUMBER,
+        joints=_array(_JSON_JOINT),
+        hand=_object(joints=_array(_JSON_JOINT)),
+    )
+    messages = [{"seq": i, **held} for i in range(3)]
+
+    streams, warnings = _json_streams(tmp_path / "c.mcap", caplog, messages, schema)
+
+    assert _frame(streams["/json"])["seq"] == [0.0, 1.0, 2.0]
+    assert not any("joints" in name for name in _frame(streams["/json"]))
+    if expected is None:
+        assert warnings == []
+    else:
+        assert any(expected in warning for warning in warnings)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [b"not json", b"", b"[]", b"true", b'{"properties": {"hands": {"type": "array"}}}'],
+)
+def test_a_json_schema_that_describes_no_element_changes_nothing(
+    tmp_path, caplog, schema
+):
+    """Verify a schema that can't name elements leaves the topic's own channels."""
+
+    path = tmp_path / "s.mcap"
+    data = [json.dumps(_json_sample(i)).encode() for i in range(3)]
+    _write_encoded(path, [("/json", "json", "test.Json", "jsonschema", schema, data)])
+
+    streams, warnings = _streams_of(path, caplog)
+
+    assert set(_frame(streams["/json"])) == {
+        "velocity.x",
+        "velocity.y",
+        "position_0",
+        "position_1",
+        "ok",
+    }
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        ({"$ref": "#/$defs/Joint"}, ("message", False)),
+        ({"$ref": "#/$defs/a~1b%20c"}, ("number", False)),
+        ({"$ref": "#/$defs/Maybe/anyOf/1"}, ("message", False)),
+        ({"$ref": "#/$defs/Maybe/anyOf/2"}, ("other", False)),
+        ({"$ref": "#/$defs/Loop"}, ("other", False)),
+        ({"$ref": "#/$defs/Missing"}, ("other", False)),
+        ({"$ref": "https://example.com/joint.json"}, ("other", False)),
+        ({"type": ["number", "null"]}, ("number", False)),
+        ({"type": ["number", "string"]}, ("other", False)),
+        ({"anyOf": [{"$ref": "#/$defs/Joint"}, {"type": "null"}]}, ("message", False)),
+        ({"oneOf": [_NUMBER, _STRING]}, ("other", False)),
+        ({"allOf": [{"$ref": "#/$defs/Joint"}]}, ("message", False)),
+        (_array({"$ref": "#/$defs/Joint"}), ("message", True)),
+        ({"items": _NUMBER}, ("number", True)),
+        (_array(_array(_NUMBER)), ("other", True)),
+        (_array([_NUMBER, _NUMBER]), ("other", True)),
+        ({"type": "array"}, ("other", True)),
+        (_JSON_STAMP, ("other", False)),
+        ({"type": "object"}, ("other", False)),
+        (True, ("other", False)),
+    ],
+)
+def test_a_json_schema_field_is_read_as_one_kind(node, expected):
+    """Verify references, nullables and nesting each resolve to one kind of field."""
+
+    schema = {
+        **_object(field=node),
+        "$defs": {
+            "Joint": _JSON_JOINT,
+            "a/b c": _NUMBER,
+            "Loop": {"$ref": "#/$defs/Loop"},
+            "Maybe": {"anyOf": [{"type": "null"}, _JSON_JOINT]},
+        },
+    }
+
+    root, types = json_schema(json.dumps(schema))
+
+    [field] = types[root]
+    assert (field.kind, field.array) == expected
+
+
+def test_a_json_type_that_holds_itself_is_described_once():
+    """Verify a recursive schema ends, whether it names itself or the root."""
+
+    link = _object(
+        name=_STRING,
+        mass=_NUMBER,
+        children=_array({"$ref": "#/$defs/Link"}),
+        tree={"$ref": "#"},
+    )
+    schema = {"$ref": "#/$defs/Link", "$defs": {"Link": link}}
+
+    root, types = json_schema(json.dumps(schema))
+
+    assert root == "#/$defs/Link"
+    assert [field.type_key for field in types[root]] == [None, None, root, root]
+    assert len(types) == 1
+    assert mcap_elements.element_rules(root, types) == []

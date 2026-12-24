@@ -67,6 +67,8 @@ entries:
     shape: per_joint
     unit: rad
     aliases: [arm_joints, joint_angles, joint_positions, position, q, qpos, robot0_joint_pos, sensor_msgs/msg/JointState]
+    # A pose's `position` is a point in space, in metres.
+    excluded_parents: {position: [pose, "*_pose"]}
     # Each name glob matches up to the name's end, so a joint name followed by another quantity (`shoulder_pan.load`, `kLeftElbow_dq`) stays unmapped.
     # LeRobot motor-bus names (`<motor>.pos`), then joint names as SO-100, Unitree G1, AgileX and ALOHA arms declare them.
     # Finger and hand channels are left to the gripper and hand rules.

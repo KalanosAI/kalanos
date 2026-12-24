@@ -561,6 +561,10 @@ def snr_db(ctx: ChannelContext) -> MetricResult:
     noise_variance = float(raw_noise_variance)
     if not all(math.isfinite(v) and v >= 0 for v in (signal_variance, noise_variance)):
         return not_applicable("component variance is not finite")
+    # The rolling mean of a constant can differ from it by a rounding error,
+    # which would leave two tiny variances whose ratio reads as heavy noise.
+    if values.drop_nulls().n_unique() == 1:
+        signal_variance = noise_variance = 0.0
     signal_std, residual_std = math.sqrt(signal_variance), math.sqrt(noise_variance)
     assessment = noise_assessment(ctx, rate_hz, residual_std, signal_std)
     evidence = {

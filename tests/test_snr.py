@@ -359,6 +359,26 @@ def test_nonfinite_values_break_windows_without_contaminating_finite_results(inv
     assert r.evidence["n_samples"] == 391
 
 
+@pytest.mark.parametrize("value", [0.01389794, -0.08594216, 0.3, 0.1])
+def test_a_constant_channel_has_no_noise_ratio(value):
+    """Verify rounding in the rolling mean of a constant doesn't read as noise."""
+
+    for values in ([value] * 400, [value] * 200 + [None] + [value] * 199):
+        result = snr_db(_channel_ctx(values))
+
+        assert result.status == MetricStatus.NOT_APPLICABLE
+        assert result.evidence["reason"] == "smoothed signal variance is zero"
+
+
+def test_a_channel_that_is_almost_constant_is_measured():
+    """Verify a few samples off a constant value still give a ratio."""
+
+    values = [0.01389794] * 400
+    values[100], values[200] = 0.02, 0.03
+
+    assert snr_db(_channel_ctx(values)).value is not None
+
+
 def test_unknown_native_clock_units_abstain():
     ctx = context()
     ctx.stream.stream.native_timestamps = pl.Series(range(400))
