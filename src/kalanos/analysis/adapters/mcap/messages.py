@@ -14,6 +14,7 @@ and so are arrays of messages, which `elements` reads by name.
 import json
 import math
 from typing import Any, NamedTuple
+from urllib.parse import unquote
 
 # Internal
 from kalanos.analysis.adapters.mcap.elements import SchemaField, SchemaTypes
@@ -317,13 +318,38 @@ def _json_numbers(values: list[Any]) -> list[float] | None:
     return [math.nan if value is None else value for value in values]
 
 
-def json_fields(data: bytes) -> MessageFields:
-    """Parse a JSON message and read its fields.
+def json_message(data: bytes) -> dict[str, Any]:
+    """Parse a JSON message.
 
     Parameters
     ----------
     data : bytes
         The message's bytes.
+
+    Returns
+    -------
+    dict[str, Any]
+        The message's object.
+
+    Raises
+    ------
+    ValueError
+        If the bytes are not valid JSON, or hold something other than an object.
+    """
+
+    message = json.loads(data)
+    if not isinstance(message, dict):
+        raise ValueError("message is not a JSON object")
+    return message
+
+
+def json_fields(message: dict[str, Any]) -> MessageFields:
+    """Read a JSON message's fields.
+
+    Parameters
+    ----------
+    message : dict[str, Any]
+        The parsed message, or one object inside it.
 
     Returns
     -------
@@ -334,13 +360,8 @@ def json_fields(data: bytes) -> MessageFields:
     Raises
     ------
     ValueError
-        If the bytes are not valid JSON, hold something other than an object,
-        or name a field with text that UTF-8 can't encode.
+        If a field is named with text that UTF-8 can't encode.
     """
-
-    message = json.loads(data)
-    if not isinstance(message, dict):
-        raise ValueError("message is not a JSON object")
 
     numbers: dict[str, float | list[float]] = {}
     strings: dict[str, str] = {}
@@ -368,3 +389,158 @@ def json_fields(data: bytes) -> MessageFields:
 
     walk(message, "")
     return MessageFields(numbers, strings, _stamp_of(times))
+
+
+def _json_type(node: dict[str, Any]) -> str | None:
+    """Read the one type a JSON schema gives a value, `null` aside.
+
+    Parameters
+    ----------
+    node : dict[str, Any]
+        A JSON schema.
+
+    Returns
+    -------
+    str or None
+        The type, taken from `properties` or `items` when the schema states none;
+        `None` when it allows several or says nothing.
+    """
+
+    declared = node.get("type")
+    if isinstance(declared, list):
+        declared = [each for each in declared if each != "null"]
+        return declared[0] if len(declared) == 1 else None
+    if declared is None:
+        if "properties" in node:
+            return "object"
+        if "items" in node:
+            return "array"
+    return declared
+
+
+def _json_pointer(schema: Any, reference: str) -> Any:
+    """Follow a reference such as `#/$defs/Joint` inside its own schema.
+
+    Parameters
+    ----------
+    schema : Any
+        The whole JSON schema.
+    reference : str
+        The unquoted `$ref`.
+
+    Returns
+    -------
+    Any
+        What the reference names, or `None` when it names nothing in this schema.
+    """
+
+    if reference == "#":
+        return schema
+    if not reference.startswith("#/"):
+        return None
+    node = schema
+    for part in reference[2:].split("/"):
+        if isinstance(node, dict):
+            node = node.get(part.replace("~1", "/").replace("~0", "~"))
+        elif isinstance(node, list) and part.isdecimal() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def json_schema(text: str) -> tuple[str, SchemaTypes]:
+    """Describe a JSON schema's objects for the naming rules.
+
+    Parameters
+    ----------
+    text : str
+        The JSON schema.
+
+    Returns
+    -------
+    tuple[str, SchemaTypes]
+        The root's key, and each object's fields by its JSON pointer,
+        such as `#/properties/joints/items`.
+        A reference is followed only inside this schema.
+        A time, and a field that may hold several types, are `other`.
+        No type when the text is not a JSON schema of an object.
+    """
+
+    types: SchemaTypes = {}
+    try:
+        schema = json.loads(text)
+    except ValueError:
+        return "#", types
+
+    def resolve(node: Any, key: str) -> tuple[dict[str, Any], str]:
+        """Follow references and nullable wrappers to the schema they stand for."""
+
+        seen: set[str] = set()
+        while isinstance(node, dict) and key not in seen:
+            seen.add(key)
+            reference = node.get("$ref")
+            if isinstance(reference, str):
+                key = unquote(reference)
+                node = _json_pointer(schema, key)
+                continue
+            if _json_type(node) is not None:
+                return node, key
+            branches = [
+                (branch, f"{key}/{word}/{index}")
+                for word in ("anyOf", "oneOf", "allOf")
+                if isinstance(node.get(word), list)
+                for index, branch in enumerate(node[word])
+                if branch != {"type": "null"}
+            ]
+            if len(branches) != 1:
+                break
+            node, key = branches[0]
+        # An empty schema allows anything, so it has no kind to name or grade.
+        return {}, key
+
+    def properties(node: dict[str, Any]) -> dict[str, Any]:
+        """The fields an object schema declares."""
+
+        held = node.get("properties")
+        return held if _json_type(node) == "object" and isinstance(held, dict) else {}
+
+    def is_header(node: dict[str, Any], key: str) -> bool:
+        """Whether an object holds a `frame_id` string, as a ROS header does."""
+
+        frame, _ = resolve(properties(node).get("frame_id"), f"{key}/frame_id")
+        return _json_type(frame) == "string"
+
+    def describe(name: str, node: Any, key: str, array: bool) -> SchemaField:
+        """Describe one field, and the object it holds when it holds one."""
+
+        node, key = resolve(node, key)
+        kind = _json_type(node)
+        if kind in ("number", "integer", "boolean"):
+            return SchemaField(name, "number", array)
+        if kind == "string":
+            return SchemaField(name, "string", array)
+        if kind == "array" and not array:
+            return describe(name, node.get("items"), f"{key}/items", True)
+        held = properties(node)
+        is_time = any(held.keys() == {"sec", part} for part in _JSON_NANOSECONDS)
+        if not held or is_time:
+            return SchemaField(name, "other", array)
+        if name == "header" and not array and is_header(node, key):
+            return SchemaField(name, "header", array, key)
+        if key not in types:
+            walk(node, key)
+        return SchemaField(name, "message", array, key)
+
+    def walk(node: dict[str, Any], key: str) -> None:
+        """Describe every field of the object at `key`."""
+
+        fields = types[key] = []
+        for name, each in properties(node).items():
+            part = name.replace("~", "~0").replace("/", "~1")
+            fields.append(describe(name, each, f"{key}/properties/{part}", False))
+
+    root, root_key = resolve(schema, "#")
+    if properties(root):
+        walk(root, root_key)
+    return root_key, types

@@ -56,6 +56,8 @@ from kalanos.analysis.adapters.mcap.images import (
 from kalanos.analysis.adapters.mcap.messages import (
     MessageFields,
     json_fields,
+    json_message,
+    json_schema,
     protobuf_dtypes,
     protobuf_fields,
     protobuf_schema,
@@ -223,7 +225,7 @@ class _ReadableTopic(NamedTuple):
         The message type; a ROS 2 type is in its `pkg/msg/Name` spelling,
         whichever one the bag uses.
     schema_text : str
-        A ROS 2 type's ros2msg text; empty for another encoding.
+        A ROS 2 type's ros2msg text or a JSON topic's schema; empty for protobuf.
     """
 
     encoding: str
@@ -486,7 +488,7 @@ class McapAdapter:
                                     decoded.DESCRIPTOR
                                 )
                         elif how.encoding == JSON:
-                            fields = decoded
+                            fields = json_fields(decoded)
                         elif how.schema_name in FOXGLOVE_ROS2_TYPES:
                             stamp_ns = _foxglove_stamp_ns(decoded)
                         if fields is not None and not how.is_image:
@@ -880,11 +882,13 @@ def _readable_channels(summary: Summary) -> dict[str, _ReadableTopic]:
         if schema is None or schema.encoding != _SCHEMA_ENCODINGS.get(encoding):
             continue
         ros2 = encoding == CDR
+        described = encoding in (CDR, JSON)
         readable[channel.topic] = _ReadableTopic(
             encoding,
             _long_type_name(schema.name) if ros2 else schema.name,
-            # The text only fills `source_dtype`, so bad bytes must not refuse the file.
-            schema.data.decode(errors="replace") if ros2 else "",
+            # The text gives only types and element names,
+            # so bad bytes must not refuse the file.
+            schema.data.decode(errors="replace") if described else "",
         )
     return readable
 
@@ -1252,8 +1256,7 @@ def _decoder_for(
     Returns
     -------
     Callable[[bytes], Any]
-        Turns a message's bytes into a decoded message,
-        or into its `MessageFields` for JSON.
+        Turns a message's bytes into a decoded message, a `dict` for JSON.
 
     Raises
     ------
@@ -1267,7 +1270,7 @@ def _decoder_for(
     if schema is None or schema.encoding != _SCHEMA_ENCODINGS[expected]:
         raise ValueError(f"no decoder for {encoding}")
     if encoding == JSON:
-        return json_fields
+        return json_message
     decoder = factories[encoding].decoder_for(encoding, schema)
     if decoder is None:
         raise ValueError(f"no decoder for {encoding}")
@@ -1500,6 +1503,15 @@ def _protobuf_leaves(item: Any, long: dict[str, int]) -> ElementLeaves:
     """Read one decoded protobuf element's numbers and its own timestamp."""
 
     fields = protobuf_fields(item)
+    return _fields_row(fields, long=long) or {}, fields.stamp
+
+
+def _json_leaves(item: Any, long: dict[str, int]) -> ElementLeaves:
+    """Read one JSON element's numbers and its own timestamp."""
+
+    if not isinstance(item, dict):
+        return {}, None
+    fields = json_fields(item)
     return _fields_row(fields, long=long) or {}, fields.stamp
 
 
@@ -1934,7 +1946,7 @@ def _topic_stream(
 def _topic_elements(how: _ReadableTopic, decoded: Any) -> TopicElements | None:
     """Set up the reading of a topic's named elements from its first message.
 
-    A trajectory's points keep their own reading, and JSON gives no schema to name by.
+    A trajectory's points keep their own reading.
 
     Parameters
     ----------
@@ -1964,7 +1976,8 @@ def _topic_elements(how: _ReadableTopic, decoded: Any) -> TopicElements | None:
         root, types = protobuf_schema(decoded.DESCRIPTOR)
         leaves = _protobuf_leaves
     else:
-        return None
+        root, types = json_schema(how.schema_text)
+        leaves = _json_leaves
     rules = element_rules(root, types)
     return TopicElements(rules, leaves) if rules else None
 
