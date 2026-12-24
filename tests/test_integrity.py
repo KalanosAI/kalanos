@@ -7,6 +7,7 @@
 # Built-in
 import math
 import statistics
+from collections.abc import Mapping, Sequence
 
 # External
 import polars as pl
@@ -104,7 +105,7 @@ _DENSE_SPIKE_STEPS = (
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
-def _taxel_stream_ctx(columns: dict[str, list[float]]) -> StreamContext:
+def _taxel_stream_ctx(columns: Mapping[str, Sequence[float | None]]) -> StreamContext:
     """Wrap a dict of cell columns in a StreamContext, on a regular 50 Hz clock."""
 
     n_samples = len(next(iter(columns.values())))
@@ -240,6 +241,40 @@ def test_hysteresis_grows_with_skew_severity():
     assert mild.value is not None
     assert severe.value is not None
     assert severe.value > mild.value
+
+
+def test_hysteresis_pairs_around_the_first_of_two_equal_peaks():
+    """A rounding difference between tied peaks must not move the pairing center."""
+
+    # The four cells at sample 1 average to 0.55, matching sample 3.
+    ctx = _taxel_stream_ctx(
+        {
+            f"taxel_{i}": [0.0, value, 0.25, 0.55, 0.4, 0.2, 0.1, 0.0]
+            for i, value in enumerate([0.4, 0.5, 0.6, 0.7])
+        }
+    )
+
+    result = hysteresis(ctx)
+
+    assert result.evidence["peak_index"] == 1
+    assert result.evidence["n_pairs_compared"] == 1
+    assert result.value == pytest.approx(0.25 / 0.55)
+
+
+def test_hysteresis_omits_missing_cells_from_the_row_mean():
+    """The remaining cell alone sets the peak when its neighbor is missing."""
+
+    ctx = _taxel_stream_ctx(
+        {
+            "left": [0.0, 1.0, 0.75, 0.5, 0.25, 0.0, 0.0, 0.0],
+            "right": [0.0, None, 0.75, 0.5, 0.25, 0.0, 0.0, 0.0],
+        }
+    )
+
+    result = hysteresis(ctx)
+
+    assert result.evidence["peak_index"] == 1
+    assert result.value == pytest.approx(0.75)
 
 
 def test_hysteresis_is_not_applicable_on_a_monotonic_rise():
