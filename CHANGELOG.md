@@ -4,6 +4,14 @@ All notable changes to Kalanos are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Kalanos uses [Semantic Versioning](https://semver.org/).
 Before 1.0, a minor version can break the report schema or the CLI.
 
+## [0.11.2] - 2026-12-24
+
+### Changed
+
+- Clarified the local LeRobot v3 quickstart, per-camera video coverage, synchronization limitations, ROS 2 MCAP support, and CI gate example in the README and PyPI package description. Added direct links to the validator guide and public audit Hub.
+- Added a WetLab camera review notebook for recording-level findings, reviewer decisions, and optional separate-copy command previews. Linked the company page from the README.
+- No grader implementation, dependencies, or report-schema changes.
+
 ## [0.11.1] - 2026-12-15
 
 ### Changed
@@ -486,6 +494,7 @@ Every episode now gets one decision, and the readiness score, the gate and the e
 
 Initial public release.
 
+[0.11.2]: https://github.com/KalanosAI/kalanos/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/KalanosAI/kalanos/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/KalanosAI/kalanos/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/KalanosAI/kalanos/compare/v0.10.3...v0.10.4

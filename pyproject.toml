@@ -1,6 +1,6 @@
 [project]
 name = "kalanos"
-version = "0.11.1"
+version = "0.11.2"
 description = "Validate robotics datasets before policy training. Audit LeRobot, HDF5, ROS 2 MCAP, CSV, and JSON recordings locally and see which episodes to replay and why."
 readme = "README.md"
 requires-python = ">=3.10"
