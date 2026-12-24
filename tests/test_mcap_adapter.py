@@ -1063,6 +1063,50 @@ def _frame_transforms_schema() -> tuple[bytes, type]:
     return files.SerializeToString(), message_class
 
 
+def _grade_joint_states(tmp_path, velocities) -> Report:
+    """Grade a one-topic JointState bag of sine positions.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Where to write the bag.
+    velocities : Callable[[int], list[float]]
+        Each joint's velocity in the message at an index.
+
+    Returns
+    -------
+    Report
+        The bag's report.
+    """
+
+    (tmp_path / "bag").mkdir()
+    messages = _joint_state_messages(
+        200, 10_000_000, lambda t: (math.sin(t), math.cos(t))
+    )
+    for i, (_, _, message) in enumerate(messages):
+        message["velocity"] = velocities(i)
+    _write_timed_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (
+                "/joint_states",
+                "sensor_msgs/msg/JointState",
+                _JOINT_STATE_MSGDEF,
+                messages,
+            )
+        ],
+    )
+    return grade(tmp_path / "bag")
+
+
+def _typed_metrics(report: Report, taxonomy_type: str) -> dict:
+    """Return the metrics of the one episode's stream of a taxonomy type."""
+
+    [episode] = report.episodes
+    [stream] = [s for s in episode.streams if s.taxonomy_type == taxonomy_type]
+    return stream.metrics
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -1848,6 +1892,52 @@ def test_a_command_topic_is_tracked_against_joint_states(tmp_path):
         assert tracked[name].reason == (
             f"no position state channel named '{name}' in the same table"
         )
+
+
+def test_jerk_and_chatter_compute_on_a_joint_state_topic(tmp_path):
+    """Verify a JointState bag gets all three metrics with no binding evidence."""
+
+    report = _grade_joint_states(
+        tmp_path, lambda i: [math.cos(i / 100), -math.sin(i / 100)]
+    )
+
+    position = _typed_metrics(report, "proprio.joint_position")
+    velocity = _typed_metrics(report, "proprio.joint_velocity")
+    for result in (
+        position["mean_jerk_norm"],
+        position["max_abs_jerk"],
+        velocity["action_chatter"],
+    ):
+        assert result.value is not None, result.evidence
+        assert result.status is MetricStatus.REPORT_ONLY
+        assert result.evidence["n_channels"] == 2
+
+
+def test_chatter_is_not_applicable_on_a_still_joint_state_topic(tmp_path):
+    """Verify an all-zero velocity says there is no spread to normalise by."""
+
+    report = _grade_joint_states(tmp_path, lambda i: [0.0, 0.0])
+
+    chatter = _typed_metrics(report, "proprio.joint_velocity")["action_chatter"]
+    assert chatter.status is MetricStatus.NOT_APPLICABLE
+    assert chatter.evidence["reason"] == (
+        "no channel has non-zero standard deviation to normalise by"
+    )
+
+
+def test_a_nan_velocity_joint_does_not_make_the_episode_unknown(tmp_path):
+    """Verify one joint's NaN is left out of chatter and raises no analysis error."""
+
+    report = _grade_joint_states(
+        tmp_path, lambda i: [math.cos(i / 100), math.nan if i == 50 else i / 100]
+    )
+
+    chatter = _typed_metrics(report, "proprio.joint_velocity")["action_chatter"]
+    assert chatter.value is not None, chatter.evidence
+    assert chatter.evidence["skipped_non_finite_channels"] == ["velocity.b"]
+    [episode] = report.episodes
+    assert episode.eligibility is not None
+    assert "analysis_error" not in {r.id for r in episode.eligibility.reasons}
 
 
 def test_a_mapped_joint_state_command_topic_is_tracked(tmp_path):

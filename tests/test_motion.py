@@ -4,6 +4,9 @@
 # ░█░░░░█░░█▀▄░█▀▄░█▀█░█▀▄░░█░░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
+# Built-in
+import math
+
 # External
 import polars as pl
 import pytest
@@ -14,6 +17,7 @@ from kalanos.analysis.metrics.motion import (
     energy_proxy,
     hf_vibration_ratio,
     log_dimensionless_jerk,
+    max_abs_jerk,
     mean_jerk_norm,
     still_drift,
     velocity_spike_pct,
@@ -33,6 +37,20 @@ from kalanos.testing import (
 )
 
 
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+_NORMALISED_METRICS = pytest.mark.parametrize(
+    ("metric", "taxonomy_type"),
+    [
+        (mean_jerk_norm, "proprio.joint_position"),
+        (max_abs_jerk, "proprio.joint_position"),
+        (action_chatter, "proprio.joint_velocity"),
+    ],
+)
+_BAD_SAMPLES = pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
 # ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
@@ -47,6 +65,30 @@ def _scaled(stream: Stream, factor: float) -> Stream:
         [(pl.col(name) * factor).alias(name) for name in frame.columns]
     )
     return stream.model_copy(update={"payload": FramePayload(frame=scaled_frame)})
+
+
+def _with_bad_sample(stream: Stream, names: list[str], bad: float) -> Stream:
+    """Replace the sample at row 10 of each named channel with `bad`."""
+
+    assert isinstance(stream.payload, FramePayload)
+    frame = stream.payload.frame.with_columns(
+        pl.Series(name, [*values[:10], bad, *values[11:]])
+        for name in names
+        for values in [stream.payload.frame[name].to_list()]
+    )
+    return stream.model_copy(update={"payload": FramePayload(frame=frame)})
+
+
+def _without_channel(stream: Stream, name: str) -> Stream:
+    """Drop one channel and its column from a stream."""
+
+    assert isinstance(stream.payload, FramePayload)
+    return stream.model_copy(
+        update={
+            "channels": [c for c in stream.channels if c.name != name],
+            "payload": FramePayload(frame=stream.payload.frame.drop(name)),
+        }
+    )
 
 
 def _channel_ctx(stream: Stream, name: str = "tcp_pose_x_mm") -> ChannelContext:
@@ -129,6 +171,58 @@ def test_action_chatter_survives_a_null_run():
     result = action_chatter(stream_context(stream, is_regular=True))
 
     assert result.status in (MetricStatus.REPORT_ONLY, MetricStatus.NOT_APPLICABLE)
+
+
+@_NORMALISED_METRICS
+@_BAD_SAMPLES
+def test_a_channel_with_a_non_finite_sample_is_left_out_and_named(
+    metric, taxonomy_type, bad
+):
+    """The metric reads the other channels as if the bad one were not recorded."""
+
+    stream = clean_recording(taxonomy_type=taxonomy_type)
+    name = stream.channels[0].name
+
+    result = metric(
+        stream_context(_with_bad_sample(stream, [name], bad), is_regular=True)
+    )
+    expected = metric(stream_context(_without_channel(stream, name), is_regular=True))
+
+    assert expected.value is not None
+    assert result.value == expected.value
+    assert result.evidence["skipped_non_finite_channels"] == [name]
+    assert result.evidence["n_channels"] == len(stream.channels) - 1
+
+
+@_NORMALISED_METRICS
+@_BAD_SAMPLES
+def test_non_finite_samples_in_every_channel_are_not_applicable(
+    metric, taxonomy_type, bad
+):
+    """With no channel left to measure, the reason names the ones left out."""
+
+    stream = clean_recording(taxonomy_type=taxonomy_type)
+    names = [channel.name for channel in stream.channels]
+
+    result = metric(
+        stream_context(_with_bad_sample(stream, names, bad), is_regular=True)
+    )
+
+    assert result.status is MetricStatus.NOT_APPLICABLE
+    assert result.evidence["reason"] == (
+        "no channel has non-zero standard deviation to normalise by"
+        "; channels with non-finite samples are left out: " + ", ".join(names)
+    )
+
+
+@_NORMALISED_METRICS
+def test_finite_channels_add_no_non_finite_evidence(metric, taxonomy_type):
+    stream = clean_recording(taxonomy_type=taxonomy_type)
+
+    result = metric(stream_context(stream, is_regular=True))
+
+    assert result.value is not None
+    assert "skipped_non_finite_channels" not in result.evidence
 
 
 def test_still_drift_survives_a_null_run_in_the_tail():

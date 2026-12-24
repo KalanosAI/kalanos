@@ -98,7 +98,7 @@ An explicit Python `policy=` argument wins over a bundle's `policy` section. Oth
 
 ### Binding readiness
 
-`episodes[].streams[].channels[].channel.binding` carries a resolved channel's binding in the JSON report; `streams[].declared_channels[].binding` holds it for channels that were not graded. A binding records its origin, conflicts, and active and invalidated validation records, plus prerequisite readiness for numeric inspection, derivatives, limits and noise: whether the evidence a detector needs is in place, ahead of and separate from running that detector or granting calibration approval. Registered jerk and chatter calculations abstain when a channel's derivative prerequisites lack the required scoped binding evidence; generic numeric inspection continues regardless.
+`episodes[].streams[].channels[].channel.binding` carries a resolved channel's binding in the JSON report; `streams[].declared_channels[].binding` holds it for channels that were not graded. A binding records its origin, conflicts, and active and invalidated validation records, plus prerequisite readiness for numeric inspection, derivatives, normalised derivatives, limits and noise: whether the evidence a detector needs is in place, ahead of and separate from running that detector or granting calibration approval. `mean_jerk_norm`, `max_abs_jerk` and `action_chatter` need `normalised_derivatives`. A channel whose type comes from its message definition, such as a ROS 2 `JointState` field, satisfies it without a unit, because each channel is divided by its own spread. Any other channel needs the scoped evidence of `derivatives`, and the three metrics abstain without it. Generic numeric inspection continues regardless.
 
 ## CLI gate
 

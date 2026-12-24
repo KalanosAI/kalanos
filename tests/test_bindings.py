@@ -458,6 +458,65 @@ def test_new_evidence_can_revalidate_an_overridden_unit():
     assert b.capabilities["derivatives"].ready
 
 
+def test_a_message_defined_type_readies_normalised_derivatives_only():
+    """Verify a type from the message definition stands in for unit evidence."""
+
+    b = bind(joint_state(("position",))).channels[0].binding
+    assert b is not None
+    assert b.taxonomy_type == "proprio.joint_position"
+    assert b.capabilities["normalised_derivatives"].ready
+    assert b.capabilities["normalised_derivatives"].reasons == []
+    assert not b.capabilities["derivatives"].ready
+
+
+def test_a_name_inferred_type_does_not_ready_normalised_derivatives():
+    """Verify the same signal, typed by its field name, still needs evidence."""
+
+    b = bind(signal(("position_0",), "proprio.joint_position")).channels[0].binding
+    assert b is not None
+    assert b.taxonomy_type == "proprio.joint_position"
+    assert not b.capabilities["normalised_derivatives"].ready
+    assert not b.capabilities["derivatives"].ready
+
+
+def test_validated_derivatives_ready_normalised_derivatives():
+    b = bind(signal(), [validated_position()]).channels[0].binding
+    assert b is not None
+    assert b.capabilities["derivatives"].ready
+    assert b.capabilities["normalised_derivatives"].ready
+
+
+@pytest.mark.parametrize(
+    ("taxonomy_type", "ready"),
+    [("proprio.joint_position", True), ("proprio.gripper_width", False)],
+)
+def test_a_mapping_keeps_normalised_derivatives_only_for_the_same_type(
+    taxonomy_type, ready
+):
+    override = MappingOverride(
+        feature="mixed", taxonomy_type=taxonomy_type, origin=OverrideOrigin.ARGUMENT
+    )
+    b = bind(joint_state(("position",)), override=override).channels[0].binding
+    assert b is not None
+    assert b.taxonomy_type == taxonomy_type
+    assert b.capabilities["normalised_derivatives"].ready is ready
+
+
+def test_a_message_typed_command_needs_known_semantics():
+    """Verify the motion checks still apply to a channel its message types."""
+
+    stream = signal(("position_0",), "action.joint_position_command")
+    channel = stream.channels[0].model_copy(
+        update={"taxonomy_type": "action.joint_position_command"}
+    )
+    b = bind(stream.model_copy(update={"channels": [channel]})).channels[0].binding
+    assert b is not None
+    assert b.command == CommandSemantics.UNKNOWN
+    check = b.capabilities["normalised_derivatives"]
+    assert not check.ready
+    assert check.reasons == ["action is not an absolute/rate command"]
+
+
 def test_generic_metrics_need_no_physical_units_but_capability_gate_abstains():
     stream = bind(signal(), assertions())
     assert isinstance(stream.payload, FramePayload)
