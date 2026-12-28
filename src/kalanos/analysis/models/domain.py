@@ -407,6 +407,9 @@ class Stream(BaseModel):
         what gates a metric declaring `requires.regular_sampling`. Defaults
         `False` so a format that cannot say does not claim regularity it has
         not shown.
+    is_static : bool
+        Whether each value holds until a later one replaces it, as a static
+        transform does, so sample times and repeats describe no motion.
     channels : list[Channel]
         The scalar series inside this stream.
     """
@@ -431,6 +434,7 @@ class Stream(BaseModel):
     source_order: SourceOrder = Field(default_factory=SourceOrder)
     timestamp_dtype: TimestampDtype
     is_regular: bool = False
+    is_static: bool = False
     channels: list[Channel] = Field(default_factory=list)
 
     @model_validator(mode="after")

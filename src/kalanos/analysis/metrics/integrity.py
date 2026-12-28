@@ -24,7 +24,7 @@ from kalanos.analysis.localization import finite, source_values, support_for
 
 # Internal
 from kalanos.analysis.metrics.registry import metric
-from kalanos.analysis.metrics.results import not_applicable
+from kalanos.analysis.metrics.results import STATIC_REASON, not_applicable
 from kalanos.analysis.models.binding import Representation
 from kalanos.analysis.models.domain import FramePayload, Stream
 from kalanos.analysis.models.metrics import (
@@ -176,6 +176,7 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
     MetricResult
         `not_applicable` when:
         - the dtype is not numeric
+        - the stream is static, so each value holds until it is replaced
         - the channel takes exactly two values (a switch or flag)
         - an `angle` channel's unit has no known wrap period
         - no adjacent finite pair survives
@@ -185,6 +186,8 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
 
     if not ctx.values.dtype.is_numeric():
         return not_applicable("channel is not numeric; there is nothing to flatline")
+    if ctx.stream.stream.is_static:
+        return not_applicable(STATIC_REASON, inapplicable=True)
     if _is_switch(ctx.values):
         return not_applicable(_SWITCH_REASON.format(what="flatline"), inapplicable=True)
     period = angle_period(ctx.channel.binding)

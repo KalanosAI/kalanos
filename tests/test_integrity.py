@@ -23,6 +23,8 @@ from kalanos.analysis.metrics.integrity import (
     snr_db,
     spike_pct,
 )
+from kalanos.analysis.metrics.results import STATIC_REASON
+from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.domain import (
     Channel,
     Clock,
@@ -287,6 +289,21 @@ def test_a_constant_channel_is_still_checked_for_flatline():
 
     assert result.status == MetricStatus.REPORT_ONLY
     assert result.value == pytest.approx(100.0)
+
+
+def test_a_constant_channel_of_a_static_stream_is_not_checked_for_flatline():
+    """A static transform repeats its value until a later message replaces it."""
+
+    ctx = _channel_ctx([0.5] * 20)
+    stream = ctx.stream.stream.model_copy(update={"is_static": True})
+    static = ctx.model_copy(
+        update={"stream": ctx.stream.model_copy(update={"stream": stream})}
+    )
+    result = flatline_pct(static)
+
+    assert result.status == MetricStatus.NOT_APPLICABLE
+    assert result.availability == Availability.NOT_APPLICABLE
+    assert result.evidence["reason"] == STATIC_REASON
 
 
 def test_a_switch_with_glitches_on_it_is_measured_again():
