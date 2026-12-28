@@ -173,6 +173,7 @@ Whether the recorded motion is physically plausible. These need the taxonomy: je
 | `grasp_attempts` | EPISODE | `proprio.gripper_width` | count | Every close, over all gripper channels. Evidence carries the count per gripper as `by_gripper`, each close as `windows_s`, and the first as `window_s`. A partial close that never reaches the closed band is not an attempt. | report-only, no band |
 | `regrasp_candidates` | EPISODE | `proprio.gripper_width` + `proprio.joint_position` | count | A close, a reopen and a close again on one gripper, with the arm at the same pose at both closes. Evidence carries the count per gripper as `by_gripper`, each candidate from the reopen's start to the reclose's end as `windows_s`, and the first as `window_s`. | report-only, no band |
 | `suspected_empty_grasps` | EPISODE | `proprio.gripper_width` + declared limits + a contact or load signal | count | Closes that settle at the calibrated closed position with no contact or load signal rising. Evidence carries the count per gripper as `by_gripper`, each suspected close as `windows_s`, the first as `window_s`, and the grippers left out with their reason as `skipped`. | report-only, no band |
+| `pick_place_stages` | EPISODE | `proprio.gripper_width`, with `action.gripper_command`, a contact signal or `proprio.ee_pose` where recorded | count | How many of the four stages of a tabletop pick and place the recording shows completed. Evidence carries each stage as `stages`, the last completed one as `last_completed`, and when progress stopped as `stopped_s`. **Not applicable** without a gripper channel, or with several. | report-only, no band |
 
 ### Jerk metrics are report-only
 
@@ -232,6 +233,34 @@ A metric that can't run is not applicable with its reason, never 0:
 - `the gripper streams cover no time` for the rate;
 - `no arm pose for <gripper>` for `regrasp_candidates`, when a gripper closes twice or more and no arm stream can be matched to it;
 - `no calibrated closed position` and `no contact or load signal` for `suspected_empty_grasps`. When only some grippers lack one, the others are read and `skipped` names those left out.
+
+### `pick_place_stages` reads recorded signals alone
+
+The metric follows one versioned profile, `tabletop_pick_place` version 1, and needs no configuration. It reads every recording with one gripper channel, whatever its task, so on a recording that isn't a pick and place the stages mean little. It never says whether the task succeeded, and a success label in the dataset is not read.
+
+| Stage | `Completed` | `Not completed` | `Not reached` | `Unknown` |
+|---|---|---|---|---|
+| approach | the grasp is completed | never | never | otherwise |
+| grasp | the gripper holds something for 0.5 s or more | every close is a suspected empty grasp | the gripper stays open, or at one position, throughout | otherwise |
+| lift | the end effector rises 3 cm while holding | the hold, or the recording, ends before that | the grasp is not completed or not reached | otherwise |
+| placement | never | never | the lift is not completed, an earlier stage is not reached, or the recording ends while holding | otherwise |
+
+Each entry of `stages` carries `stage`, `status`, `signals`, `reason` and, when an event anchors it, `window_s` and `replay_s`, the time to replay from. The HTML report shows them as a table under the episode.
+
+- The gripper holds something when, having closed by 10% of its span or more, it stays more open than its command by over 8% of the span, beyond the usual offset between the two while open. An object between the fingers stops them short of the command. A hold starts with both still for 0.25 s and lasts while the gap does. With declared limits, a gripper within 10% of the span from the lower limit holds nothing by this rule.
+- It also holds something when a `proprio.grasp_contact` flag or an `extero.taxel_pressure` stream shows contact while it is closed. Torque and current don't count, because fingers closing on each other raise them too.
+- A command whose usual offset while open is over 5% of the span, or that is never open when the gripper is, is on another scale and is not used.
+- A close is an empty grasp only when every contact and load sample is there to say so.
+- `stopped_s` is the end of the hold judged, or of the last close when every close was empty. It is absent when neither is known.
+- A hold with samples missing next to it, or a stretch of over 0.3 s with no rows, can't rule a lift out, so a lift not seen there is unknown.
+- The command, the contact signals and the height are used only when they share the gripper's timestamps.
+- The height is the `z` channel of `proprio.ee_pose`, declared in metres and taken to point up. Joint angles alone leave the lift unknown.
+- With several holds, the last one that lifts is judged, else the last one.
+- No object position is read, so a release leaves the placement unknown.
+
+A completed grasp says that something stopped the gripper from closing, or touched it. It doesn't say that it was the right object: a jammed gripper, or one closed on the table, reads the same.
+
+A thin or soft object can be held with no gap between command and state, so no sign of a hold is unknown and not a failed grasp. A gripper without declared limits that stops over 8% short of its command with nothing in it reads as holding. Every threshold is an uncalibrated candidate.
 
 ---
 
@@ -722,7 +751,7 @@ The report records, per metric, how many subjects it graded and how many it flag
 | motion | `p99_torque` | 1 | false |
 | motion | `max_torque`, `mean_torque`, `energy_proxy` | none, report-only | false |
 | motion | `idle_lead_s`, `longest_mid_pause_s`, `idle_tail_s`, `suggested_inspection_range_s`, `end_motion_ratio`, `robot_idle_s`, `arm_idle_s` | none, report-only | false |
-| motion | `gripper_transitions`, `gripper_transitions_per_s`, `grasp_attempts`, `regrasp_candidates`, `suspected_empty_grasps` | none, report-only | false |
+| motion | `gripper_transitions`, `gripper_transitions_per_s`, `grasp_attempts`, `regrasp_candidates`, `suspected_empty_grasps`, `pick_place_stages` | none, report-only | false |
 | vision | `frozen_frame_pct` | 6 | true |
 | vision | `sharpness_score` | 5 | true |
 | vision | `blank_frame_pct` | 5 | false |

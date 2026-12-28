@@ -107,6 +107,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "motion.grasp_attempts":               None,
     "motion.regrasp_candidates":           None,
     "motion.suspected_empty_grasps":       None,
+    "motion.pick_place_stages":            None,
     "vision.sharpness_score":              5,
     "vision.exposure_shift_pct":           3,
     "vision.exposure_level":               None,

@@ -481,6 +481,10 @@ metrics:
   motion.suspected_empty_grasps:
     report_only: true
 
+  # Report-only by design: the stages say how far a pick and place got, never how good it is.
+  motion.pick_place_stages:
+    report_only: true
+
   # A data file that lacks a declared feature, or stores it as another kind of value,
   # breaks a declared invariant with direct evidence, so it blocks through the contract route.
   # The count is a whole number, so any good bound below 1 grades it the same.

@@ -15,6 +15,7 @@ from kalanos.analysis.metrics import (  # noqa: F401
     idle,
     integrity,
     motion,
+    pick_place,
     schema,
     timing,
     vision,
