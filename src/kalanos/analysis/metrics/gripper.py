@@ -590,6 +590,50 @@ def _in_contact(
     return False
 
 
+def _empty_closes(ctx: EpisodeContext, gripper: _Gripper) -> list[_Transition] | str:
+    """Find the closes that reach the calibrated closed position with no contact.
+
+    Parameters
+    ----------
+    ctx : EpisodeContext
+        The recording to read.
+    gripper : _Gripper
+        The gripper to read.
+
+    Returns
+    -------
+    list[_Transition] or str
+        The suspected empty closes, in order,
+        or `_NO_CALIBRATION` or `_NO_CONTACT` when the gripper can't be judged.
+    """
+
+    if gripper.limits is None:
+        return _NO_CALIBRATION
+    signals = _contact_signals(ctx, gripper)
+    if not signals:
+        return _NO_CONTACT
+    low, high = gripper.limits
+    empty: list[_Transition] = []
+    for index, transition in enumerate(gripper.transitions):
+        if transition.kind != "close":
+            continue
+        hold = gripper.hold(index)
+        settled = [
+            value
+            for time, value in zip(gripper.timestamps, gripper.values, strict=True)
+            if value is not None
+            and hold[0] - _TIME_TOLERANCE_S <= time <= hold[1] + _TIME_TOLERANCE_S
+        ]
+        if not settled:
+            continue
+        if (statistics.median(settled) - low) / (
+            high - low
+        ) > _EMPTY_CLOSE_RATIO or _in_contact(signals, hold, gripper.before(index)):
+            continue
+        empty.append(transition)
+    return empty
+
+
 def _readable(ctx: EpisodeContext) -> list[_Gripper] | MetricResult:
     """Read the grippers, or the `not_applicable` result saying why none can be read."""
 
@@ -855,28 +899,9 @@ def suspected_empty_grasps(ctx: EpisodeContext) -> MetricResult:
     by_gripper: dict[str, int] = {}
     windows: list[tuple[float, float]] = []
     for gripper in readable:
-        by_gripper[gripper.label] = 0
-        assert gripper.limits is not None
-        low, high = gripper.limits
-        for index, transition in enumerate(gripper.transitions):
-            if transition.kind != "close":
-                continue
-            hold = gripper.hold(index)
-            settled = [
-                value
-                for time, value in zip(gripper.timestamps, gripper.values, strict=True)
-                if value is not None
-                and hold[0] - _TIME_TOLERANCE_S <= time <= hold[1] + _TIME_TOLERANCE_S
-            ]
-            if not settled:
-                continue
-            if (statistics.median(settled) - low) / (
-                high - low
-            ) > _EMPTY_CLOSE_RATIO or _in_contact(
-                signals[gripper.label], hold, gripper.before(index)
-            ):
-                continue
-            by_gripper[gripper.label] += 1
-            windows.append(transition.window)
+        closes = _empty_closes(ctx, gripper)
+        assert not isinstance(closes, str)
+        by_gripper[gripper.label] = len(closes)
+        windows.extend(close.window for close in closes)
     evidence = {"skipped": skipped} if skipped else None
     return _count_result(readable, by_gripper, sorted(windows), evidence)
