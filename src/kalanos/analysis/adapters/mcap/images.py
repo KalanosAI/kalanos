@@ -450,13 +450,17 @@ def is_depth(schema_name: str, decoded: Any) -> bool:
     -------
     bool
         `True` for a `16UC1` or `32FC1` raw image,
-        a compressed image whose format names `compressedDepth`,
+        a compressed image whose format starts with one of those encodings
+        or names `compressedDepth`,
         or one whose bytes are a 16-bit grayscale PNG.
     """
 
     if schema_name not in _COMPRESSED_TYPES:
         return decoded.encoding in _DEPTH_ENCODINGS
     if _COMPRESSED_DEPTH in decoded.format:
+        return True
+    # image_transport starts `format` with the source image's encoding.
+    if decoded.format.partition(";")[0] in _DEPTH_ENCODINGS:
         return True
     header = bytes(decoded.data[: _PNG_DEPTH_AND_COLOUR.stop])
     return (

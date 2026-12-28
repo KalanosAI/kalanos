@@ -2641,6 +2641,9 @@ def test_a_bag_where_nothing_yields_a_stream_keeps_the_plain_reason(tmp_path):
             "sensor_msgs/CompressedImage",
             {"format": "16UC1; compressedDepth png", "data": b"\x89PNG"},
         ),
+        (_COMPRESSED, {"format": "16UC1; jpeg compressed mono8", "data": b""}),
+        (_COMPRESSED, {"format": "32FC1; tiff compressed ", "data": b"II*\x00"}),
+        (_COMPRESSED, {"format": "16UC1", "data": b""}),
     ],
 )
 def test_a_depth_topic_is_not_camera_footage(tmp_path, schema_name, fields):
@@ -2676,6 +2679,20 @@ def test_a_broken_depth_frame_blocks_nothing(tmp_path):
     assert depth_stream.metrics["frames_readable"].status == (
         MetricStatus.NOT_APPLICABLE
     )
+
+
+def test_a_compressed_depth_topic_with_empty_frames_blocks_nothing(tmp_path):
+    """Verify a compressed depth topic of empty frames gives no finding or warning."""
+
+    topic = "/camera/depth/image_rect_raw/compressed"
+    empty = {"format": "16UC1; jpeg compressed mono8", "data": b""}
+    _write_camera_bag(tmp_path, [empty] * 60, topic=topic)
+
+    report = _grade_bag(tmp_path)
+
+    assert _stream_of(report, topic).taxonomy_type == "extero.depth"
+    assert _readable_findings(report) == []
+    assert not [w for w in report.dataset_warnings if w.code == "camera_not_checked"]
 
 
 def test_the_metadata_tier_decodes_no_image(tmp_path, monkeypatch):
@@ -2883,6 +2900,17 @@ def test_a_corrupt_bag_frame_blocks_the_episode(tmp_path, tier, corrupt_at):
     _write_camera_bag(tmp_path, _corrupt_jpegs(300, corrupt_at))
 
     _assert_blocked_by_frame(_grade_bag(tmp_path, tier, exit_code=1), corrupt_at)
+
+
+def test_an_empty_first_colour_frame_blocks_the_episode(tmp_path):
+    """Verify an empty first frame blocks when `format` starts with `rgb8`."""
+
+    colour = {"format": "rgb8; jpeg compressed bgr8"}
+    camera = [{**_jpeg(frame), **colour} for frame in _moving_frames(60)]
+    camera[0] = {**colour, "data": b""}
+    _write_camera_bag(tmp_path, camera)
+
+    _assert_blocked_by_frame(_grade_bag(tmp_path, "standard", exit_code=1), 0)
 
 
 def test_a_short_raw_bag_frame_blocks(tmp_path):
@@ -4719,6 +4747,21 @@ def test_a_foxglove_depth_topic_is_not_camera_footage(tmp_path, encoding, depth,
     path = tmp_path / "depth.mcap"
     frame = raw_image(numpy.zeros((4, 4, width), dtype=numpy.uint8), depth)
     write_foxglove_bag(path, encoding, [frame] * 3, topic=_FRONT)
+
+    [episode] = list(McapAdapter().episodes(UPath(path)))
+    stream = next(s for s in episode.streams if s.source_field == _FRONT)
+
+    assert stream.taxonomy_type == "extero.depth"
+    assert not is_camera_footage(stream.kind.value, stream.taxonomy_type)
+
+
+@pytest.mark.parametrize("encoding", _ENCODINGS)
+def test_a_foxglove_compressed_depth_topic_is_not_camera_footage(tmp_path, encoding):
+    """Verify a Foxglove `format` that starts with a depth encoding is depth."""
+
+    path = tmp_path / "depth.mcap"
+    empty = {"format": "16UC1; jpeg compressed mono8", "data": b""}
+    write_foxglove_bag(path, encoding, [empty] * 3, topic=_FRONT)
 
     [episode] = list(McapAdapter().episodes(UPath(path)))
     stream = next(s for s in episode.streams if s.source_field == _FRONT)
