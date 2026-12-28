@@ -2265,6 +2265,20 @@ def test_a_topic_whose_first_message_fails_to_decode_is_skipped(tmp_path, caplog
     )
 
 
+def test_a_topic_whose_byte_array_is_cut_short_is_skipped(tmp_path, caplog):
+    """Verify a `uint8[16]` in a message holding 8 bytes skips its topic."""
+
+    path = tmp_path / "short_bytes.mcap"
+    _write_undecodable_bag(path, [("/ids", "uint8[16] uuid\n")])
+
+    with caplog.at_level(logging.WARNING):
+        [episode] = list(McapAdapter().episodes(UPath(path)))
+
+    assert [s.source_field for s in episode.streams] == ["/cmd_vel"]
+    [warning] = [w for w in _warnings(caplog) if "/ids" in w]
+    assert "could not be decoded (error: uint8_array requires a buffer" in warning
+
+
 def test_a_topic_that_fails_to_decode_partway_is_dropped_whole(tmp_path, caplog):
     """Verify a topic whose third message is truncated leaves no stream or label."""
 
@@ -4245,8 +4259,9 @@ def test_a_topic_that_yields_nothing_warns(tmp_path, caplog):
     ) in warnings
 
 
-def test_uint8_arrays_are_read_as_numbers(tmp_path, caplog):
-    """Verify a `uint8[9]` array, which decodes as bytes, gives a channel per value.
+@pytest.mark.parametrize("kind", ["uint8", "char"])
+def test_named_byte_arrays_are_read_as_numbers(tmp_path, caplog, kind):
+    """Verify a named `uint8[]` or `char[]`, read as bytes, gives a channel per value.
 
     The pressure sensors of a ROBOTIS hand send their readings this way,
     named by a `string[9]` beside them.
@@ -4259,7 +4274,7 @@ def test_uint8_arrays_are_read_as_numbers(tmp_path, caplog):
             "MSG: test_msgs/Sensor",
             "string sensor_name",
             "string[3] pressure_names",
-            "uint8[3] pressure_values",
+            f"{kind}[3] pressure_values",
         ]
     )
     sensors = [
@@ -4290,7 +4305,7 @@ def test_uint8_arrays_are_read_as_numbers(tmp_path, caplog):
     assert [c.name for c in stream.channels] == [
         f"sensors.s{k}.p{j}" for k in range(2) for j in (1, 2, 3)
     ]
-    assert {c.source_dtype for c in stream.channels} == {"uint8"}
+    assert {c.source_dtype for c in stream.channels} == {kind}
     assert isinstance(stream.payload, FramePayload)
     assert stream.payload.frame.row(0) == (0.0, 1.0, 255.0, 10.0, 11.0, 255.0)
 
@@ -4530,10 +4545,11 @@ def test_contract_on_a_tf_bag(tmp_path):
     check_adapter(McapAdapter(), _tf_bag(tmp_path, _TWO_PUBLISHERS), [CSV_FIXTURE])
 
 
-def test_unnamed_uint8_arrays_are_left_out(tmp_path, caplog):
-    """Verify a `uint8[]` with no names beside it, such as an id, gives no channel."""
+@pytest.mark.parametrize("kind", ["uint8", "byte", "char"])
+def test_unnamed_byte_arrays_are_left_out(tmp_path, caplog, kind):
+    """Verify a byte array with no names beside it, such as an id, gives no channel."""
 
-    msgdef = "uint8[16] uuid\nfloat64 x"
+    msgdef = f"{kind}[16] uuid\nfloat64 x"
     times = [2_000_000_000 + i * 10_000_000 for i in range(3)]
     path = tmp_path / "ids.mcap"
     _write_timed_bag(

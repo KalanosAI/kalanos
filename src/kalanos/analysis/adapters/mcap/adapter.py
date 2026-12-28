@@ -1084,7 +1084,7 @@ def _flatten(
     Recurses into a nested field, naming each leaf by its dotted path;
     a `header` field is consumed as the stream's clock rather than flattened,
     and a string or non-numeric array field carries nothing to flatten.
-    A `uint8[]` or `byte[]` array decodes as `bytes`, which also carries ids,
+    A `uint8[]`, `byte[]` or `char[]` array decodes as `bytes`, which also carries ids,
     encoded media and other payloads; it is read as numbers only when
     `decoded` holds one string array of the same length to name its values.
 
