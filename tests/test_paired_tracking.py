@@ -5,6 +5,8 @@
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import math
+import random
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from kalanos.analysis.diagnostics.paired import (
     paired_tracking,
 )
 from kalanos.analysis.models.binding import (
+    ActuatorKind,
     Bundle,
     CommandSemantics,
     Quantity,
@@ -52,6 +55,7 @@ def _stream(
     unit: str | None = "rad",
     times: Sequence[float] | None = None,
     domain: str | None = "fixture",
+    actuator: ActuatorKind = ActuatorKind.UNKNOWN,
 ) -> Stream:
     """One single-channel stream, typed and bound as given.
 
@@ -73,6 +77,8 @@ def _stream(
         The timestamps; `None` for 100 Hz rows from 0.
     domain : str or None
         The clock domain.
+    actuator : ActuatorKind
+        The binding's actuator.
 
     Returns
     -------
@@ -89,6 +95,7 @@ def _stream(
             "quantity": quantity,
             "command": CommandSemantics(command),
             "unit": unit,
+            "actuator": actuator,
         }
     )
     channel = stream.channels[0].model_copy(update={"binding": binding})
@@ -127,13 +134,17 @@ def _action(values: Sequence[float], **updates: object) -> Stream:
     return _stream("action", values, **options)
 
 
-def _review(threshold: float | None) -> DiagnosticReviewPolicy:
-    """A review policy with only the paired tracking threshold set.
+def _review(
+    threshold: float | None, min_gripper_correlation: float | None = None
+) -> DiagnosticReviewPolicy:
+    """A review policy with only the paired tracking settings set.
 
     Parameters
     ----------
     threshold : float or None
-        The threshold.
+        The threshold on the mean absolute error.
+    min_gripper_correlation : float or None
+        The correlation below which a gripper over the threshold goes to review.
 
     Returns
     -------
@@ -141,7 +152,10 @@ def _review(threshold: float | None) -> DiagnosticReviewPolicy:
         The policy.
     """
 
-    return DiagnosticReviewPolicy(paired_tracking_max_mean_abs_error=threshold)
+    return DiagnosticReviewPolicy(
+        paired_tracking_max_mean_abs_error=threshold,
+        paired_tracking_min_gripper_correlation=min_gripper_correlation,
+    )
 
 
 def _offset(n: int, error: float, identifier: str = "e") -> Episode:
@@ -298,6 +312,136 @@ def test_no_threshold_is_report_only():
 
     assert result.consequence == "report_only"
     assert result.measurements["threshold"] is None
+
+
+def _moving(n: int = 1000) -> list[float]:
+    """A command that opens and closes every 2 s, between 0 and 1.
+
+    Parameters
+    ----------
+    n : int
+        Samples, at 100 Hz.
+
+    Returns
+    -------
+    list[float]
+        The commanded values.
+    """
+
+    return [0.5 - 0.5 * math.cos(math.pi * i / 100) for i in range(n)]
+
+
+def _pair(
+    command: Sequence[float], state: Sequence[float], actuator: ActuatorKind
+) -> Episode:
+    """An episode with one commanded actuator and its position.
+
+    Parameters
+    ----------
+    command : Sequence[float]
+        The commanded values.
+    state : Sequence[float]
+        The measured values.
+    actuator : ActuatorKind
+        What the state channel belongs to.
+
+    Returns
+    -------
+    Episode
+        The episode.
+    """
+
+    return episode(_action(command), _stream("state", state, actuator=actuator))
+
+
+def test_gripper_offset_from_a_command_it_follows_is_report_only():
+    """A gripper that follows its command keeps its error in the report, unreviewed."""
+
+    command = _moving()
+    state = [v + 0.1 for v in command]
+
+    (gripper,) = paired_tracking(
+        _pair(command, state, ActuatorKind.GRIPPER), _review(0.05, 0.5)
+    )
+    (joint,) = paired_tracking(
+        _pair(command, state, ActuatorKind.JOINT), _review(0.05, 0.5)
+    )
+
+    assert gripper.consequence == "report_only"
+    assert gripper.measurements["mean_abs_error"] == pytest.approx(0.1)
+    assert gripper.measurements["correlation"] == pytest.approx(1.0)
+    assert gripper.measurements["min_correlation"] == 0.5
+    assert joint.consequence == "review"
+    assert "min_correlation" not in joint.measurements
+
+
+def test_gripper_that_never_moves_is_reviewed():
+    """A gripper stuck at one value has no correlation to excuse its error."""
+
+    # The mean of repeated 0.1 is inexact, so a computed variance need not be zero.
+    (result,) = paired_tracking(
+        _pair(_moving(), [0.1] * 1000, ActuatorKind.GRIPPER), _review(0.05, 0.5)
+    )
+
+    assert result.consequence == "review"
+    assert result.measurements["correlation"] is None
+
+
+def test_gripper_reading_only_noise_is_reviewed():
+    """Sensor noise around a stuck position does not follow the command."""
+
+    noise = random.Random(67)
+    state = [0.1 + noise.gauss(0, 0.001) for _ in range(1000)]
+
+    (result,) = paired_tracking(
+        _pair(_moving(), state, ActuatorKind.GRIPPER), _review(0.05, 0.5)
+    )
+
+    assert result.consequence == "review"
+    assert abs(result.measurements["correlation"]) < 0.5
+
+
+def test_gripper_held_off_a_constant_command_is_reviewed():
+    """A command that never moves cannot show that the gripper follows it."""
+
+    (result,) = paired_tracking(
+        _pair([0.5] * 1000, _moving(), ActuatorKind.GRIPPER), _review(0.05, 0.5)
+    )
+
+    assert result.consequence == "review"
+    assert result.measurements["correlation"] is None
+
+
+def test_joint_frozen_for_four_seconds_is_reviewed():
+    """A joint is judged by its error, however well it follows the rest of the time."""
+
+    command = _moving()
+    state = [*command[:300], *[command[300]] * 400, *command[700:]]
+
+    (result,) = paired_tracking(
+        _pair(command, state, ActuatorKind.JOINT), _review(0.05, 0.5)
+    )
+
+    assert result.consequence == "review"
+
+
+def test_gripper_correlation_boundary():
+    """A correlation at the limit reports; one below it, or no limit, reviews."""
+
+    command = [0.0, 1.0, 0.0, 1.0] * 10
+    state = [0.0, 1.0, 1.0, 1.0] * 10
+    pair = _pair(command, state, ActuatorKind.GRIPPER)
+    (measured,) = paired_tracking(pair, _review(0.05))
+    correlation = measured.measurements["correlation"]
+
+    (at,) = paired_tracking(pair, _review(0.05, correlation))
+    (below,) = paired_tracking(pair, _review(0.05, correlation + 1e-6))
+
+    assert correlation == pytest.approx(1 / math.sqrt(3))
+    assert measured.consequence == "review"
+    assert measured.measurements["min_correlation"] is None
+    assert at.consequence == "report_only"
+    assert below.consequence == "review"
 
 
 def test_samples_only_on_review_results_and_capped():
@@ -549,6 +693,21 @@ def test_default_grade_reviews_the_channel_over_threshold(graded: Report):
     ]
 
 
+def test_default_grade_reports_an_offset_gripper_without_review(tmp_path: Path):
+    """A gripper 0.1 off a command it follows is reported, unreviewed."""
+
+    root = with_action(LEROBOT_FIXTURE, tmp_path / "ds", [0.0, 0.0, 0.0, 0.0, 0.0, 0.1])
+
+    report = kalanos.grade(root)
+
+    assert report.diagnostics is not None
+    dataset = {r.id: r for r in report.diagnostics.results if r.episode_id is None}
+    gripper = dataset["paired:action[5]"].measurements
+    assert gripper["over_threshold"] is True
+    assert gripper["review_episodes"] == 0
+    assert not [f for f in report.findings if f.metric_id.startswith("diagnostics.")]
+
+
 def test_default_grade_previews_tracking_in_html(graded: Report):
     """The HTML draws the expected and observed response of a paired result."""
 
@@ -580,8 +739,8 @@ def test_report_without_actions_has_no_diagnostics():
     assert kalanos.grade(LEROBOT_FIXTURE).diagnostics is None
 
 
-def test_packaged_policies_carry_the_paired_threshold(tmp_path: Path):
-    """A policy extending the default inherits the threshold.
+def test_packaged_policies_carry_the_paired_settings(tmp_path: Path):
+    """A policy extending the default inherits the threshold and the gripper limit.
 
     A policy file that leaves it out reports only.
     """
@@ -600,3 +759,9 @@ def test_packaged_policies_carry_the_paired_threshold(tmp_path: Path):
         == default_reviews.paired_tracking_max_mean_abs_error
     )
     assert bare_reviews.paired_tracking_max_mean_abs_error is None
+    assert default_reviews.paired_tracking_min_gripper_correlation is not None
+    assert (
+        language.paired_tracking_min_gripper_correlation
+        == default_reviews.paired_tracking_min_gripper_correlation
+    )
+    assert bare_reviews.paired_tracking_min_gripper_correlation is None

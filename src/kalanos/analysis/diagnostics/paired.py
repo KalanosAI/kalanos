@@ -22,7 +22,7 @@ import polars as pl
 # Internal
 from kalanos.analysis.diagnostics.common import Unavailable, result
 from kalanos.analysis.localization import support_for
-from kalanos.analysis.models.binding import CommandSemantics, Quantity
+from kalanos.analysis.models.binding import ActuatorKind, CommandSemantics, Quantity
 from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.diagnostics import (
     DiagnosticResult,
@@ -261,6 +261,29 @@ def _not_computed(
     )
 
 
+def _correlation(joined: pl.DataFrame) -> float | None:
+    """Correlate the commanded and measured values of one pair.
+
+    Parameters
+    ----------
+    joined : pl.DataFrame
+        Finite `value` and `value_state` columns, one row per matched sample.
+
+    Returns
+    -------
+    float or None
+        The Pearson correlation, or `None` when either side never changes.
+    """
+
+    # Rounding can give a constant a non-zero variance, and so a meaningless ratio.
+    if min(joined["value"].n_unique(), joined["value_state"].n_unique()) < 2:
+        return None
+    correlation = joined.select(pl.corr("value", "value_state")).item()
+    if correlation is None or not math.isfinite(correlation):
+        return None
+    return float(correlation)
+
+
 def _measure(
     identifier: str,
     episode: Episode,
@@ -268,6 +291,7 @@ def _measure(
     action: tuple[Stream, Channel],
     state: tuple[Stream, Channel],
     threshold: float | None,
+    min_gripper_correlation: float | None,
 ) -> DiagnosticResult:
     """Compare one action channel with its paired state channel.
 
@@ -289,6 +313,9 @@ def _measure(
         The position state stream and channel.
     threshold : float or None
         The review threshold on the mean absolute error; `None` reports only.
+    min_gripper_correlation : float or None
+        A gripper over the threshold is not reviewed when its command and state
+        correlate at least this well; `None` judges it by its error alone.
 
     Returns
     -------
@@ -347,7 +374,20 @@ def _measure(
         pl.col("error").mean().alias("signed"),
     ).row(0, named=True)
     mean = float(stats["mean"])
-    review = threshold is not None and mean > threshold
+    correlation = _correlation(joined)
+    state_binding = state[1].binding
+    gripper = (
+        state_binding is not None and state_binding.actuator == ActuatorKind.GRIPPER
+    )
+    # Contact or calibration can hold a working gripper off its command,
+    # so its error alone does not tell it from one that ignores the command.
+    follows = (
+        gripper
+        and min_gripper_correlation is not None
+        and correlation is not None
+        and correlation >= min_gripper_correlation
+    )
+    review = threshold is not None and mean > threshold and not follows
     stride = max(1, math.ceil(matched / MAX_SAMPLES))
     samples = [
         {
@@ -365,7 +405,6 @@ def _measure(
         rows = joined["row"].to_list()
         over = (joined["abs_error"] > threshold).to_list()
         support = support_for(rows, _runs(over))
-    state_binding = state[1].binding
     return result(
         "tracking",
         SimpleNamespace(id=identifier),
@@ -376,10 +415,12 @@ def _measure(
             "abs_error_p95": float(stats["p95"]),
             "max_abs_error": float(stats["max"]),
             "signed_error_mean": float(stats["signed"]),
+            "correlation": correlation,
             "matched_samples": matched,
             "unmatched_samples": action_samples - matched,
             "native_unit": state_binding.unit if state_binding else None,
             "threshold": threshold,
+            **({"min_correlation": min_gripper_correlation} if gripper else {}),
         },
         evidence={
             "formula": FORMULA,
@@ -412,7 +453,9 @@ def paired_tracking(
     episode : Episode
         The loaded episode.
     review : DiagnosticReviewPolicy
-        Its `paired_tracking_max_mean_abs_error` sets the review threshold.
+        Its `paired_tracking_max_mean_abs_error` sets the review threshold,
+        and its `paired_tracking_min_gripper_correlation` the correlation
+        at which a gripper over that threshold is not reviewed.
 
     Returns
     -------
@@ -500,6 +543,7 @@ def paired_tracking(
                         (stream, channel),
                         (state_stream, state_channel),
                         threshold,
+                        review.paired_tracking_min_gripper_correlation,
                     )
                 )
             except Unavailable as exc:
