@@ -43,6 +43,10 @@ class DiagnosticReviewPolicy(StrictModel):
         mean absolute error, in the channels' native units.
         Above it, the episode goes to review.
         `None` keeps paired tracking report-only.
+    paired_tracking_min_gripper_correlation : float or None
+        A gripper above the error threshold goes to review only when its command
+        and state correlate below this value, or when no correlation is defined.
+        `None` judges a gripper by its error alone, like any other channel.
     """
 
     timing_max_unmatched_fraction: dict[str, Annotated[float, Field(ge=0, le=1)]] = (
@@ -56,6 +60,9 @@ class DiagnosticReviewPolicy(StrictModel):
     review_video_integrity: bool = False
     review_motion_limits: bool = False
     paired_tracking_max_mean_abs_error: float | None = Field(default=None, gt=0)
+    paired_tracking_min_gripper_correlation: float | None = Field(
+        default=None, gt=0, le=1
+    )
 
 
 class Selector(StrictModel):

@@ -605,8 +605,13 @@ gate:
 # unconfirmed: set from lerobot/aloha_static_coffee alone, where it separates the
 # left gripper (dataset mean 0.073) from the right (0.0231). In each channel's
 # native units; above it, the episode goes to review. Never blocks.
+# A gripper above it goes to review only when it does not follow its command:
+# contact or calibration can hold a working gripper off its command. The correlation
+# limit is a candidate too, set between the lowest seen on real grippers above the
+# threshold (0.74, six datasets) and the highest of a simulated frozen one (0.14).
 diagnostic_reviews:
   paired_tracking_max_mean_abs_error: 0.05
+  paired_tracking_min_gripper_correlation: 0.5
 
 # The cutoff for each family's count of low episodes on the dataset score.
 low_episode_score: 70
