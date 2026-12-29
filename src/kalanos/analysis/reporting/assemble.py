@@ -15,11 +15,13 @@ import hashlib
 import logging
 import re
 import zlib
+from array import array
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, cast, overload
 
 # External
+import polars as pl
 from pydantic_core import to_json
 from upath import UPath
 
@@ -975,9 +977,9 @@ def _merge_shared_timelines(
             continue
         location = (stream.taxonomy_type, stream.source_field, stream.instance)
         # Every topic of a bag can share one domain, so the samples tell them apart.
-        digest = hashlib.blake2b(
-            stream.timestamps.to_numpy().tobytes(), digest_size=16
-        ).digest()
+        # A plain array, because a base install has no numpy for `to_numpy`.
+        seconds = stream.timestamps.cast(pl.Float64).fill_null(float("nan"))
+        digest = hashlib.blake2b(array("d", seconds), digest_size=16).digest()
         timelines[location] = (clock.domain, clock.source_field, digest)
 
     kept: list[Finding] = []
