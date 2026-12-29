@@ -50,7 +50,7 @@ python -m pip install kalanos
 kalanos grade ./my_recordings --report audit.html
 ```
 
-Replace `./my_recordings` with your local dataset folder or recording file. For camera checks, use the LeRobot v3 quickstart above (also supported for v2). The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) shows the pinned camera example.
+Replace `./my_recordings` with your local dataset folder or recording file. For camera checks, use the LeRobot v3 quickstart above (also supported for v2). For MCAP image topics, install `"kalanos[mcap,video]"` and use the same `--profile` and `--tier`. The [WetLab walkthrough](https://github.com/KalanosAI/kalanos/blob/main/notebooks/kalanos_data_cap_frozen_wrist.ipynb) shows the pinned camera example.
 
 **Prefer a notebook?** Run the numeric audit on 50 simulated ALOHA episodes in Colab.
 
@@ -67,12 +67,12 @@ Replace `./my_recordings` with your local dataset folder or recording file. For 
 
 [![WidowX baseline Kalanos dataset audit badge: 100/100, 100 of 100 episodes passed the numeric and video checks that ran](https://hub.kalanos.ai/badge/@kalanos/hf/ayushtara/widowx_pickcube_baseline.svg?style=seal&v=0MXF6YZ7L05F4F82A07704FE1B)](https://hub.kalanos.ai/d/@kalanos/hf/ayushtara/widowx_pickcube_baseline)
 
-Kalanos reads local LeRobot v2/v3 datasets, CSV, and JSON out of the box. Install `"kalanos[hdf5]"` for HDF5 or `"kalanos[mcap]"` for individual ROS 2 MCAP files with supported CDR messages and embedded `ros2msg` schemas. Each MCAP file is one episode; split rosbag2 directories are not audited as one logical bag, and SQLite bags are not supported. MCAP image topics provide timing evidence, not decoded pixel-quality checks. See [adapters](https://github.com/KalanosAI/kalanos/blob/main/docs/ADAPTERS.md).
+Kalanos reads local LeRobot v2/v3 datasets, CSV, and JSON out of the box. Install `"kalanos[hdf5]"` for HDF5 or `"kalanos[mcap]"` for MCAP files with ROS 2 (`ros2msg` schemas), protobuf or JSON messages, with their schemas embedded. Each MCAP file is one episode; split rosbag2 directories are not audited as one logical bag, and SQLite bags are not supported. Camera checks on MCAP image topics need both extras, `"kalanos[mcap,video]"`. See [adapters](https://github.com/KalanosAI/kalanos/blob/main/docs/ADAPTERS.md).
 
 | What you want to check | Where to start |
 | --- | --- |
 | Flatlined signals, missing samples, or timing issues | Run the local quickstart. Results depend on the recorded signals and timestamps. |
-| Per-camera video quality | With `kalanos[video]`, inspect supported video files and episode windows for near-static/frozen-frame candidates, blur, exposure, and frame-count/timebase discrepancies. Full tier attempts to decode every declared frame; missing or unreadable video cannot satisfy full coverage. Flags are replay cues, not camera-fault diagnoses. |
+| Per-camera video quality | With `kalanos[video]`, inspect supported video files, MCAP image topics and episode windows for near-static/frozen-frame candidates, blur, exposure, and frame-count/timebase discrepancies. Full tier attempts to decode every declared frame; missing or unreadable video cannot satisfy full coverage. Flags are replay cues, not camera-fault diagnoses. |
 | Cross-camera or camera/action timing | Declared stream pairs can be compared on compatible timestamp axes, given the required clock evidence. Frame counts and playback timestamps alone do not establish physical capture synchronization; nominal FPS is not capture evidence. See [timing diagnostics](https://github.com/KalanosAI/kalanos/blob/main/docs/DIAGNOSTICS.md#timing-and-synchronization). |
 
 ## Numeric example: compare two ALOHA episodes

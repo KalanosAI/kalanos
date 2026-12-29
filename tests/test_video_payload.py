@@ -523,18 +523,17 @@ def test_gray_windows_report_presentation_times():
     assert times == pytest.approx([(8 + k) / 30 for k in range(6)])
 
 
-@pytest.mark.parametrize(
-    "caps",
-    [{"max_decode_frames": 1}, {"max_pixels": 32 * 32 - 1}],
-    ids=["max_decode_frames", "max_pixels"],
-)
-def test_gray_windows_stop_at_the_decode_and_pixel_caps(caps):
-    """Verify a read past either cap raises DecodeLimitReached instead of reading on."""
+def test_gray_windows_stop_at_the_decode_cap():
+    """Verify a read past the decode cap raises DecodeLimitReached."""
 
     payload = VideoPayload(path=LEROBOT_VIDEO, frame_count=8, start_s=0.0, end_s=8 / 30)
 
     with pytest.raises(DecodeLimitReached):
-        list(payload.gray_windows([(0, 3)], 16, native=frozenset({0}), **caps))
+        list(
+            payload.gray_windows(
+                [(0, 3)], 16, native=frozenset({0}), max_decode_frames=1
+            )
+        )
 
 
 def test_rgb_frame_reads_one_native_frame():

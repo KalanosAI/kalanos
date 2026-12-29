@@ -83,6 +83,7 @@ BUILT_IN_DEFECTS: dict[str, Defect | None] = {
     "grasp_attempts": None,
     "regrasp_candidates": None,
     "suspected_empty_grasps": None,
+    "pick_place_stages": None,
     "task_instruction_missing": None,
     "task_instruction_generic": None,
     "episode_end_not_done": None,

@@ -32,10 +32,10 @@ from kalanos.analysis.models.metrics import Level
 from kalanos.analysis.models.provenance import INDEX_DATA_DISAGREE_NOTE, Inventory
 from kalanos.analysis.models.report import DatasetWarning, Report
 from kalanos.analysis.models.schema import SourceSchema, UnresolvedSource
-from kalanos.analysis.models.scoring import MetricRollup
+from kalanos.analysis.models.scoring import Finding, MetricRollup
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.card import render_terminal
-from kalanos.analysis.reporting.card.sections import _under_root
+from kalanos.analysis.reporting.card.sections import _under_root, card_rows
 from kalanos.analysis.reporting.families import (
     format_family_score,
     format_low_episodes,
@@ -205,6 +205,47 @@ def _review_findings(n: int) -> list[EligibilityReason]:
         )
         for i in range(n)
     ]
+
+
+def _not_checked_rows(text: str) -> list[str]:
+    """The Coverage lines of the first `not checked` row,
+    its continuation lines included.
+
+    A continuation line has an empty left cell, so it is blank where labels start.
+    """
+
+    rows = _section(text, "Coverage")
+    start = next(
+        i for i, row in enumerate(rows) if row.split()[:2] == ["not", "checked"]
+    )
+    end = start + 1
+    while end < len(rows) and rows[end][:3].isspace():
+        end += 1
+    return rows[start:end]
+
+
+def _frozen(
+    report: Report,
+    episode_id: str,
+    first_run_index: int,
+    runs_s: list | None = None,
+) -> Finding:
+    """A repeated-frames finding on `episode_id`,
+    whose freeze starts at `first_run_index`,
+    with its runs' time ranges when `runs_s` is given."""
+
+    evidence: dict = {"first_run_index": first_run_index}
+    if runs_s is not None:
+        evidence["runs_s"] = runs_s
+    return report.findings[0].model_copy(
+        update={
+            "id": f"frozen-{episode_id}",
+            "metric_id": "vision.frozen_frame_pct",
+            "family": "vision",
+            "episode_id": episode_id,
+            "evidence": evidence,
+        }
+    )
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -683,6 +724,32 @@ def test_not_analysed_stacks_the_reason_when_a_row_does_not_fit(csv_report):
     assert rows[1].startswith("    no schema")
 
 
+def test_not_analysed_lists_untimed_json_after_refusals_and_before_other_skips(
+    csv_report,
+):
+    root = UPath("/datasets/bags")
+    refused = UnresolvedSource(
+        path=root / "cut.mcap", schema_so_far=SourceSchema(), reason="truncated"
+    )
+    skipped = [
+        SkippedSource(path=root / f"{n}/metadata.yaml", reason=SkipReason.NO_ADAPTER)
+        for n in range(3)
+    ]
+    skipped.append(
+        SkippedSource(path=root / "episode.json", reason=SkipReason.NO_TIME_AXIS)
+    )
+    report = csv_report.model_copy(
+        update={"root": root, "unresolved": [refused], "skipped": skipped}
+    )
+    rows = _section(render_terminal(report), "Not analysed")
+
+    assert [row.split() for row in rows[:3]] == [
+        ["cut.mcap", "no", "schema:", "truncated"],
+        ["episode.json", "no", "time", "axis"],
+        ["0/metadata.yaml", "no", "adapter"],
+    ]
+
+
 def test_the_footer_points_at_the_report_only_when_one_was_written(csv_report):
     written = render_terminal(csv_report, report_path="x/report.json").splitlines()
     unwritten = render_terminal(csv_report).splitlines()
@@ -881,6 +948,33 @@ def test_a_width_mismatch_warning_gets_a_channel_width_row(csv_report):
     assert not any(row.strip().startswith("channel width") for row in unwarned)
 
 
+def test_a_long_array_warning_gets_a_wrapped_long_arrays_row(csv_report):
+    """Verify arrays left out for their length render whole at the default width."""
+
+    message = (
+        "/scan: arrays over 256 values with no joint name per value were not graded, "
+        "in 1 of 1 episodes: intensities (up to 1081 values), "
+        "ranges (up to 1081 values)"
+    )
+    warned = csv_report.model_copy(
+        update={
+            "dataset_warnings": [
+                DatasetWarning(code="long_array_not_graded", message=message)
+            ]
+        }
+    )
+
+    rows = _section(render_terminal(warned), "Coverage")
+    start = next(i for i, r in enumerate(rows) if r.split()[:2] == ["long", "arrays"])
+    end = start + 1
+    while end < len(rows) and rows[end][:3].isspace():
+        end += 1
+    joined = " ".join(row.strip() for row in rows[start:end])
+
+    assert end - start > 1
+    assert joined.removeprefix("long arrays").strip() == message
+
+
 def test_a_non_text_task_warning_gets_an_instructions_row(csv_report):
     """Verify task values that are not text render as an instructions row."""
 
@@ -1072,3 +1166,100 @@ def test_a_full_run_has_no_files_row(csv_report):
 
     with pytest.raises(AssertionError, match="no 'files' row"):
         _row(render_terminal(csv_report), "files")
+
+
+def test_a_camera_without_actions_gets_a_not_checked_row(vision_report):
+    """The LeRobot fixture has no action stream,
+    so its camera is not checked for freezes.
+
+    The row wraps at the default width, so the reason is never cut.
+    """
+
+    assert any(w.code == "camera_not_checked" for w in vision_report.dataset_warnings)
+
+    rows = _not_checked_rows(render_terminal(vision_report))
+
+    first = rows[0].split(maxsplit=2)[2]
+    assert first.startswith("observation.images.up: not checked for freezes")
+    joined = " ".join(row.strip() for row in rows)
+    assert "no action stream to tell a frozen camera from an idle robot" in joined
+    assert len(rows) > 1
+    assert not any("..." in row for row in rows)
+
+
+def test_the_not_checked_row_renders_without_episodes(vision_report):
+    """A streamed run, which holds no episodes, still shows the row."""
+
+    text = render_terminal(
+        vision_report.model_copy(update={"episodes": []}),
+        episodes=card_rows(vision_report.episodes),
+        unmapped=frozenset(),
+    )
+
+    assert _not_checked_rows(text)
+
+
+def test_a_repeated_frames_finding_names_the_frame_its_freeze_starts_at(vision_report):
+    """One freeze names its frame and time range,
+    and several name the first one's.
+
+    Both fit the default width with the consequence still shown.
+    """
+
+    first, second = (e.id for e in vision_report.episodes[:2])
+    runs_s = [[3.367, 4.333]]
+    one = vision_report.model_copy(
+        update={"findings": [_frozen(vision_report, first, 101, runs_s)]}
+    )
+    two = vision_report.model_copy(
+        update={
+            "findings": [
+                _frozen(vision_report, first, 101, runs_s),
+                _frozen(vision_report, second, 40),
+            ]
+        }
+    )
+
+    [row] = _section(render_terminal(one), "Findings")
+    assert "repeated frames from frame 101 at 3.37-4.33 s  review" in row
+    [row] = _section(render_terminal(two), "Findings")
+    assert (
+        "2 episodes - repeated frames, first from frame 101 at 3.37-4.33 s  review"
+        in row
+    )
+
+
+def test_a_repeated_frames_row_too_wide_for_its_time_keeps_the_consequence(
+    vision_report,
+):
+    """A row one cell too narrow for the freeze's time drops the time,
+    so the frame and the consequence stay whole."""
+
+    first, second = (e.id for e in vision_report.episodes[:2])
+    report = vision_report.model_copy(
+        update={
+            "findings": [
+                _frozen(vision_report, first, 12345, [[411.5, 412.467]]),
+                _frozen(vision_report, second, 40),
+            ]
+        }
+    )
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert "first from frame 12345 at 411.50-412.47 s  review" in wide
+
+    [row] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert row.endswith("repeated frames, first from frame 12345  review")
+
+
+def test_a_repeated_frames_finding_without_run_times_names_only_its_frame(
+    vision_report,
+):
+    """A finding from a report written before run times keeps the frame alone."""
+
+    first = vision_report.episodes[0].id
+    report = vision_report.model_copy(
+        update={"findings": [_frozen(vision_report, first, 101)]}
+    )
+
+    [row] = _section(render_terminal(report), "Findings")
+    assert "repeated frames from frame 101  review" in row

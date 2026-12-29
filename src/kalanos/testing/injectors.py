@@ -25,7 +25,7 @@ import polars as pl
 from upath import UPath
 
 # Internal
-from kalanos.analysis.adapters.video import DecodeLimitReached, PixelLimitReached
+from kalanos.analysis.adapters.video import DecodeLimitReached
 from kalanos.analysis.models.domain import (
     Channel,
     Clock,
@@ -129,7 +129,6 @@ class SyntheticFrames:
         size: int,
         native: frozenset[int] = frozenset(),
         max_decode_frames: int | None = None,
-        max_pixels: int | None = None,
     ) -> (
         "Generator[tuple[int, np.ndarray, np.ndarray | None, float | None], None, None]"
     ):
@@ -149,8 +148,6 @@ class SyntheticFrames:
             The frame indices that also come back at full size.
         max_decode_frames : int | None
             The most frames the read may yield.
-        max_pixels : int | None
-            The most pixels a frame in `native` may hold.
 
         Yields
         ------
@@ -169,8 +166,6 @@ class SyntheticFrames:
             If numpy is not installed.
         DecodeLimitReached
             If the read would pass `max_decode_frames`.
-        PixelLimitReached
-            If a frame in `native` holds more than `max_pixels`.
         """
 
         numpy = load_numpy()
@@ -185,12 +180,6 @@ class SyntheticFrames:
                 if max_decode_frames is not None and yielded >= max_decode_frames:
                     raise DecodeLimitReached("max_decode_frames reached")
                 frame = self.frames[index].astype(numpy.float64)
-                if (
-                    max_pixels is not None
-                    and index in native
-                    and frame.shape[0] * frame.shape[1] > max_pixels
-                ):
-                    raise PixelLimitReached("frame exceeds max_pixels")
                 luma = (
                     0.299 * frame[..., 0]
                     + 0.587 * frame[..., 1]

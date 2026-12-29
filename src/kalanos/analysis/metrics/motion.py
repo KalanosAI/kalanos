@@ -67,13 +67,13 @@ _REQUIRES_JERK = Requires(
     regular_sampling=True,
     min_samples=5,
     taxonomy=[_JOINT_POSITION],
-    capabilities=["derivatives"],
+    capabilities=["normalised_derivatives"],
 )
 _REQUIRES_CHATTER = Requires(
     regular_sampling=True,
     min_samples=5,
     taxonomy=[_JOINT_VELOCITY],
-    capabilities=["derivatives"],
+    capabilities=["normalised_derivatives"],
 )
 # One outlier among n first differences reaches at most sqrt(n - 1) σ, so
 # fewer than 38 differences could never clear 6σ however large the jump.
@@ -170,6 +170,14 @@ def _skipped_note(angles: dict[str, Any]) -> str:
     )
 
 
+def _non_finite_note(names: list[str]) -> str:
+    """Name the channels left out for a NaN or infinite sample, if any."""
+
+    if not names:
+        return ""
+    return "; channels with non-finite samples are left out: " + ", ".join(names)
+
+
 def _every_channel_skipped(
     channel_values: dict[str, list[float]], angles: dict[str, Any]
 ) -> str | None:
@@ -190,8 +198,10 @@ def _normalized_jerk(
 
     Divides each channel by its own std before the third difference, so
     amplitude doesn't matter. A channel with too few values or zero
-    variance has no scale to normalise by and is skipped. Each `angle` channel is
-    unwrapped first, and one whose unit has no known wrap period is left out.
+    variance has no scale to normalise by and is skipped. A channel with a NaN or
+    infinite sample is left out whole, since dropping the sample would join its
+    neighbours into a false jerk peak. Each `angle` channel is unwrapped first, and
+    one whose unit has no known wrap period is left out.
 
     Parameters
     ----------
@@ -202,9 +212,10 @@ def _normalized_jerk(
     -------
     tuple[list[float], int, float, dict[str, Any]] or str
         The flattened normalised jerk values, how many channels contributed, the
-        median timestep in seconds and the evidence on angle channels; or a reason
-        string when the payload is not a `FramePayload`, the median gap is zero, or
-        no channel has a usable scale.
+        median timestep in seconds and the evidence on angle channels and on the
+        channels left out under `skipped_non_finite_channels`; or a reason string
+        when the payload is not a `FramePayload`, the median gap is zero, or no
+        channel has a usable scale.
     """
 
     if not isinstance(ctx.payload, FramePayload):
@@ -222,8 +233,12 @@ def _normalized_jerk(
         return reason
     jerks: list[float] = []
     n_channels = 0
-    for values in channel_values.values():
+    non_finite: list[str] = []
+    for name, values in channel_values.items():
         if len(values) < 4:
+            continue
+        if not all(finite(value) for value in values):
+            non_finite.append(name)
             continue
         std = statistics.pstdev(values)
         if std == 0:
@@ -241,10 +256,13 @@ def _normalized_jerk(
 
     if n_channels == 0:
         return "no channel has non-zero standard deviation to normalise by" + (
-            _skipped_note(angles)
+            _skipped_note(angles) + _non_finite_note(non_finite)
         )
 
-    return jerks, n_channels, median_dt, angles
+    evidence = dict(angles)
+    if non_finite:
+        evidence["skipped_non_finite_channels"] = non_finite
+    return jerks, n_channels, median_dt, evidence
 
 
 @metric(
@@ -268,13 +286,14 @@ def mean_jerk_norm(ctx: StreamContext) -> MetricResult:
         - the payload is not a `FramePayload`
         - the median gap is zero
         - no channel has a usable scale
-        `report_only` otherwise.
+        `report_only` otherwise. A channel with a NaN or infinite sample is left out
+        and named in the evidence.
     """
 
     computed = _normalized_jerk(ctx)
     if isinstance(computed, str):
         return not_applicable(computed)
-    jerks, n_channels, median_dt, angles = computed
+    jerks, n_channels, median_dt, channel_evidence = computed
 
     rms = math.sqrt(sum(value**2 for value in jerks) / len(jerks))
     return MetricResult(
@@ -285,7 +304,7 @@ def mean_jerk_norm(ctx: StreamContext) -> MetricResult:
             "n_samples": ctx.n_samples,
             "n_channels": n_channels,
             "median_dt_s": median_dt,
-            **angles,
+            **channel_evidence,
         },
     )
 
@@ -311,13 +330,14 @@ def max_abs_jerk(ctx: StreamContext) -> MetricResult:
         - the payload is not a `FramePayload`
         - the median gap is zero
         - no channel has a usable scale
-        `report_only` otherwise.
+        `report_only` otherwise. A channel with a NaN or infinite sample is left out
+        and named in the evidence.
     """
 
     computed = _normalized_jerk(ctx)
     if isinstance(computed, str):
         return not_applicable(computed)
-    jerks, n_channels, median_dt, angles = computed
+    jerks, n_channels, median_dt, channel_evidence = computed
 
     return MetricResult(
         value=max(abs(value) for value in jerks),
@@ -327,7 +347,7 @@ def max_abs_jerk(ctx: StreamContext) -> MetricResult:
             "n_samples": ctx.n_samples,
             "n_channels": n_channels,
             "median_dt_s": median_dt,
-            **angles,
+            **channel_evidence,
         },
     )
 
@@ -537,7 +557,8 @@ def action_chatter(ctx: StreamContext) -> MetricResult:
         `not_applicable` when:
         - the payload is not a `FramePayload`
         - no channel has non-zero standard deviation
-        `report_only` otherwise.
+        `report_only` otherwise. A channel with a NaN or infinite sample is left out
+        and named in the evidence.
     """
 
     if not isinstance(ctx.payload, FramePayload):
@@ -547,9 +568,13 @@ def action_chatter(ctx: StreamContext) -> MetricResult:
 
     frame = ctx.payload.frame
     ratios = []
+    non_finite: list[str] = []
     for channel in ctx.stream.channels:
         values = [value for value in frame[channel.name].to_list() if value is not None]
         if len(values) < 2:
+            continue
+        if not all(finite(value) for value in values):
+            non_finite.append(channel.name)
             continue
         std = statistics.pstdev(values)
         if std == 0:
@@ -560,13 +585,17 @@ def action_chatter(ctx: StreamContext) -> MetricResult:
     if not ratios:
         return not_applicable(
             "no channel has non-zero standard deviation to normalise by"
+            + _non_finite_note(non_finite)
         )
 
+    evidence: dict[str, Any] = {"n_channels": len(ratios), "n_samples": ctx.n_samples}
+    if non_finite:
+        evidence["skipped_non_finite_channels"] = non_finite
     return MetricResult(
         value=sum(ratios) / len(ratios),
         unit="normalised",
         status=MetricStatus.REPORT_ONLY,
-        evidence={"n_channels": len(ratios), "n_samples": ctx.n_samples},
+        evidence=evidence,
     )
 
 

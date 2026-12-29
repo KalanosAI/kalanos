@@ -18,6 +18,7 @@ import statistics
 # Internal
 from kalanos.analysis.clocks import clock_evidence, samples
 from kalanos.analysis.metrics.registry import metric
+from kalanos.analysis.metrics.results import STATIC_REASON, not_applicable
 from kalanos.analysis.models.domain import ClockInfo
 from kalanos.analysis.models.metrics import (
     Family,
@@ -178,7 +179,10 @@ def monotonic_violations(ctx: StreamContext) -> MetricResult:
     Invalid timestamps break adjacency.
     Missing rows are never removed and then bridged to invent a step.
     Clock origin does not suppress structural evidence.
+    A static stream is not applicable: its order describes no motion.
     """
+    if ctx.stream.is_static:
+        return not_applicable(STATIC_REASON, inapplicable=True)
     data = samples(ctx.stream)
     evidence = clock_evidence(ctx.stream, data)
     evidence["measurement_scope"] = "recorded_timeline"

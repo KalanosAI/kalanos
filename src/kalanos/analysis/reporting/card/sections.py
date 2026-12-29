@@ -9,6 +9,7 @@ or no lines at all when it has nothing to say about this report.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import textwrap
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -134,6 +135,49 @@ class CardContext:
 # LAYOUT
 
 
+def _left_width(pairs: list[tuple[Cell, Cell]], ctx: CardContext) -> int:
+    """How wide `_rows` lays out the left column of `pairs`.
+
+    Parameters
+    ----------
+    pairs : list[tuple[Text or str, Text or str]]
+        One `(left, right)` per row, at least one.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    int
+        The widest left cell, capped at `_LEFT_LIMIT` and at half the line.
+    """
+
+    # Half the line at most, so a narrow terminal still shows the right column.
+    return min(
+        max(cell_len(str(left)) for left, _ in pairs),
+        _LEFT_LIMIT,
+        max((ctx.width - _INDENT - _GUTTER) // 2, 0),
+    )
+
+
+def _right_width(pairs: list[tuple[Cell, Cell]], ctx: CardContext) -> int:
+    """How wide `_rows` lays out the right column of `pairs`.
+
+    Parameters
+    ----------
+    pairs : list[tuple[Text or str, Text or str]]
+        One `(left, right)` per row, at least one.
+    ctx : CardContext
+        The theme and width to lay out against.
+
+    Returns
+    -------
+    int
+        The cells left of `ctx.width` after the indent, the left column and the gutter.
+    """
+
+    return ctx.width - _INDENT - _left_width(pairs, ctx) - _GUTTER
+
+
 def _rows(pairs: list[tuple[Cell, Cell]], ctx: CardContext) -> list[Text]:
     """Lay out two-column rows, the left column as wide as its widest cell.
 
@@ -152,13 +196,8 @@ def _rows(pairs: list[tuple[Cell, Cell]], ctx: CardContext) -> list[Text]:
 
     if not pairs:
         return []
-    # Half the line at most, so a narrow terminal still shows the right column.
-    left_width = min(
-        max(cell_len(str(left)) for left, _ in pairs),
-        _LEFT_LIMIT,
-        max((ctx.width - _INDENT - _GUTTER) // 2, 0),
-    )
-    right_width = ctx.width - _INDENT - left_width - _GUTTER
+    left_width = _left_width(pairs, ctx)
+    right_width = _right_width(pairs, ctx)
     lines = []
     for left, right in pairs:
         line = Text(" " * _INDENT)
@@ -699,6 +738,82 @@ def needs_attention(report: Report, ctx: CardContext) -> list[Text]:
     return lines
 
 
+def _freeze_start(members: list[Finding], times: bool = True) -> str:
+    """Say where the freezes among one Findings row's members start.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether to add the first run's time range when the evidence gives it.
+
+    Returns
+    -------
+    str
+        ` from frame <i>` for the row's first repeated-frames finding with an integer
+        `first_run_index`, or `, first from frame <i>` when there are several,
+        since the row already counts its episodes.
+        Either ends in ` at <start>-<end> s` when `times` is set
+        and that finding's `runs_s` gives its first run's time range.
+        Empty when no member has one, so the plain label stays.
+    """
+
+    frozen = [
+        f
+        for f in members
+        if f.metric_id == "vision.frozen_frame_pct"
+        and type(f.evidence.get("first_run_index")) is int
+    ]
+    if not frozen:
+        return ""
+    evidence = frozen[0].evidence
+    where = f"frame {evidence['first_run_index']}"
+    # Reports written before run times were recorded have no `runs_s`.
+    runs = evidence.get("runs_s")
+    if (
+        times
+        and isinstance(runs, list)
+        and runs
+        and isinstance(runs[0], list)
+        and len(runs[0]) == 2
+        and all(isinstance(t, int | float) and not isinstance(t, bool) for t in runs[0])
+    ):
+        start, end = runs[0]
+        where += f" at {start:.2f}-{end:.2f} s"
+    if len(frozen) > 1:
+        return f", first from {where}"
+    return f" from {where}"
+
+
+def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
+    """Name what one Findings row's members found, each label once.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether the repeated-frames label carries its freeze's time range.
+
+    Returns
+    -------
+    list[str]
+        The distinct metric labels, the repeated-frames one carrying
+        where its freeze starts.
+    """
+
+    # Computed once per row, since a row can hold a finding per episode.
+    freeze = _freeze_start(members, times)
+    return _distinct(
+        [
+            metric_label(f.metric_id.removeprefix(f"{f.family}."))
+            + (freeze if f.metric_id == "vision.frozen_frame_pct" else "")
+            for f in members
+        ]
+    )
+
+
 def findings(report: Report, ctx: CardContext) -> list[Text]:
     """Findings grouped by the source they sit on and what they do to eligibility.
 
@@ -730,27 +845,45 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
                 source,
                 consequence,
                 len({f.episode_id for f in members}),
-                _distinct(
-                    [
-                        metric_label(f.metric_id.removeprefix(f"{f.family}."))
-                        for f in members
-                    ]
-                ),
+                members,
             )
             for (source, consequence), members in groups.items()
         ),
         key=lambda row: (_CONSEQUENCE_ORDER.index(row[1]), -row[2], row[0]),
     )
 
-    sep, pairs = ctx.theme.sep, []
-    for source, consequence, n_episodes, labels in rows[:_MAX_ROWS]:
+    sep = ctx.theme.sep
+
+    def right(n_episodes: int, labels: list[str], consequence: Consequence) -> Text:
         noun = "episode" if n_episodes == 1 else "episodes"
-        right = Text(f"{n_episodes} {noun} {sep} {', '.join(labels)}  ")
-        right.append(
+        cell = Text(f"{n_episodes} {noun} {sep} {', '.join(labels)}  ")
+        cell.append(
             consequence.value.replace("_", "-"),
             style=ctx.theme.style(_CONSEQUENCE_ROLE[consequence]),
         )
-        pairs.append((source, right))
+        return cell
+
+    shown = rows[:_MAX_ROWS]
+    cells = [
+        right(n_episodes, _finding_labels(members), consequence)
+        for _, consequence, n_episodes, members in shown
+    ]
+    # A long topic name and a late freeze can push the consequence off the line.
+    # The freeze's time then goes, since the report keeps it in `runs_s`.
+    width = _right_width(
+        [(row[0], cell) for row, cell in zip(shown, cells, strict=True)], ctx
+    )
+    pairs: list[tuple[Cell, Cell]] = [
+        (
+            source,
+            cell
+            if cell.cell_len <= width
+            else right(n_episodes, _finding_labels(members, times=False), consequence),
+        )
+        for cell, (source, consequence, n_episodes, members) in zip(
+            cells, shown, strict=True
+        )
+    ]
 
     lines = _rows(pairs, ctx)
     hidden = len({row[0] for row in rows[_MAX_ROWS:]})
@@ -842,11 +975,15 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         a `task labels` row for each `task_label_not_assessed` dataset warning,
         a `camera swap` row for each `camera_swap` dataset warning,
         a `viewpoint change` row for each `camera_viewpoint_change` dataset warning,
+        a `not checked` row for each `camera_not_checked` dataset warning,
+        wrapped onto further lines instead of cut,
         an `episode count` row for each `episode_count_mismatch` dataset warning,
         a `camera names` row for each `camera_name_mismatch` dataset warning,
         a `channel labels` row for each `duplicate_channel_label` dataset warning,
         a `channel count` row for each `channel_count_undeclared` dataset warning,
         a `channel width` row for each `channel_width_mismatch` dataset warning,
+        a `long arrays` row for each `long_array_not_graded` dataset warning,
+        wrapped onto further lines instead of cut,
         a row for each container hint warning, labelled by its kind,
         a `mapping` row when any stream type went unmapped,
         a `files` row when the run graded `--include`/`--exclude`,
@@ -908,6 +1045,15 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         for warning in report.dataset_warnings
         if warning.code == "camera_viewpoint_change"
     )
+    # Wrapped after every row is added, since the right column's width depends on
+    # the widest label.
+    wrapped = [
+        (len(pairs) + k, "not checked", warning.message)
+        for k, warning in enumerate(
+            w for w in report.dataset_warnings if w.code == "camera_not_checked"
+        )
+    ]
+    pairs.extend((label, "") for _, label, _ in wrapped)
     pairs.extend(
         ("episode count", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
@@ -933,6 +1079,14 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
         for warning in report.dataset_warnings
         if warning.code == "channel_width_mismatch"
     )
+    long_arrays = [
+        (len(pairs) + k, "long arrays", warning.message)
+        for k, warning in enumerate(
+            w for w in report.dataset_warnings if w.code == "long_array_not_graded"
+        )
+    ]
+    pairs.extend((label, "") for _, label, _ in long_arrays)
+    wrapped.extend(long_arrays)
     pairs.extend(
         ("identical motion", Text(warning.message, style=theme.style("warn")))
         for warning in report.dataset_warnings
@@ -983,13 +1137,22 @@ def coverage(report: Report, ctx: CardContext) -> list[Text]:
             style=theme.style("warn"),
         )
     pairs.append(("inventory", inventory))
+
+    width = _right_width(pairs, ctx)
+    for index, label, message in reversed(wrapped):
+        lines = textwrap.wrap(message, max(width, 1)) or [message]
+        pairs[index : index + 1] = [
+            (label if k == 0 else "", Text(line, style=theme.style("warn")))
+            for k, line in enumerate(lines)
+        ]
     return _rows(pairs, ctx)
 
 
 def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
     """The source files that never reached grading, and why.
 
-    Refused files come first, then skipped ones, then hidden entries,
+    Refused files come first, then JSON files with no time axis,
+    then other skipped files, then hidden entries,
     so a run with many hidden entries still shows what was refused.
     The path column is as wide as the longest path shown.
     When a row would not fit on one line, every row puts its reason on a line of
@@ -1013,7 +1176,8 @@ def not_analysed(report: Report, ctx: CardContext) -> list[Text]:
         (_under_root(item.path, report.root), f"no schema: {item.reason}")
         for item in report.unresolved
     ]
-    skipped = sorted(report.skipped, key=lambda item: item.reason is SkipReason.HIDDEN)
+    order = {SkipReason.NO_TIME_AXIS: 0, SkipReason.HIDDEN: 2}
+    skipped = sorted(report.skipped, key=lambda item: order.get(item.reason, 1))
     sources += [
         (_under_root(item.path, report.root), item.reason.value.replace("_", " "))
         for item in skipped

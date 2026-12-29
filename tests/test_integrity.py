@@ -6,6 +6,7 @@
 
 # Built-in
 import math
+import statistics
 
 # External
 import polars as pl
@@ -22,6 +23,8 @@ from kalanos.analysis.metrics.integrity import (
     snr_db,
     spike_pct,
 )
+from kalanos.analysis.metrics.results import STATIC_REASON
+from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.domain import (
     Channel,
     Clock,
@@ -46,6 +49,9 @@ from helpers import channel_ctx as _channel_ctx
 
 
 _SOURCE_PATH = UPath("test_integrity.csv")
+
+# The resolution of the quantised channels the spike-floor tests build.
+_QUANTUM = 0.01
 
 _DENSE_SPIKE_STEPS = (
     [
@@ -144,6 +150,21 @@ def _alternating_offsets(n: int) -> list[float]:
     """Offsets of +2.0 and -2.5 in turn, `n` of them."""
 
     return [2.0 if index % 2 == 0 else -2.5 for index in range(n)]
+
+
+def _move_then_still() -> list[float]:
+    """150 samples of a sine quantised at `_QUANTUM`, then 150 samples held at 0.
+
+    Returns
+    -------
+    list[float]
+        The channel's samples.
+    """
+
+    move = [
+        round(math.sin(2 * math.pi * i / 60) / _QUANTUM) * _QUANTUM for i in range(150)
+    ]
+    return move + [0.0] * 150
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -268,6 +289,21 @@ def test_a_constant_channel_is_still_checked_for_flatline():
 
     assert result.status == MetricStatus.REPORT_ONLY
     assert result.value == pytest.approx(100.0)
+
+
+def test_a_constant_channel_of_a_static_stream_is_not_checked_for_flatline():
+    """A static transform repeats its value until a later message replaces it."""
+
+    ctx = _channel_ctx([0.5] * 20)
+    stream = ctx.stream.stream.model_copy(update={"is_static": True})
+    static = ctx.model_copy(
+        update={"stream": ctx.stream.model_copy(update={"stream": stream})}
+    )
+    result = flatline_pct(static)
+
+    assert result.status == MetricStatus.NOT_APPLICABLE
+    assert result.availability == Availability.NOT_APPLICABLE
+    assert result.evidence["reason"] == STATIC_REASON
 
 
 def test_a_switch_with_glitches_on_it_is_measured_again():
@@ -428,6 +464,43 @@ def test_empty_or_half_specified_intervals_are_rejected():
         SampleInterval(start=2, end_exclusive=2)
     with pytest.raises(ValidationError):
         SampleInterval(start=2, end_exclusive=3, support_start=0)
+
+
+def test_spike_pct_ignores_a_one_tick_change_in_a_still_window():
+    """A one-count flicker on a held channel stays inside the channel's resolution."""
+
+    values = _move_then_still()
+    values[205] = _QUANTUM
+    values[220] += _QUANTUM
+
+    result = spike_pct(_channel_ctx(values))
+
+    assert 220 not in result.evidence["sample_indices"]
+    assert result.evidence["spread_floor"] == pytest.approx(_QUANTUM)
+
+
+def test_spike_pct_flags_a_large_spike_in_a_still_window():
+    """A window with no spread at all still scores a spike against the floor."""
+
+    values = _move_then_still()
+    values[220] += 10 * statistics.pstdev(values)
+
+    result = spike_pct(_channel_ctx(values))
+
+    assert 220 in result.evidence["sample_indices"]
+    assert result.evidence["spread_floor"] == pytest.approx(_QUANTUM)
+
+
+def test_spike_pct_ignores_two_steps_after_movement():
+    """Two counts are small beside the movement inside index 160's window."""
+
+    values = _move_then_still()
+    values[160] += 2 * _QUANTUM
+
+    result = spike_pct(_channel_ctx(values))
+
+    assert 160 not in result.evidence["sample_indices"]
+    assert result.evidence["spread_floor"] == pytest.approx(_QUANTUM)
 
 
 def test_whole_episode_support_carries_no_intervals_and_intervals_need_an_index_space():

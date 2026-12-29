@@ -79,6 +79,7 @@ _TYPES = {
     "proprio.gripper_width": (ActuatorKind.GRIPPER, Quantity.POSITION),
     "action.joint_position_command": (ActuatorKind.JOINT, Quantity.POSITION),
     "action.joint_velocity_command": (ActuatorKind.JOINT, Quantity.VELOCITY),
+    "action.joint_acceleration_command": (ActuatorKind.JOINT, Quantity.ACCELERATION),
     "action.joint_torque_command": (ActuatorKind.JOINT, Quantity.EFFORT),
     "action.gripper_command": (ActuatorKind.GRIPPER, Quantity.UNKNOWN),
 }
@@ -214,7 +215,7 @@ def _inferred(
         channel pattern gave. A feature mapping replaces such a type.
     """
 
-    taxonomy = stream.taxonomy_type
+    taxonomy = channel.taxonomy_type or stream.taxonomy_type
     name = _reading_name(channel, repeated)
     [role] = roles([name], dictionary)
     # A partly recognized declared vector must not type its unresolved members.
@@ -233,7 +234,9 @@ def _inferred(
         taxonomy = _FINGER_JOINT
     # A named digit (`index_finger_joint_0`) is the angle of one finger.
     finger_gripper = "finger" in tokens and not digit
-    if not hand_digit and ("gripper" in name.lower() or finger_gripper):
+    named_gripper = "gripper" in name.lower() or finger_gripper
+    # A type from the message definition is a fact, which a name can't overrule.
+    if channel.taxonomy_type is None and not hand_digit and named_gripper:
         actuator = ActuatorKind.GRIPPER
         if taxonomy in ("unmapped.observation.state", "unmapped.state"):
             taxonomy, quantity = "proprio.gripper_width", Quantity.POSITION
@@ -281,13 +284,30 @@ def _inferred(
 
 
 def capability_checks(
-    binding: ChannelBinding, *, numeric: bool
+    binding: ChannelBinding, *, numeric: bool, message_typed: bool = False
 ) -> dict[str, CapabilityCheck]:
     """Evaluate explicit prerequisites; readiness does not mean a metric ran.
 
     Generic inspection needs a numeric payload, not physical calibration.
     Physical claims require scoped validation of identity, quantity and units.
     Unit strings and metadata declarations alone do not validate dimensions.
+
+    `normalised_derivatives` covers metrics that divide a channel by its own spread,
+    where the unit cancels, so it does not check the unit of a `message_typed` channel.
+
+    Parameters
+    ----------
+    binding : ChannelBinding
+        The channel's resolved binding.
+    numeric : bool
+        Whether the channel has a numeric payload.
+    message_typed : bool
+        Whether the source's message definition gives the channel its resolved type.
+
+    Returns
+    -------
+    dict[str, CapabilityCheck]
+        Each capability's readiness, with a reason per missing prerequisite.
     """
 
     validated = {
@@ -313,20 +333,22 @@ def capability_checks(
             missing.append("quantity is unresolved")
         return missing
 
-    derivatives = physical("derivatives")
+    motion = []
     if binding.quantity not in (
         Quantity.POSITION,
         Quantity.VELOCITY,
         Quantity.ACCELERATION,
     ):
-        derivatives.append("quantity is not kinematic")
+        motion.append("quantity is not kinematic")
     if binding.representation not in (Representation.CONTINUOUS, Representation.ANGLE):
-        derivatives.append("representation is not continuous")
+        motion.append("representation is not continuous")
     if binding.taxonomy_type.startswith("action.") and binding.command not in (
         CommandSemantics.ABSOLUTE,
         CommandSemantics.RATE,
     ):
-        derivatives.append("action is not an absolute/rate command")
+        motion.append("action is not an absolute/rate command")
+    derivatives = physical("derivatives") + motion
+    normalised_derivatives = motion if message_typed else derivatives
     limits = physical("limits")
     if binding.limits is None or "limits" not in validated_for("limits"):
         limits.append("declared limits lack scoped validation")
@@ -350,6 +372,11 @@ def capability_checks(
         "derivatives": CapabilityCheck(
             ready=numeric and not derivatives,
             reasons=derivatives + ([] if numeric else ["numeric payload unavailable"]),
+        ),
+        "normalised_derivatives": CapabilityCheck(
+            ready=numeric and not normalised_derivatives,
+            reasons=normalised_derivatives
+            + ([] if numeric else ["numeric payload unavailable"]),
         ),
         "limits": CapabilityCheck(
             ready=numeric and not limits,
@@ -440,8 +467,13 @@ def resolve_stream(
             partly_named
             or channel.binding is not None
             or (
-                channel.declared_name is not None
+                channel.taxonomy_type is None
+                and channel.declared_name is not None
                 and binding.taxonomy_type != stream.taxonomy_type
+            )
+            or (
+                channel.taxonomy_type is not None
+                and channel.taxonomy_type != stream.taxonomy_type
             )
         )
         assertions = [
@@ -552,8 +584,17 @@ def resolve_stream(
             and channel.name in stream.payload.frame.columns
             and stream.payload.frame[channel.name].dtype.is_numeric()
         )
-        binding.capabilities = capability_checks(binding, numeric=numeric)
-        resolved.append(channel.model_copy(update={"binding": binding}))
+        message_typed = (
+            channel.taxonomy_type is not None
+            and channel.taxonomy_type == binding.taxonomy_type
+        )
+        binding.capabilities = capability_checks(
+            binding, numeric=numeric, message_typed=message_typed
+        )
+        # The binding holds the type from here on, and a report read back has no other.
+        resolved.append(
+            channel.model_copy(update={"binding": binding, "taxonomy_type": None})
+        )
     updates = {"channels": resolved, "source_identity": source}
     if override is not None:
         updates.update(

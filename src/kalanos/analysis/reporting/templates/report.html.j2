@@ -446,6 +446,22 @@
         <span class="metric status-{{ metric.status.value }}" data-status="{{ metric.status.value }}">{{ name }}: {{ metric | metric_text }}</span>
         {% endfor %}
       </div>
+      {% set stages = episode.metrics["pick_place_stages"].evidence.get("stages") if "pick_place_stages" in episode.metrics else none %}
+      {% if stages %}
+      <table class="plain stages">
+        <tr><th>stage</th><th>status</th><th>window</th><th>replay from</th><th>signals</th><th>reason</th></tr>
+        {% for stage in stages %}
+        <tr>
+          <td>{{ stage.stage }}</td>
+          <td>{{ stage.status }}</td>
+          <td>{% if stage.get("window_s") %}{{ "%.2f" | format(stage.window_s[0]) }}-{{ "%.2f" | format(stage.window_s[1]) }} s{% else %}&mdash;{% endif %}</td>
+          <td>{% if stage.get("window_s") %}{{ "%.2f" | format(stage.replay_s) }} s{% else %}&mdash;{% endif %}</td>
+          <td>{{ stage.signals | join(", ") or "—" }}</td>
+          <td>{{ stage.reason }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% endif %}
       {% endif %}
       {% for stream in episode.streams %}
       <details class="node" data-node

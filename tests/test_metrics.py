@@ -19,6 +19,8 @@ from kalanos.analysis.metrics.registry import (
     run_episode_metrics,
     run_stream_metrics,
 )
+from kalanos.analysis.metrics.results import STATIC_REASON
+from kalanos.analysis.models.coverage import Availability
 from kalanos.analysis.models.domain import (
     Channel,
     Clock,
@@ -603,6 +605,20 @@ def test_monotonic_violations_is_zero_on_a_clean_clock():
 
     assert result.value == 0
     assert result.evidence["first_sample"] is None
+
+
+def test_monotonic_violations_does_not_apply_to_a_static_stream():
+    """Verify stamps that go backwards on a static stream are not counted."""
+
+    ctx = _stream_context([0.0, 0.02, 0.01])
+    static = ctx.model_copy(
+        update={"stream": ctx.stream.model_copy(update={"is_static": True})}
+    )
+    result = run_stream_metrics(static)["monotonic_violations"]
+
+    assert result.status == MetricStatus.NOT_APPLICABLE
+    assert result.availability == Availability.NOT_APPLICABLE
+    assert result.evidence["reason"] == STATIC_REASON
 
 
 def test_monotonic_violations_still_runs_on_an_irregular_series():

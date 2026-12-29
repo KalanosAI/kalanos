@@ -284,6 +284,7 @@ class ChannelBinding(BaseModel):
             "action.joint_position_command": {Quantity.POSITION},
             "proprio.joint_velocity": {Quantity.VELOCITY},
             "action.joint_velocity_command": {Quantity.VELOCITY},
+            "action.joint_acceleration_command": {Quantity.ACCELERATION},
             "proprio.joint_acceleration": {Quantity.ACCELERATION},
             "proprio.joint_torque": {Quantity.EFFORT, Quantity.CURRENT},
             "action.joint_torque_command": {Quantity.EFFORT, Quantity.CURRENT},

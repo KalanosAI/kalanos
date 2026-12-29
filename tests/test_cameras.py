@@ -30,19 +30,22 @@ from kalanos.analysis.models.report import (
     round_nrmse,
 )
 from kalanos.analysis.models.scoring import Finding, ScoreResult, Severity
-from kalanos.analysis.reporting.assemble import ReportBuilder
+from kalanos.analysis.reporting.assemble import ReportBuilder, grade_episode
 from kalanos.analysis.scoring.cameras import (
     _SWAP_SCORE,
     _SWAP_SEPARATION,
     _TOO_FEW_FOOTAGE,
     FootageVariation,
     _swap_scores,
+    camera_key,
     camera_samples,
     compare_cameras,
     find_camera_swaps,
     find_shared_footage,
     find_viewpoint_changes,
+    unchecked_cameras,
 )
+from kalanos.assets.dictionary import load_default_dictionary
 from kalanos.assets.policy import load_default_policy
 
 # Local
@@ -1114,3 +1117,33 @@ def test_a_missing_signature_breaks_the_run():
     world = _pair_world(12, {4, 5, 6, 7, 8}, missing=frozenset({6}))
 
     assert _swaps(world) == ([], [])
+
+
+def test_a_camera_without_actions_is_named_unchecked_for_freezes():
+    """A camera graded with no action stream is unchecked for freezes,
+    with the metric's reason.
+
+    A series stream holding the same not-applicable result is not a camera,
+    so it is left out.
+    """
+
+    graded, _ = grade_episode(
+        Episode(id="episode_0", streams=[scene_frames(frames=100)]),
+        adapter="test",
+        adapter_confidence=1.0,
+        policy=load_default_policy(),
+        dictionary=load_default_dictionary(),
+    )
+    camera = next(s for s in graded.streams if "frozen_frame_pct" in s.metrics)
+    series = camera.model_copy(
+        update={"kind": "series", "taxonomy_type": "proprio.joint_position"}
+    )
+    graded = graded.model_copy(update={"streams": [*graded.streams, series]})
+
+    assert unchecked_cameras(graded) == [
+        (
+            camera_key(camera),
+            "frozen_frame_pct",
+            "no action stream to tell a frozen camera from an idle robot",
+        )
+    ]

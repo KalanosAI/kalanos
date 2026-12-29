@@ -264,6 +264,58 @@ def test_a_plain_alias_does_not_reach_an_enclosing_segment():
     assert dictionary.resolve("skill.goal.joint").taxonomy_type is None
 
 
+def test_an_excluded_parent_keeps_an_alias_from_claiming_a_name():
+    """Verify only the segment right before the field's is compared, in any case."""
+
+    dictionary = _dictionary(
+        proprio_joint_position={
+            **_BARE,
+            "aliases": ["position", "qpos"],
+            "excluded_parents": {"position": ["pose", "*_pose"]},
+        },
+        proprio_goal=_NAMESPACED,
+    )
+
+    for name in ("a.pose.position_0", "left_pose.position", "Hand_Pose.position.x"):
+        assert dictionary.resolve(name).taxonomy_type is None, name
+    for name in (
+        "position",
+        "position.x",
+        "pose.arm.position",
+        "arm.position_0",
+        "posed.position",
+        "arm_pose.qpos",
+    ):
+        assert dictionary.resolve(name).taxonomy_type == "proprio.joint_position", name
+    # The enclosing segments are still tried, as for a name nobody claimed.
+    assert dictionary.resolve("goal.pose.position").taxonomy_type == "proprio.goal"
+
+
+@pytest.mark.parametrize(
+    ("excluded", "message"),
+    [
+        ({"goal": ["Pose"]}, "non-empty lowercase"),
+        ({"goal": [""]}, "non-empty lowercase"),
+        ({"position": ["pose"]}, "an alias's stem"),
+    ],
+)
+def test_an_excluded_parent_that_could_never_match_is_refused(excluded, message):
+    entry = {**_BARE, "aliases": ["goal"], "excluded_parents": excluded}
+
+    with pytest.raises(ValueError, match=message):
+        DictionaryEntry.model_validate(entry)
+
+
+def test_the_packaged_dictionary_tells_a_pose_from_a_joint():
+    joint = "proprio.joint_position"
+
+    assert _PACKAGED.resolve("joints.wrist.pose.position_0").taxonomy_type is None
+    assert _PACKAGED.resolve("pose.pose.position.x").taxonomy_type is None
+    assert _PACKAGED.resolve("interface_values.j1.position").taxonomy_type == joint
+    assert _PACKAGED.resolve("position_0").taxonomy_type == joint
+    assert _PACKAGED.resolve("arm_pose.qpos").taxonomy_type == joint
+
+
 def test_an_axis_segment_is_not_mistaken_for_a_namespace():
     """Verify `pose.x` keeps `pose` as its stem.
 
@@ -664,11 +716,11 @@ _DOCUMENTED_TYPES = {
 def test_the_packaged_dictionary_holds_every_reference_type():
     """Verify the shipped dictionary carries every reference type.
 
-    That is all 202 types from the source tables, plus `derived.computed_feature`
-    and `task.goal_position`.
+    That is all 202 types from the source tables, plus `derived.computed_feature`,
+    `task.goal_position` and `action.joint_acceleration_command`.
     """
 
-    assert len(_PACKAGED.entries) == 204
+    assert len(_PACKAGED.entries) == 205
 
 
 def test_the_packaged_dictionary_declares_every_category_and_only_two_sensors():

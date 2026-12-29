@@ -18,7 +18,7 @@ import inspect
 import logging
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from fractions import Fraction
 from time import perf_counter
@@ -73,7 +73,7 @@ from kalanos.analysis.models.provenance import (
     RunInfo,
 )
 from kalanos.analysis.models.report import AnalysedEpisode, DatasetWarning, Report
-from kalanos.analysis.models.schema import UnresolvedSource
+from kalanos.analysis.models.schema import RefusalCode, UnresolvedSource
 from kalanos.analysis.models.selection import EpisodeSelection
 from kalanos.analysis.reporting.assemble import ReportBuilder
 from kalanos.analysis.reporting.stream import StreamedReport
@@ -319,6 +319,40 @@ def _unsized_feature_message(path: UPath, feature: str) -> str:
     )
 
 
+def _long_array_message(
+    feature: str, fields: Mapping[str, int], limit: int, n_episodes: int, n_total: int
+) -> str:
+    """State a `long_array_not_graded` warning for a reader.
+
+    Parameters
+    ----------
+    feature : str
+        The feature that holds the arrays.
+    fields : Mapping[str, int]
+        Each array left out, by its path in the feature, to its longest length.
+    limit : int
+        The most values an array may hold to be read as channels.
+    n_episodes : int
+        How many episodes hold such an array in this feature.
+    n_total : int
+        How many episodes were graded.
+
+    Returns
+    -------
+    str
+        For example: `/scan: arrays over 256 values with no joint name per value were
+        not graded, in 1 of 1 episodes: ranges (up to 1081 values)`
+    """
+
+    listed = ", ".join(
+        f"{field} (up to {length} values)" for field, length in sorted(fields.items())
+    )
+    return (
+        f"{feature}: arrays over {limit} values with no joint name per value were "
+        f"not graded, in {n_episodes} of {n_total} episodes: {listed}"
+    )
+
+
 def _width_mismatch_message(
     path: UPath,
     feature: str,
@@ -535,6 +569,34 @@ def _inventory_mismatch_message(
     return f"{message} Episodes {listed} have no index entry."
 
 
+def _json_beside_bags(
+    untimed_json: list[UPath], graded_adapters: set[str]
+) -> list[UPath]:
+    """Pick the untimed JSON files that are not a gap in the inventory.
+
+    A folder of bags often holds small JSON files that describe the recordings.
+    Once a bag is graded, a JSON file with no time axis is taken for one of those.
+    A graded JSON file switches this off: the folder then keeps recordings in JSON,
+    so an untimed one may be a recording too.
+
+    Parameters
+    ----------
+    untimed_json : list[UPath]
+        `.json` files the `json` adapter refused for want of a time axis.
+    graded_adapters : set[str]
+        Names of the adapters that graded at least one episode, over the whole run.
+
+    Returns
+    -------
+    list[UPath]
+        The files to report as skipped, or none when the rule does not hold.
+    """
+
+    if "mcap" not in graded_adapters or "json" in graded_adapters:
+        return []
+    return untimed_json
+
+
 def _lies_under(path: UPath, claimed_root: UPath) -> bool:
     """Check whether `path` sits inside `claimed_root`, itself excluded."""
 
@@ -720,6 +782,9 @@ def run(
     # Under `select`, each source's graded episodes plus the ids it lacks.
     selected_expected = 0
     refused_sources: list[str] = []
+    graded_adapters: set[str] = set()
+    # Paths alone: a kept refusal's traceback would hold its file's parsed data.
+    untimed_json: list[UPath] = []
     # Set when a source's episode index and its data disagree on its episodes.
     counts_disagree = False
     graded_ids: set[str] = set()
@@ -728,6 +793,10 @@ def run(
     dataset_warnings: list[DatasetWarning] = []
     # One warning per repeat across the run, however many episodes carry it.
     repeated_labels: dict[tuple[str, str, tuple[int, ...]], None] = {}
+    # Per feature and limit: each array left out for its length, to the longest seen,
+    # and how many graded episodes hold one.
+    long_arrays: dict[tuple[str, int], dict[str, int]] = {}
+    long_array_episodes: Counter[tuple[str, int]] = Counter()
 
     for candidate in candidates:
         # Step 2: a candidate a directory adapter already claimed was
@@ -887,6 +956,14 @@ def run(
                 seen |= fields
                 matched |= fields & by_feature.keys()
                 repeated_labels.update(dict.fromkeys(_repeated_channel_labels(episode)))
+                for array in episode.long_arrays:
+                    lengths = long_arrays.setdefault((array.feature, array.limit), {})
+                    lengths[array.field] = max(
+                        lengths.get(array.field, 0), array.length
+                    )
+                long_array_episodes.update(
+                    {(array.feature, array.limit) for array in episode.long_arrays}
+                )
                 if episode.element_count_check is not None:
                     mismatched = episode.element_count_check.mismatched_widths()
                     for feature, (expected, found) in mismatched.items():
@@ -953,6 +1030,13 @@ def run(
             # A refused source is not one failed episode: the episodes it did
             # not yield are a gap of unknown size unless it declared a count.
             refused_sources.append(str(candidate.path))
+            # The adapter bids on content, so it can read a `.jsonl` or `.txt` too.
+            if (
+                selection.name == "json"
+                and candidate.path.suffix.lower() == ".json"
+                and refusal.code is RefusalCode.NO_TIME_INDEX
+            ):
+                untimed_json.append(candidate.path)
         # A declared count the adapter did not deliver is an inventory gap:
         # those episodes exist somewhere and have no identities here, so they
         # are counted as unresolved rather than silently dropped from the
@@ -1036,6 +1120,7 @@ def run(
             )
         if not loaded:
             continue
+        graded_adapters.add(selection.name)
         logger.info("%s: analysed by %s", candidate.path, selection.name)
 
     unmatched = [o for o in overrides if o.feature not in matched]
@@ -1049,6 +1134,31 @@ def run(
         )
         for feature, label, indices in repeated_labels
     )
+    dataset_warnings.extend(
+        DatasetWarning(
+            code="long_array_not_graded",
+            message=_long_array_message(
+                feature,
+                fields,
+                limit,
+                long_array_episodes[feature, limit],
+                len(graded_ids),
+            ),
+        )
+        for (feature, limit), fields in sorted(long_arrays.items())
+    )
+
+    # Files are read in path order and a bag can come after its JSON files,
+    # so this waits until every file has been read.
+    beside_bags = _json_beside_bags(untimed_json, graded_adapters)
+    if beside_bags:
+        moved = {str(path) for path in beside_bags}
+        unresolved = [item for item in unresolved if str(item.path) not in moved]
+        refused_sources = [item for item in refused_sources if item not in moved]
+        skipped.extend(
+            SkippedSource(path=path, reason=SkipReason.NO_TIME_AXIS)
+            for path in beside_bags
+        )
 
     # Step 7: assemble the report from every episode graded.
     logger.info("graded %d episode(s); %d unresolved", len(builder), len(unresolved))

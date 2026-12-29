@@ -309,6 +309,11 @@ class DictionaryEntry(BaseModel):
         and parent segments are tried, nearest first, only when no entry matches
         that last segment. Only entries listing a name here take part, because
         a parent word is often an alias of an unrelated signal.
+    excluded_parents : dict[str, list[str]]
+        By alias, lowercase globs over the segment right before the one naming
+        the field, such as `b` in `a.b.position` and in `a.b.position.x`.
+        Where one matches, that alias doesn't claim the key:
+        the `position` in `pose.position` is a place in space, so it is no joint's.
     channel_patterns : list[ChannelPattern]
         Globs that type the channels of a feature no alias resolved, by the channel
         names it declares, such as `shoulder_pan.pos` in `observation.state`.
@@ -332,6 +337,7 @@ class DictionaryEntry(BaseModel):
     unit: str | None = None
     aliases: list[str] = Field(default_factory=list)
     namespace_aliases: list[str] = Field(default_factory=list)
+    excluded_parents: dict[str, list[str]] = Field(default_factory=dict)
     channel_patterns: list[ChannelPattern] = Field(default_factory=list)
     typical_rate_hz: tuple[float, float] | None = None
     plausible_range: tuple[float, float] | None = None
@@ -390,6 +396,35 @@ class DictionaryEntry(BaseModel):
         ]
         if empty:
             raise ValueError(f"aliases must normalise to a name, got {empty}")
+        return self
+
+    @model_validator(mode="after")
+    def _excluded_parents_can_match(self) -> "DictionaryEntry":
+        """Refuse a name that is no alias's stem, and an empty or uppercase glob.
+
+        The lookup is by stem and lowercases the segment, so neither could match.
+
+        Returns
+        -------
+        DictionaryEntry
+            `self`, unchanged, once every name is a stem and every glob can match.
+
+        Raises
+        ------
+        ValueError
+            If a name is not the stem of one of the aliases,
+            or a glob is empty or contains an uppercase letter.
+        """
+
+        stems = {normalise_name(alias).stem for alias in self.aliases}
+        if unknown := sorted(self.excluded_parents.keys() - stems):
+            raise ValueError(f"excluded parents need an alias's stem, got {unknown}")
+        globs = [glob for held in self.excluded_parents.values() for glob in held]
+        bad = [glob for glob in globs if not glob or glob != glob.lower()]
+        if bad:
+            raise ValueError(
+                f"excluded parent globs must be non-empty lowercase, got {bad}"
+            )
         return self
 
 
@@ -581,9 +616,24 @@ class Dictionary(BaseModel):
         """
 
         normalised = normalise_name(name)
+        segments = name.split(".")
         claimants = self.alias_index.get(normalised.stem, ())
+        # `pose.position.x` names its field one segment earlier than `pose.position`.
+        enclosing = segments[: -2 if _is_axis(_collapse(segments[-1])) else -1]
+        if claimants and enclosing:
+            parent = enclosing[-1].lower()
+            claimants = tuple(
+                claimant
+                for claimant in claimants
+                if not any(
+                    fnmatchcase(parent, glob)
+                    for glob in self.entries[claimant].excluded_parents.get(
+                        normalised.stem, ()
+                    )
+                )
+            )
         if not claimants:
-            for segment in reversed(name.split(".")[:-1]):
+            for segment in reversed(segments[:-1]):
                 stem = normalise_name(segment).stem
                 claimants = self.namespace_index.get(stem, ())
                 if claimants:

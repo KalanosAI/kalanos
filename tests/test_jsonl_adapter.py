@@ -60,6 +60,22 @@ def test_detection_is_by_content_not_extension(tmp_path):
     assert adapter.detect(single_object) == 0.0
 
 
+def test_detection_survives_a_sniff_window_ending_mid_character(tmp_path):
+    """Verify a record split by the sniff limit mid-character still bids."""
+
+    path = tmp_path / "telemetry.jsonl"
+    records = (
+        b'{"t_us":1700000000000000,"gyro":[1,2,3]}\n'
+        b'{"t_us":1700000000020000,"gyro":[2,3,4]}\n'
+        b'{"t_us":1700000000040000,"gyro":[3,4,5],"note":"'
+    )
+    # Put the first byte of a two-byte UTF-8 character at offset 8191.
+    records += b"a" * (8191 - len(records))
+    path.write_bytes(records + '\u00e9"}\n'.encode())
+
+    assert JsonlAdapter().detect(path) == 0.3
+
+
 def test_acc_expands_to_indexed_channels_under_its_own_stem():
     """Verify acc, not a dictionary alias, keeps index axes under unmapped.acc."""
 

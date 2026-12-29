@@ -1,6 +1,6 @@
 [project]
 name = "kalanos"
-version = "0.11.2"
+version = "0.12.0"
 description = "Validate robotics datasets before policy training. Audit LeRobot, HDF5, ROS 2 MCAP, CSV, and JSON recordings locally and see which episodes to replay and why."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -57,7 +57,7 @@ dependencies = [
 all = ["kalanos[video]", "kalanos[hdf5]", "kalanos[mcap]", "kalanos[hf]", "kalanos[numeric]"]
 video = ["av>=13,<19", "numpy>=2.2.6", "opencv-python-headless>=4.10.0.84"]
 hdf5 = ["h5py>=3"]
-mcap = ["mcap>=1.4", "mcap-ros2-support>=0.5"]
+mcap = ["mcap>=1.7.0", "mcap-protobuf-support>=0.5", "mcap-ros2-support>=0.7.0"]
 hf = ["huggingface-hub>=1.31.0"]
 numeric = [
     "numpy>=2.2.6",
@@ -81,7 +81,7 @@ json = "kalanos.analysis.adapters.json:JsonAdapter"
 jsonl = "kalanos.analysis.adapters.jsonl:JsonlAdapter"
 lerobot_v2 = "kalanos.analysis.adapters.lerobot.v2:LeRobotV2Adapter"
 lerobot_v3 = "kalanos.analysis.adapters.lerobot.v3:LeRobotV3Adapter"
-mcap = "kalanos.analysis.adapters.mcap:McapAdapter"
+mcap = "kalanos.analysis.adapters.mcap.adapter:McapAdapter"
 
 # Metric and reporter entry points name a module, not a callable:
 # importing it runs the decorations inside, which is what registers them.
@@ -92,6 +92,7 @@ annotation = "kalanos.analysis.metrics.annotation"
 motion = "kalanos.analysis.metrics.motion"
 idle = "kalanos.analysis.metrics.idle"
 gripper = "kalanos.analysis.metrics.gripper"
+pick_place = "kalanos.analysis.metrics.pick_place"
 vision = "kalanos.analysis.metrics.vision"
 continuity = "kalanos.analysis.metrics.continuity"
 schema = "kalanos.analysis.metrics.schema"
@@ -132,8 +133,9 @@ dev = [
     "av>=13,<19",
     "h5py>=3.16.0",
     "huggingface-hub>=1.31.0",
-    "mcap>=1.4",
-    "mcap-ros2-support>=0.5",
+    "mcap>=1.7.0",
+    "mcap-protobuf-support>=0.5",
+    "mcap-ros2-support>=0.7.0",
     "numpy",
     "opencv-python-headless>=4.10.0.84",
     "pytest>=8",

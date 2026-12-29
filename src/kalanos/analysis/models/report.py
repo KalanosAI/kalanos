@@ -84,7 +84,7 @@ from kalanos.analysis.models.scoring import Finding, Grade, ScoreResult
 
 # Bumped whenever the graded tree's shape changes: two shapes can carry the same
 # field names, so a reader cannot tell them apart by content alone.
-CURRENT_SCHEMA_VERSION = "8.4.0"
+CURRENT_SCHEMA_VERSION = "8.5.0"
 
 # Significant digits a stored near-duplicate distance keeps.
 # The near limit, 0.02, is exact at 4 digits,
@@ -794,6 +794,10 @@ class DatasetWarning(BaseModel):
         `camera_viewpoint_change`: a camera's view changes between two groups of
         consecutive episodes; the message names the camera, the episode the change
         follows, and the episodes on each side as runs of consecutive numbers.
+        `camera_not_checked`: a graded pixel check (sharpness, brightness changes,
+        corrupt frames, freezes) was not applicable or unavailable on a camera;
+        the message names the camera, the checks, the episode count
+        and the metric's reason.
         `episode_count_mismatch`: a source declares an episode count
         that disagrees with its episode metadata or its data;
         the message gives the declared, indexed and found counts
@@ -832,6 +836,10 @@ class DatasetWarning(BaseModel):
         per frame than its shape declares, in at least one frame; its channels were
         not graded, and the message names the source, the feature, the declared width,
         the stored widths and the episode count.
+        `long_array_not_graded`: a feature holds numeric arrays with more values than
+        its adapter reads as channels and no joint name per value; the arrays were
+        not graded, and the message names the feature, the limit, the episode count
+        and each array with its longest length.
         `task_not_text`: some episodes store a task as a non-text value, such as an
         integer task id; it was not read as an instruction, and the message counts
         those episodes and gives one value.
@@ -845,6 +853,7 @@ class DatasetWarning(BaseModel):
         "corrupt_footage",
         "camera_swap",
         "camera_viewpoint_change",
+        "camera_not_checked",
         "episode_count_mismatch",
         "camera_name_mismatch",
         "low_bitrate",
@@ -857,6 +866,7 @@ class DatasetWarning(BaseModel):
         "task_label_not_assessed",
         "channel_count_undeclared",
         "channel_width_mismatch",
+        "long_array_not_graded",
         "task_not_text",
     ]
     message: str

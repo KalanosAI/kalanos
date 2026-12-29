@@ -67,6 +67,8 @@ entries:
     shape: per_joint
     unit: rad
     aliases: [arm_joints, joint_angles, joint_positions, position, q, qpos, robot0_joint_pos, sensor_msgs/msg/JointState]
+    # A pose's `position` is a point in space, in metres.
+    excluded_parents: {position: [pose, "*_pose"]}
     # Each name glob matches up to the name's end, so a joint name followed by another quantity (`shoulder_pan.load`, `kLeftElbow_dq`) stays unmapped.
     # LeRobot motor-bus names (`<motor>.pos`), then joint names as SO-100, Unitree G1, AgileX and ALOHA arms declare them.
     # Finger and hand channels are left to the gripper and hand rules.
@@ -407,7 +409,7 @@ entries:
     kind: series
     shape: per_joint
     unit: rad
-    aliases: [action.joint_pos, target_joint_position]
+    aliases: [action.joint_pos, target_joint_position, trajectory_msgs/msg/JointTrajectory]
     # LeRobot motor-bus names, `<motor>.pos`, in an action feature no alias typed.
     channel_patterns:
       - features: ["action.*"]
@@ -425,6 +427,16 @@ entries:
     aliases: ['action[0:6]', dq_d, target_joint_velocity]
     typical_rate_hz: [20.0, 1000.0]
     plausible_range: [-20, 20]
+    group_hint: indexed
+  action.joint_acceleration_command:
+    label: Joint acceleration command
+    modality: numeric
+    kind: series
+    shape: per_joint
+    unit: rad/s2
+    aliases: []
+    typical_rate_hz: [20.0, 1000.0]
+    plausible_range: [-200, 200]
     group_hint: indexed
   action.joint_torque_command:
     label: Joint torque command

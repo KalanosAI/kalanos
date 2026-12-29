@@ -280,7 +280,7 @@ def test_the_default_dictionary_loads_from_the_wheel(installed_kalanos):
             "-c",
             "from kalanos.assets.dictionary import load_default_dictionary\n"
             "dictionary = load_default_dictionary()\n"
-            "assert len(dictionary.entries) == 204\n"
+            "assert len(dictionary.entries) == 205\n"
             "print('ok')",
         ],
         cwd=installed_kalanos.working_directory,
@@ -502,3 +502,30 @@ def test_a_scaffolded_plugins_own_test_passes_unedited(
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("version", ["lerobot_v2_1_tiny", "lerobot_v3_tiny"])
+def test_a_base_install_grades_a_lerobot_dataset(installed_kalanos, version):
+    """A plain `pip install kalanos` brings no numpy, and LeRobot needs no extra."""
+
+    without_numpy = subprocess.run(
+        [str(installed_kalanos.python), "-c", "import numpy"],
+        cwd=installed_kalanos.working_directory,
+        capture_output=True,
+        text=True,
+    )
+    assert "ModuleNotFoundError" in without_numpy.stderr
+
+    result = subprocess.run(
+        [
+            str(installed_kalanos.console_script),
+            "grade",
+            str(REPO_ROOT / "tests" / "fixtures" / version),
+        ],
+        cwd=installed_kalanos.working_directory,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Ready" in result.stdout

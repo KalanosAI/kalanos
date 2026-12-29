@@ -8,12 +8,21 @@ An episode is timed from its own time dataset when it records one — a 1-D
 Isaac Lab demos often carry. It is read in seconds (its unit inferred from its step
 size), judged regular or not from its own gaps, and not graded as a channel. An
 episode without one falls back to a timebase synthesised from the declared rate,
-whose regular grid does not certify capture timing.
+whose regular grid does not certify capture timing. The declared rate is read from
+the episodes' parent group, else the file root: a numeric attribute such as `fps` or
+`control_freq`, else `env_kwargs.control_freq` inside robomimic's JSON `env_args`
+attribute.
 
 `next_obs` groups are not read: robomimic-style files store there the same
 observations as `obs`, one step later. A dataset whose name repeats within an
 episode, such as `left/joint_pos` and `right/joint_pos`, is named by its path in
 the episode group; a dataset with a unique name keeps its name.
+
+Sibling groups named after a recording's streams (`action`, `state`, `obs`,
+`observation` and their plurals) are never episodes, and neither is a group
+holding only scalars or strings, such as `additional_info/frequency`.
+A group with fewer than two episode candidates and a stream group among its
+children is one recording, read as the whole file.
 """
 
 # ░█░░░▀█▀░█▀▄░█▀▄░█▀█░█▀▄░▀█▀░█▀▀░█▀▀
@@ -21,6 +30,7 @@ the episode group; a dataset with a unique name keeps its name.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import json
 import logging
 import math
 import posixpath
@@ -88,8 +98,8 @@ class _Layout(NamedTuple):
     episodes : list[h5py.Group]
         One group per episode, name-sorted.
     whole_file : bool
-        Whether the file yielded no sibling split and is being read as a
-        single episode, which is read to any depth rather than one level.
+        Whether the file is read as a single recording,
+        which is read to any depth rather than one level.
     """
 
     container: h5py.Group
@@ -113,6 +123,10 @@ _MIN_SIBLING_GROUPS = 2
 
 _RATE_ATTRS = ("fps", "control_freq", "rate_hz", "frequency_hz")
 
+# robomimic keeps its rate in a JSON string attribute, not a numeric one.
+_ENV_ARGS_ATTR = "env_args"
+_ENV_ARGS_RATE_PATH = ("env_kwargs", "control_freq")
+
 # Assumed when no rate is declared, so every stream still gets a timebase.
 # This is the timebase itself, not a fact learned from the file.
 _FALLBACK_RATE_HZ = 1.0
@@ -133,6 +147,12 @@ _TIME_DATASET_NAMES = frozenset({"t", "ts", "time", "times", "timestamp", "times
 # robomimic-style `next_obs` is `obs` shifted one step: reading it would grade every
 # observation twice.
 _SKIPPED_GROUPS = frozenset({"next_obs"})
+
+# Groups that hold one recording's streams, never an episode each.
+# Matched case-insensitively.
+_STREAM_GROUP_NAMES = frozenset(
+    {"action", "actions", "state", "states", "obs", "observation", "observations"}
+)
 
 # Episode-group attributes that hold the instruction the episode was recorded under,
 # tried in order; the first present wins.
@@ -214,14 +234,48 @@ def _deep_datasets(group: h5py.Group) -> list[tuple[str, h5py.Dataset]]:
     return found
 
 
+def _is_stream_group(name: str) -> bool:
+    """Say whether a group's name marks it as one of a recording's streams."""
+
+    return name.lower() in _STREAM_GROUP_NAMES
+
+
+def _is_metadata_dataset(dataset: h5py.Dataset) -> bool:
+    """Say whether a dataset is metadata: no dataspace, rank 0, or strings.
+
+    Reads the dataset's shape and dtype only, never its values,
+    so `describe()` stays a structural read.
+    """
+
+    if dataset.shape is None or dataset.ndim == 0:
+        return True
+    return (
+        dataset.dtype.kind in "SU" or h5py.check_string_dtype(dataset.dtype) is not None
+    )
+
+
+def _is_metadata_only(datasets: list[tuple[str, h5py.Dataset]]) -> bool:
+    """Say whether `datasets` is non-empty and every one of them is metadata."""
+
+    return bool(datasets) and all(
+        _is_metadata_dataset(dataset) for _, dataset in datasets
+    )
+
+
 def _find_episodes(root: h5py.Group) -> _Layout | None:
     """Find where in `root`'s tree the episode boundaries are.
 
-    Breadth-first from `root`: the shallowest group with at least
-    `_MIN_SIBLING_GROUPS` child groups that each hold a dataset directly
-    inside becomes the episode container, and those children are the
-    episodes. When no such split exists anywhere, the file is one episode
-    if it holds a dataset at any depth, and unreadable if it holds none.
+    Breadth-first from `root`. A child group is an episode candidate when it
+    holds a dataset at any depth, those datasets are not all metadata
+    (scalars or strings), and its name is not a stream group's.
+    The shallowest group with at least `_MIN_SIBLING_GROUPS` candidates
+    becomes the episode container, and those candidates are the episodes.
+    Failing that, a group with a dataset-bearing stream group among its
+    children makes the file one recording.
+    The split is checked first, so a group with enough candidates is split
+    even when it also holds a stream group.
+    When neither is found anywhere, the file is one episode if it holds a
+    dataset at any depth, and unreadable if it holds none.
     Groups named in `_SKIPPED_GROUPS` are neither episodes nor searched.
 
     Returns
@@ -235,17 +289,26 @@ def _find_episodes(root: h5py.Group) -> _Layout | None:
     while queue:
         group = queue.popleft()
         children = [
-            item
+            (name, item)
             for name, item in group.items()
             if isinstance(item, h5py.Group) and name not in _SKIPPED_GROUPS
         ]
-        qualifying = sorted(
-            (child for child in children if _direct_datasets(child)),
-            key=lambda candidate: str(candidate.name),
-        )
-        if len(qualifying) >= _MIN_SIBLING_GROUPS:
-            return _Layout(group, qualifying, whole_file=False)
-        for child in children:
+        candidates = []
+        holds_stream_group = False
+        for name, child in children:
+            found = _deep_datasets(child)
+            if not found:
+                continue
+            if _is_stream_group(name):
+                holds_stream_group = True
+            elif not _is_metadata_only(found):
+                candidates.append(child)
+        if len(candidates) >= _MIN_SIBLING_GROUPS:
+            candidates.sort(key=lambda candidate: str(candidate.name))
+            return _Layout(group, candidates, whole_file=False)
+        if holds_stream_group:
+            return _Layout(root, [root], whole_file=True)
+        for _, child in children:
             if child.id not in visited:
                 visited.add(child.id)
                 queue.append(child)
@@ -255,14 +318,74 @@ def _find_episodes(root: h5py.Group) -> _Layout | None:
     return _Layout(root, [root], whole_file=True)
 
 
+def _env_args_rate(group: h5py.Group) -> float | None:
+    """Read the rate robomimic nests in `group`'s JSON `env_args` attribute.
+
+    Parameters
+    ----------
+    group : h5py.Group
+        The group whose attributes are checked.
+
+    Returns
+    -------
+    float | None
+        `env_kwargs.control_freq` from `env_args`,
+        or None when the attribute is missing, isn't JSON, lacks that key,
+        or holds no finite positive number.
+    """
+
+    raw = group.attrs.get(_ENV_ARGS_ATTR)
+    if not isinstance(raw, (str, bytes)):
+        return None
+    try:
+        # Bad UTF-8 raises UnicodeDecodeError, a ValueError.
+        value = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, RecursionError) as exc:
+        logger.debug("%s: unreadable %r, ignoring: %s", group.name, _ENV_ARGS_ATTR, exc)
+        return None
+
+    for key in _ENV_ARGS_RATE_PATH:
+        if not isinstance(value, dict) or key not in value:
+            return None
+        value = value[key]
+    if isinstance(value, bool):
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(rate) or rate <= 0:
+        return None
+    return rate
+
+
 def _declared_rate(container: h5py.Group, root: h5py.Group) -> float | None:
-    """Read the first rate attribute declared on `container`, else on `root`."""
+    """Read the rate declared on `container`, else on `root`.
+
+    On each group, the flat attributes in `_RATE_ATTRS` are tried in order,
+    then robomimic's `env_args` at `env_kwargs.control_freq`.
+
+    Parameters
+    ----------
+    container : h5py.Group
+        The group holding the episodes.
+    root : h5py.Group
+        The file's root group.
+
+    Returns
+    -------
+    float | None
+        The first rate found, or None when neither group declares one.
+    """
 
     for group in (container, root):
         for attr_name in _RATE_ATTRS:
             value = group.attrs.get(attr_name)
             if value is not None:
                 return float(value)
+        rate = _env_args_rate(group)
+        if rate is not None:
+            return rate
     return None
 
 

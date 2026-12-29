@@ -32,6 +32,8 @@ class SkipReason(str, Enum):
     reported once, its contents never walked.
     `SYMLINK_NOT_FILTERED` comes from `discovery` under `--include`/`--exclude`:
     a symlink to a directory, whose files the patterns can't be matched against.
+    `NO_TIME_AXIS` comes from the pipeline: a JSON file with no time axis found,
+    in a run that graded a bag and no JSON file.
     """
 
     # fmt: off
@@ -40,6 +42,7 @@ class SkipReason(str, Enum):
     EMPTY                = "empty"
     HIDDEN               = "hidden"
     SYMLINK_NOT_FILTERED = "symlink_not_filtered"
+    NO_TIME_AXIS         = "no_time_axis"
     # fmt: on
 
 

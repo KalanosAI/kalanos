@@ -51,7 +51,7 @@ metrics:
     higher_is_better: true
     thresholds:
       default:
-        good: 0.74
+        good: 0.73
         bad: 0.55
 
   # Calibrated on pusht, cmu_stretch and aloha_static_towel: good at the worst clean camera stream, bad at the median stream with 40% of its frames clipped.
@@ -254,6 +254,7 @@ metrics:
       action.action_vector: {good: null, bad: null}
       action.joint_position_command: {good: null, bad: null}
       action.joint_velocity_command: {good: null, bad: null}
+      action.joint_acceleration_command: {good: null, bad: null}
       action.joint_torque_command: {good: null, bad: null}
       action.cartesian_pose_command: {good: null, bad: null}
       action.cartesian_twist_command: {good: null, bad: null}
@@ -413,12 +414,12 @@ metrics:
   # No bound decided; docs/METRICS.md marks it to define.
   motion.still_drift: {weight: 1}
 
-  # Candidate (low confidence): deliberate motion lives below ~5 Hz, so a large
-  # share of torque energy above 20 Hz is mechanical. Bounds unconfirmed against
-  # real recordings — validate before treating these as decided.
+  # Report-only: an arm that holds still has no low-frequency motion to divide by,
+  # so its sensor noise reads as vibration. The band is a candidate (low confidence).
   motion.hf_vibration_ratio:
     weight: 2
     core: true
+    report_only: true
     thresholds:
       default:
         good: 0.1
@@ -478,6 +479,10 @@ metrics:
     report_only: true
 
   motion.suspected_empty_grasps:
+    report_only: true
+
+  # Report-only by design: the stages say how far a pick and place got, never how good it is.
+  motion.pick_place_stages:
     report_only: true
 
   # A data file that lacks a declared feature, or stores it as another kind of value,
@@ -604,8 +609,13 @@ gate:
 # unconfirmed: set from lerobot/aloha_static_coffee alone, where it separates the
 # left gripper (dataset mean 0.073) from the right (0.0231). In each channel's
 # native units; above it, the episode goes to review. Never blocks.
+# A gripper above it goes to review only when it does not follow its command:
+# contact or calibration can hold a working gripper off its command. The correlation
+# limit is a candidate too, set between the lowest seen on real grippers above the
+# threshold (0.74, six datasets) and the highest of a simulated frozen one (0.14).
 diagnostic_reviews:
   paired_tracking_max_mean_abs_error: 0.05
+  paired_tracking_min_gripper_correlation: 0.5
 
 # The cutoff for each family's count of low episodes on the dataset score.
 low_episode_score: 70

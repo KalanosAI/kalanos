@@ -7,6 +7,10 @@ including that a robomimic-shaped file reads correctly with no code path of its 
 # ░█░░░░█░░█▀▄░█▀▄░█▀█░█▀▄░░█░░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
+# Built-in
+import hashlib
+import json
+
 # External
 import h5py
 import numpy as np
@@ -21,6 +25,14 @@ from kalanos.testing import check_adapter
 
 # Local
 from helpers import CSV_FIXTURE, HDF5_FIXTURE
+
+
+# ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
+# ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
+# ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
+
+# robomimic Lift's `data.attrs["env_args"]`, trimmed to its top-level keys and the rate.
+_LIFT_ENV_ARGS = {"env_name": "Lift", "type": 1, "env_kwargs": {"control_freq": 20}}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -49,6 +61,25 @@ def _write_demos(
             group.create_dataset(key, data=np.asarray(timestamps, dtype=dtype))
 
 
+def _write_env_args_demos(path, env_args, *, timestamps=None):
+    """Write two 59-step robomimic-shaped demos, with `env_args` on `data` when given.
+
+    A dict is stored as its JSON string; a `str` or `bytes` is stored as-is.
+    """
+
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        if env_args is not None:
+            data.attrs["env_args"] = (
+                json.dumps(env_args) if isinstance(env_args, dict) else env_args
+            )
+        for name in ("demo_0", "demo_1"):
+            group = data.create_group(name)
+            group.create_dataset("actions", data=np.zeros((59, 7), dtype=np.float32))
+            if timestamps is not None:
+                group.create_dataset("timestamps", data=np.asarray(timestamps))
+
+
 def _write_flat_object_demos(path, groups):
     """Write three 20 Hz demos, each group in `groups` holding an all-zero `object`."""
 
@@ -66,6 +97,41 @@ def _write_flat_object_demos(path, groups):
                 sub = group.create_group(name)
                 sub.create_dataset("robot0_joint_pos", data=sines)
                 sub.create_dataset("object", data=np.zeros((100, 10)))
+
+
+def _write_stream_groups(path):
+    """Write one recording whose streams sit in sibling `action` and `state` groups.
+
+    A scalar `additional_info/frequency` sits beside them, as RoboTwin stores it.
+    """
+
+    rows = np.arange(48, dtype=np.float32).reshape(24, 2)
+    with h5py.File(str(path), "w") as store:
+        store["action/joint_position"] = rows
+        store["state/joint_position"] = rows
+        store["additional_info/frequency"] = 10
+
+
+def _write_two_demos(path):
+    """Write a two-demo `data/demo_N` file, each demo holding `actions`."""
+
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        for name in ("demo_0", "demo_1"):
+            data.create_dataset(
+                f"{name}/actions", data=np.zeros((5, 2), dtype=np.float32)
+            )
+
+
+def _add_metadata_group(path, name):
+    """Add a group `name` holding only a string array and a rank-0 integer."""
+
+    with h5py.File(str(path), "a") as store:
+        group = store.require_group(name)
+        group.create_dataset(
+            "labels", data=["pick", "place"], dtype=h5py.string_dtype("utf-8")
+        )
+        group.create_dataset("seed", data=7)
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -243,6 +309,109 @@ def test_an_undeclared_rate_falls_back_to_a_synthesised_timebase(tmp_path):
     assert first_timestamps.to_list() == [0.0, 1.0, 2.0]
 
 
+def test_robomimic_env_args_control_freq_times_untimed_demos(tmp_path):
+    """Verify untimed demos get a 20 Hz generated timebase from env_args."""
+
+    path = tmp_path / "lift.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    adapter = Hdf5Adapter()
+    info = adapter.describe(UPath(path))
+    [first, _] = list(adapter.episodes(UPath(path)))
+
+    assert info.nominal_rate_hz == pytest.approx(20.0)
+    stream = first.streams[0]
+    assert stream.timestamps.to_list()[-1] == pytest.approx(2.9)
+    assert stream.clock is Clock.RECONSTRUCTED
+    assert not stream.clock_info.certifies_acquisition
+    assert stream.clock_info.transforms == ["sample_index / 20.0 -> s"]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_recorded_timestamps_win_over_env_args(tmp_path):
+    """Verify a demo's own time dataset times it, whatever env_args declares."""
+
+    path = tmp_path / "timed.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS, timestamps=np.arange(59) * 0.1)
+
+    [first, _] = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert first.streams[0].timestamps.to_list()[-1] == pytest.approx(5.8)
+    assert first.streams[0].clock is Clock.UNKNOWN
+    assert all(s.source_field != "timestamps" for s in first.streams)
+
+
+def test_a_flat_rate_attribute_wins_over_env_args(tmp_path):
+    """Verify a flat rate attribute on the same group outranks env_args."""
+
+    path = tmp_path / "both.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    with h5py.File(str(path), "r+") as store:
+        store["data"].attrs["fps"] = 50.0
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(50.0)
+
+
+def test_env_args_on_the_container_wins_over_a_root_rate(tmp_path):
+    """Verify the episodes' parent group is searched in full before the file root."""
+
+    path = tmp_path / "root_fps.hdf5"
+    _write_env_args_demos(path, _LIFT_ENV_ARGS)
+    with h5py.File(str(path), "r+") as store:
+        store.attrs["fps"] = 50.0
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    "env_args",
+    [
+        "not json",
+        json.dumps({"env_kwargs": {}}),
+        json.dumps({"env_kwargs": {"control_freq": 0}}),
+        json.dumps({"env_kwargs": {"control_freq": -20}}),
+        json.dumps({"env_kwargs": {"control_freq": True}}),
+        json.dumps({"env_kwargs": {"control_freq": "fast"}}),
+        json.dumps({"env_kwargs": {"control_freq": 10**400}}),
+        json.dumps([1, 2]),
+        np.bytes_(b"\xff"),
+        "[" * 10_000 + "]" * 10_000,
+    ],
+    ids=[
+        "not-json",
+        "no-key",
+        "zero",
+        "negative",
+        "bool",
+        "string",
+        "overflow",
+        "list",
+        "bad-utf8",
+        "deep",
+    ],
+)
+def test_unusable_env_args_falls_back(tmp_path, env_args):
+    """Verify an env_args without a usable rate leaves the 1 Hz fallback in place."""
+
+    path = tmp_path / "bad.hdf5"
+    _write_env_args_demos(path, env_args)
+
+    adapter = Hdf5Adapter()
+    assert adapter.describe(UPath(path)).nominal_rate_hz is None
+    [first, _] = list(adapter.episodes(UPath(path)))
+    assert first.streams[0].timestamps.to_list() == [float(i) for i in range(59)]
+
+
+def test_env_args_stored_as_bytes_is_read(tmp_path):
+    """Verify an env_args stored as a fixed-length byte string is read."""
+
+    path = tmp_path / "bytes.hdf5"
+    _write_env_args_demos(path, np.bytes_(json.dumps(_LIFT_ENV_ARGS)))
+
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == pytest.approx(20.0)
+
+
 def test_dataset_keys_resolve_through_the_dictionary():
     """Verify each fixture dataset key resolves to its expected taxonomy type."""
 
@@ -305,6 +474,184 @@ def test_describe_does_not_read_dataset_values(monkeypatch):
 
     info = Hdf5Adapter().describe(HDF5_FIXTURE)
     assert info.episode_count == 2
+
+
+def test_stream_groups_of_one_recording_are_one_episode(tmp_path):
+    """Verify sibling `action` and `state` groups read as the streams of one episode."""
+
+    path = tmp_path / "one-episode.hdf5"
+    _write_stream_groups(path)
+    adapter = Hdf5Adapter()
+    upath = UPath(path)
+
+    assert adapter.describe(upath).episode_count == 1
+    [episode] = list(adapter.episodes(upath))
+    assert episode.id == "root"
+    assert {s.source_field for s in episode.streams} == {
+        "action/joint_position",
+        "state/joint_position",
+    }
+
+
+def test_the_repro_grades_one_complete_episode(tmp_path):
+    """Verify a metadata group adds no episode and leaves the inventory complete."""
+
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "one-episode.hdf5"
+    _write_stream_groups(path)
+
+    report = grade(path)
+
+    assert report.inventory is not None
+    assert report.inventory.expected == 1
+    assert report.inventory.loaded == 1
+    assert report.inventory.unresolved == 0
+    assert report.inventory.complete is True
+
+
+@pytest.mark.parametrize(
+    ("write", "metadata_group", "count"),
+    [
+        (_write_stream_groups, "info", 1),
+        (_write_two_demos, "data/meta", 2),
+    ],
+    ids=["stream-groups", "demos"],
+)
+def test_metadata_groups_leave_the_episode_count_unchanged(
+    tmp_path, write, metadata_group, count
+):
+    """Verify a group of only strings and scalars leaves the episode count unchanged."""
+
+    path = tmp_path / "recording.hdf5"
+    write(path)
+    without = Hdf5Adapter().describe(UPath(path)).episode_count
+    _add_metadata_group(path, metadata_group)
+    with_metadata = Hdf5Adapter().describe(UPath(path)).episode_count
+
+    assert without == with_metadata == count
+
+
+def test_a_robomimic_layout_counts_one_episode_per_demo(tmp_path):
+    """Verify robomimic's demos are the episodes, and its `mask` splits are not."""
+
+    path = tmp_path / "lift_ph_low_dim.hdf5"
+    names = [f"demo_{index}" for index in range(3)]
+    with h5py.File(str(path), "w") as store:
+        data = store.create_group("data")
+        data.attrs["total"] = 3 * 10
+        for name in names:
+            demo = data.create_group(name)
+            demo.create_dataset("actions", data=np.zeros((10, 7), dtype=np.float32))
+            demo.create_dataset("rewards", data=np.zeros((10,), dtype=np.float32))
+            demo.create_dataset("dones", data=np.zeros((10,), dtype=np.int64))
+            demo.create_dataset("states", data=np.zeros((10, 32), dtype=np.float64))
+            for group in ("obs", "next_obs"):
+                sub = demo.create_group(group)
+                sub.create_dataset("robot0_eef_pos", data=np.zeros((10, 3)))
+                sub.create_dataset("object", data=np.zeros((10, 10)))
+        mask = store.create_group("mask")
+        mask.create_dataset("train", data=np.array(names[:2], dtype="S8"))
+        mask.create_dataset("valid", data=np.array(names[2:], dtype="S8"))
+
+    adapter = Hdf5Adapter()
+    upath = UPath(path)
+
+    assert adapter.describe(upath).episode_count == 3
+    assert [e.id for e in adapter.episodes(upath)] == [
+        "data_demo_0",
+        "data_demo_1",
+        "data_demo_2",
+    ]
+
+
+def test_an_act_layout_is_one_episode(tmp_path):
+    """Verify an ACT episode file is one episode, its observations streams of it."""
+
+    path = tmp_path / "episode_0.hdf5"
+    length = 8
+    with h5py.File(str(path), "w") as store:
+        store.attrs["sim"] = True
+        store.create_dataset("action", data=np.zeros((length, 14)))
+        observations = store.create_group("observations")
+        for name in ("qpos", "qvel", "effort"):
+            observations.create_dataset(name, data=np.zeros((length, 14)))
+        images = observations.create_group("images")
+        for name in ("cam_high", "cam_low"):
+            images.create_dataset(
+                name, data=np.zeros((length, 4, 4, 3), dtype=np.uint8)
+            )
+
+    adapter = Hdf5Adapter()
+    upath = UPath(path)
+
+    assert adapter.describe(upath).episode_count == 1
+    [episode] = list(adapter.episodes(upath))
+    assert episode.id == "root"
+    fields = {s.source_field for s in episode.streams}
+    assert fields == {"action", "qpos", "qvel", "effort"}
+
+
+def test_nested_stream_groups_are_read_per_episode_group(tmp_path):
+    """Verify episode groups holding only stream subgroups are one episode each."""
+
+    path = tmp_path / "nested.hdf5"
+    rows = np.zeros((6, 2), dtype=np.float32)
+    with h5py.File(str(path), "w") as store:
+        for name in ("ep0", "ep1"):
+            store[f"data/{name}/action/joint_position"] = rows
+            store[f"data/{name}/state/joint_position"] = rows
+
+    episodes = list(Hdf5Adapter().episodes(UPath(path)))
+
+    assert [e.id for e in episodes] == ["data_ep0", "data_ep1"]
+    for episode in episodes:
+        assert {s.source_field for s in episode.streams} == {
+            "action/joint_position",
+            "state/joint_position",
+        }
+
+
+def test_a_file_holding_only_metadata_is_refused(tmp_path):
+    """Verify a file of only scalars and strings is still refused when read."""
+
+    path = tmp_path / "metadata.hdf5"
+    with h5py.File(str(path), "w") as store:
+        store["additional_info/frequency"] = 10
+        store.create_dataset(
+            "additional_info/robot", data="aloha", dtype=h5py.string_dtype("utf-8")
+        )
+
+    adapter = Hdf5Adapter()
+    upath = UPath(path)
+
+    assert adapter.describe(upath).episode_count == 1
+    with pytest.raises(AdapterRefusal):
+        list(adapter.episodes(upath))
+
+
+def test_stream_groups_inside_demos_do_not_merge_them(tmp_path):
+    """Verify stream groups inside or beside the demos leave them separate episodes.
+
+    `data/obs` sits beside the demos, so `data` has both enough candidates
+    and a stream group: the split must win.
+    """
+
+    path = tmp_path / "demos.hdf5"
+    with h5py.File(str(path), "w") as store:
+        store.create_dataset("data/obs/x", data=np.zeros((5, 1), dtype=np.float32))
+        for name in ("demo_0", "demo_1"):
+            demo = store.create_group(f"data/{name}")
+            demo.create_dataset("actions", data=np.zeros((5, 2), dtype=np.float32))
+            demo.create_dataset(
+                "obs/robot0_joint_pos", data=np.zeros((5, 7), dtype=np.float32)
+            )
+
+    adapter = Hdf5Adapter()
+    upath = UPath(path)
+
+    assert adapter.describe(upath).episode_count == 2
+    assert [e.id for e in adapter.episodes(upath)] == ["data_demo_0", "data_demo_1"]
 
 
 def test_an_episodes_own_timestamps_become_its_timebase(tmp_path):

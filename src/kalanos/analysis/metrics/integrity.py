@@ -24,7 +24,7 @@ from kalanos.analysis.localization import finite, source_values, support_for
 
 # Internal
 from kalanos.analysis.metrics.registry import metric
-from kalanos.analysis.metrics.results import not_applicable
+from kalanos.analysis.metrics.results import STATIC_REASON, not_applicable
 from kalanos.analysis.models.binding import Representation
 from kalanos.analysis.models.domain import FramePayload, Stream
 from kalanos.analysis.models.metrics import (
@@ -176,6 +176,7 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
     MetricResult
         `not_applicable` when:
         - the dtype is not numeric
+        - the stream is static, so each value holds until it is replaced
         - the channel takes exactly two values (a switch or flag)
         - an `angle` channel's unit has no known wrap period
         - no adjacent finite pair survives
@@ -185,6 +186,8 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
 
     if not ctx.values.dtype.is_numeric():
         return not_applicable("channel is not numeric; there is nothing to flatline")
+    if ctx.stream.stream.is_static:
+        return not_applicable(STATIC_REASON, inapplicable=True)
     if _is_switch(ctx.values):
         return not_applicable(_SWITCH_REASON.format(what="flatline"), inapplicable=True)
     period = angle_period(ctx.channel.binding)
@@ -256,6 +259,27 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
     )
 
 
+def _quantisation_step(values: pl.Series) -> float:
+    """Smallest nonzero change between consecutive finite values of a channel.
+
+    Parameters
+    ----------
+    values : pl.Series
+        A Float64 series in source order; nulls and non-finite values are skipped.
+
+    Returns
+    -------
+    float
+        The smallest positive absolute difference,
+        or `0.0` when the finite values never change.
+    """
+
+    present = values.drop_nulls()
+    steps = present.filter(present.is_finite()).diff().abs()
+    step = steps.filter(steps > 0).min()
+    return float(step) if isinstance(step, float) else 0.0
+
+
 @metric(
     level=Level.CHANNEL,
     family=Family.INTEGRITY,
@@ -264,6 +288,9 @@ def flatline_pct(ctx: ChannelContext) -> MetricResult:
 )
 def spike_pct(ctx: ChannelContext) -> MetricResult:
     """Share of samples more than 6 standard deviations from a centred local window.
+
+    The window's standard deviation is floored at the channel's quantisation step,
+    the smallest nonzero change between consecutive samples in the episode.
 
     Parameters
     ----------
@@ -309,8 +336,14 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
     # negative just before the square root.
     other_variance = (other_mean_sq - other_mean**2).clip(lower_bound=0.0)
     other_std = other_variance.sqrt()
+    # A held quantised channel has a window spread near zero,
+    # so a one-count change would read as more than 6σ.
+    # The step also absorbs the round-off spread the running sums leave
+    # on an all-equal window.
+    step_floor = _quantisation_step(values)
+    spread = other_std.clip(lower_bound=step_floor)
 
-    scored = other_std.is_not_null() & (other_std > 0)
+    scored = spread.is_not_null() & (spread > 0)
     n_scored = int(scored.sum())
     if n_scored == 0:
         return not_applicable(
@@ -318,7 +351,7 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
         )
 
     deviation = (values - other_mean).abs()
-    is_spike = scored & (deviation > 6 * other_std)
+    is_spike = scored & (deviation > 6 * spread)
     positions = [i for i, flag in enumerate(is_spike.to_list()) if flag]
 
     return MetricResult(
@@ -333,6 +366,7 @@ def spike_pct(ctx: ChannelContext) -> MetricResult:
             "sample_indices": [indices[i] for i in positions],
             "window_samples": _SPIKE_WINDOW,
             "window_is_undecided": True,
+            "spread_floor": step_floor,
             **angle_evidence(period, n_unwrapped),
         },
     )
@@ -530,6 +564,10 @@ def snr_db(ctx: ChannelContext) -> MetricResult:
     noise_variance = float(raw_noise_variance)
     if not all(math.isfinite(v) and v >= 0 for v in (signal_variance, noise_variance)):
         return not_applicable("component variance is not finite")
+    # The rolling mean of a constant can differ from it by a rounding error,
+    # which would leave two tiny variances whose ratio reads as heavy noise.
+    if values.drop_nulls().n_unique() == 1:
+        signal_variance = noise_variance = 0.0
     signal_std, residual_std = math.sqrt(signal_variance), math.sqrt(noise_variance)
     assessment = noise_assessment(ctx, rate_hz, residual_std, signal_std)
     evidence = {

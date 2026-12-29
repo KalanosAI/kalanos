@@ -42,7 +42,9 @@ def analysis_digest() -> str:
         "pydantic",
         "h5py",
         "mcap",
+        "mcap-protobuf-support",
         "mcap-ros2-support",
+        "protobuf",
         "av",
     ):
         try:

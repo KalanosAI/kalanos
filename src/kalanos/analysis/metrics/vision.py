@@ -19,7 +19,8 @@ Seventeen metrics measure camera footage:
 - camera_sync_skew_ms compares the cameras of one episode through the same probe;
 - camera_stream_present, video_format_consistency and delivery_spec_met share
   one read of the container header, and presence also takes the segment's first frame;
-  frames_readable judges the segment's packet probe and the shared decode.
+  frames_readable judges the segment's packet probe and the shared decode,
+  and, for a bag image topic, the shared decode alone.
 
 Blur and exposure each judge one episode by itself,
 and `kalanos.analysis.scoring.cameras` compares one camera across episodes.
@@ -71,7 +72,7 @@ from kalanos.analysis.adapters.video import (
     DecodeFailed,
     DecodeLimitReached,
     DecoderUnavailable,
-    PixelLimitReached,
+    FrameDecodeFailed,
     ReadInterrupted,
     SampledFrames,
     SegmentPackets,
@@ -119,7 +120,6 @@ if TYPE_CHECKING:
         int,  # VisionSpec.dark_level
         int,  # VisionSpec.bright_level
         int | None,  # the max_decode_frames cap, None under a full scan
-        int,  # VisionSpec.max_pixels
         tuple[tuple[int, int], ...],  # cut_count's [start, end) windows
         bool,  # whether the first frame is read in a window of its own
         tuple[int, int] | None,  # the (grid step, lag) stillness is read at
@@ -144,11 +144,21 @@ logger = logging.getLogger(__name__)
 # Small enough to convert cheaply, large enough for exposure and freeze thumbnails
 # (rda's size).
 _SAMPLE_SIZE = 128
-# Blur is the share of edge energy a further 3x3 box blur removes:
+# Blur is the share of Laplacian variance a further 3x3 box blur removes:
 # a sharp frame loses most of it, an already soft one little, whatever its content.
 _REBLUR = 3
+# Below this native Laplacian variance a frame has too little detail to measure,
+# and the re-blur loss reads its pixel noise as sharp, so it scores 0.
+# Candidate: real out-of-focus footage reads 1.9-2.5,
+# and textureless close-ups in focus read 4.9 and up.
+_MIN_LAPLACIAN_VAR = 3.0
 # The 5-point Laplacian; `_laplacian_var` builds it as a float32 kernel.
 _LAPLACIAN_KERNEL = ((0, 1, 0), (1, -4, 1), (0, 1, 0))
+# One histogram bin per gray level of a uint8 frame.
+_GRAY_LEVELS = 256
+# calcHist returns float32 counts, which hold every integer only up to 2 ** 24,
+# so a frame is counted in blocks of at most this many pixels.
+_CALCHIST_EXACT_COUNT = 2**24
 
 # Exposure is judged against the camera's own typical frame, not fixed gray levels:
 # a simulator's white background reads exactly like a camera blown out 4x.
@@ -402,6 +412,9 @@ class _Read:
         `None` when presence must read the first frame alone.
     first_failure : DecodeFailed or DecodeLimitReached or None
         What stopped the read before the first frame, when `first` is `False`.
+    pass_failure : DecodeFailed or None
+        The decode failure that ended the shared pass, whichever consumer it stopped,
+        kept even when no frame decoded.
     """
 
     frames: "_Frames | MetricResult"
@@ -409,6 +422,7 @@ class _Read:
     cut_failure: DecodeFailed | DecodeLimitReached | None
     first: bool | None
     first_failure: DecodeFailed | DecodeLimitReached | None
+    pass_failure: DecodeFailed | None
 
 
 @dataclass(frozen=True)
@@ -721,28 +735,29 @@ class _VisionAccumulator:
 
 
 @functools.cache
-def _depth_types() -> frozenset[str]:
-    """The taxonomy types the packaged dictionary marks as depth."""
+def _not_footage() -> dict[str, str]:
+    """Map each taxonomy type stored as images but not camera footage to what it is."""
 
     # Metrics are not handed the deployment's own dictionary,
     # so only the packaged one is read.
     dictionary = load_dictionary(None)
-    return frozenset(
-        taxonomy_type
+    named = {Modality.DEPTH: "a depth map", Modality.RADAR: "a radar image"}
+    return {
+        taxonomy_type: named[entry.modality]
         for taxonomy_type, entry in dictionary.entries.items()
-        if entry.modality == Modality.DEPTH
-    )
+        if entry.modality in named
+    }
 
 
 def is_camera_footage(kind: str, taxonomy_type: str) -> bool:
     """Whether a stream of this `Kind` value and taxonomy type is camera footage.
 
-    Depth maps are not.
+    Depth maps and radar images are not.
     """
 
     return (
         kind in (Kind.IMAGE.value, Kind.VIDEO.value)
-        and taxonomy_type not in _depth_types()
+        and taxonomy_type not in _not_footage()
     )
 
 
@@ -755,8 +770,8 @@ def _camera_payload(ctx: StreamContext) -> Payload | MetricResult:
         return not_applicable("metadata tier does not read frames")
     if ctx.payload is None:
         return not_applicable("the stream carries no frames")
-    if ctx.taxonomy_type in _depth_types():
-        return not_applicable("the stream is a depth map, not camera footage")
+    if (what := _not_footage().get(ctx.taxonomy_type)) is not None:
+        return not_applicable(f"the stream is {what}, not camera footage")
     # Frame positions are read as source rows, which a reordered stream breaks.
     if (
         not ctx.stream.source_order.preserved
@@ -1119,7 +1134,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         spec.dark_level,
         spec.bright_level,
         max_decode_frames,
-        spec.max_pixels,
         tuple(cut_windows),
         bool(first),
         still,
@@ -1139,7 +1153,6 @@ def _shared_read(ctx: StreamContext) -> "_Read | MetricResult":
         dark_level=spec.dark_level,
         bright_level=spec.bright_level,
         max_decode_frames=max_decode_frames,
-        max_pixels=spec.max_pixels,
         still=still,
     )
     _CACHE[key] = (payload, result)
@@ -1263,7 +1276,6 @@ def _pass(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> _Read:
     """Decode `ranges` of `payload` once, handing each frame to the consumers it serves.
@@ -1273,8 +1285,7 @@ def _pass(
 
     - the decode cap counts every frame of the pass,
       so it stops every consumer with frames left to read;
-    - a decode failure, or a frame over `max_pixels`,
-      stops the consumers whose own read would have met it,
+    - a decode failure stops the consumers whose own read would have met it,
       and a consumer whose frames the pass did not reach reads them alone.
 
     `_charge` places each stop.
@@ -1299,8 +1310,6 @@ def _pass(
         `VisionSpec.dark_level` and `VisionSpec.bright_level`.
     max_decode_frames : int or None
         The most frames the whole pass may decode.
-    max_pixels : int
-        The most pixels a summary frame may hold.
     still : tuple of (int, int) or None
         `(grid_step, lag)` in frames to read stillness at, `None` to skip it.
 
@@ -1343,7 +1352,6 @@ def _pass(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -1392,12 +1400,9 @@ def _pass(
                 dark_level=dark_level,
                 bright_level=bright_level,
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
                 still=still,
             )
-        # cut_count's own read takes no frame at native resolution,
-        # so it never meets a frame over max_pixels.
-        if cut_stop == "hit" and not isinstance(stop, PixelLimitReached):
+        if cut_stop == "hit":
             cut_failure = stop
         elif cut_stop is not None:
             cut, cut_failure = _window_thumbnails(payload, cut_windows)
@@ -1417,7 +1422,6 @@ def _pass(
             dark_level=dark_level,
             bright_level=bright_level,
             max_decode_frames=max_decode_frames,
-            max_pixels=max_pixels,
             still=still,
         )
     if cut_numbering.irregular:
@@ -1432,15 +1436,15 @@ def _pass(
         cut_failure=cut_failure,
         first=first,
         first_failure=first_failure,
+        # A decode cap says nothing about the frames, so only a decode failure is kept.
+        pass_failure=stop if isinstance(stop, DecodeFailed) else None,
     )
 
 
 def _is_cap(stop: DecodeFailed | DecodeLimitReached) -> bool:
     """Whether `stop` came from `max_decode_frames`."""
 
-    return isinstance(stop, DecodeLimitReached) and not isinstance(
-        stop, PixelLimitReached
-    )
+    return isinstance(stop, DecodeLimitReached)
 
 
 def _charge(
@@ -1457,7 +1461,7 @@ def _charge(
     the read decodes past that range to find its end, or in the seek to the next range.
 
     - The decode cap stops every consumer with frames left to read.
-    - A decode failure or a frame over `max_pixels` inside a range hits the consumers
+    - A decode failure inside a range hits the consumers
       whose windows hold that frame or end on it,
       since their own read would have decoded it too;
       a consumer with frames only after it reads alone.
@@ -1517,7 +1521,6 @@ def _read(
     dark_level: int,
     bright_level: int,
     max_decode_frames: int | None,
-    max_pixels: int,
     still: tuple[int, int] | None = None,
 ) -> "_Frames | MetricResult":
     """Decode `windows` of `payload` for the vision metrics alone.
@@ -1551,7 +1554,6 @@ def _read(
                 _SAMPLE_SIZE,
                 native=frozenset(sampled),
                 max_decode_frames=max_decode_frames,
-                max_pixels=max_pixels,
             )
         ) as frames:
             for position, frame, full, frame_pts in frames:
@@ -1778,11 +1780,26 @@ def _noise_score(
     """
 
     numpy = load_numpy()
-    assert numpy is not None
+    cv2 = load_cv2()
+    assert numpy is not None and cv2 is not None
 
-    cumulative = numpy.cumsum(numpy.bincount(full.ravel(), minlength=256))
+    # calcHist reads the uint8 frame as is; bincount copies it at 8 bytes a pixel.
+    rows = max(1, _CALCHIST_EXACT_COUNT // full.shape[1])
+    counts = numpy.zeros(_GRAY_LEVELS, numpy.int64)
+    for start in range(0, full.shape[0], rows):
+        block = full[start : start + rows]
+        # The range's upper bound is exclusive, so 256 keeps level 255.
+        hist = cv2.calcHist([block], [0], None, [_GRAY_LEVELS], [0, _GRAY_LEVELS])
+        counts += hist.ravel().astype(numpy.int64)
+    cumulative = numpy.cumsum(counts)
     spread = _percentile(cumulative, 95) - _percentile(cumulative, 5)
-    variance = float(full.var())
+    # Variance as E[x²] - E[x]² from the histogram, with no float64 copy of the frame.
+    levels = numpy.arange(_GRAY_LEVELS, dtype=numpy.int64)
+    n = int(counts.sum())
+    total = int((counts * levels).sum())
+    squares = int((counts * levels * levels).sum())
+    # Python integers, since n * squares passes int64's range on a bright 8K frame.
+    variance = (n * squares - total * total) / (n * n)
     if variance == 0:
         return math.nan, spread
     if laplacian is None:
@@ -1814,9 +1831,9 @@ def _laplacian_var(frame: "np.ndarray") -> float:
     cv2 = load_cv2()
     assert numpy is not None and cv2 is not None
 
-    image = frame if frame.dtype == numpy.float32 else frame.astype(numpy.float32)
     kernel = numpy.array(_LAPLACIAN_KERNEL, numpy.float32)
-    laplacian = cv2.filter2D(image, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+    # Output depth CV_32F lets filter2D read a uint8 frame without a float32 copy.
+    laplacian = cv2.filter2D(frame, cv2.CV_32F, kernel, borderType=cv2.BORDER_REPLICATE)
     _, deviation = cv2.meanStdDev(laplacian[1:-1, 1:-1])
     return float(deviation[0, 0]) ** 2
 
@@ -1917,11 +1934,14 @@ def _exposure(frames: _Frames) -> _Exposure:
 
 @metric(level=Level.STREAM, family=Family.VISION, label="low sharpness")
 def sharpness_score(ctx: StreamContext) -> MetricResult:
-    """Median share of the summary frames' edge energy a 3x3 box re-blur removes.
+    """Median share of the summary frames' Laplacian variance a 3x3 box re-blur removes.
 
     Higher is sharper. The summary frames are the sampled frames,
     or under a full scan `VisionSpec.summary_ratio` of the stream's frames
     plus the sampled read's.
+    Frames `dark_frame_pct` or `blank_frame_pct` would count are left out,
+    since those metrics already report them, unless every summary frame is one.
+    A frame whose native Laplacian variance is under `_MIN_LAPLACIAN_VAR` scores 0.
 
     Parameters
     ----------
@@ -1944,18 +1964,35 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     numpy = load_numpy()
     assert numpy is not None
 
-    losses = frames.loss
-    worst = min(range(len(losses)), key=losses.__getitem__)
+    # The blank and dark rules `blank_frame_pct` and `dark_frame_pct` apply.
+    kept = [
+        j
+        for j, k in enumerate(frames.summary_slots)
+        if frames.p95[k] - frames.p5[k] >= _BLANK_SPREAD
+        and frames.dark_share[k] < _EXPOSED_SHARE
+        and frames.p95[k] > _DIM_P95
+    ]
+    # A stream of only dark or blank frames is still scored,
+    # so the camera keeps counting as checked for video coverage.
+    if not kept:
+        kept = list(range(len(frames.summary)))
+    scores = [
+        0.0 if frames.laplacian[j] < _MIN_LAPLACIAN_VAR else frames.loss[j]
+        for j in kept
+    ]
+
+    worst = min(range(len(scores)), key=scores.__getitem__)
     return MetricResult(
-        value=float(numpy.median(losses)),
+        value=float(numpy.median(scores)),
         unit="fraction",
         status=MetricStatus.REPORT_ONLY,
         evidence={
-            "n_sampled": len(losses),
+            "n_sampled": len(frames.loss),
+            "n_skipped": len(frames.loss) - len(scores),
             "n_frames": len(ctx.timestamps),
             "laplacian_var": float(numpy.median(frames.laplacian)),
-            "min_loss": float(losses[worst]),
-            "worst_index": int(frames.summary[worst]),
+            "min_loss": float(scores[worst]),
+            "worst_index": int(frames.summary[kept[worst]]),
         },
     )
 
@@ -2862,7 +2899,6 @@ def _first_frame(
                 [(0, payload.frame_count)],
                 _SAMPLE_SIZE,
                 max_decode_frames=ctx.vision.max_decode_frames,
-                max_pixels=ctx.vision.max_pixels,
             )
         ) as frames:
             return next(frames, None) is not None, None
@@ -2883,6 +2919,9 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
     A failure outside the file, such as on the network, is `unavailable`.
     The sampled read finds only failures in the frames it reads,
     and the full tier reads every frame.
+    A stream whose frames come from somewhere other than a video file,
+    such as a bag image topic, is judged only on the frames its reads reached,
+    and only a frame in an encoding the payload decodes counts as a defect.
 
     Parameters
     ----------
@@ -2895,10 +2934,13 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
         `report_only` with 1.0 when every frame the segment's reads asked for
         demuxed and decoded, and 0.0 when the file failed in the segment,
         for the policy to regrade;
-        `not_applicable` when the stream is not backed by a video file
-        or no frame of it decoded.
+        `not_applicable` when the stream is not camera footage,
+        or, for a video file, when no frame of it decoded.
     """
 
+    # Frames outside a video file have no container to open or packets to probe.
+    if not isinstance(ctx.payload, VideoPayload):
+        return _frames_readable_without_file(ctx)
     payload = _video_file(ctx)
     if isinstance(payload, MetricResult):
         return payload
@@ -2958,6 +3000,67 @@ def frames_readable(ctx: StreamContext) -> MetricResult:
             "camera": ctx.stream.source_field,
             "path": str(payload.path),
             "stage": stage,
+            "reason": str(defect) if defect is not None else None,
+        },
+    )
+
+
+def _frames_readable_without_file(ctx: StreamContext) -> MetricResult:
+    """Judge `frames_readable` for frames that do not come from a video file.
+
+    With no container to open or probe, only the shared decode can find a defect,
+    and only a `FrameDecodeFailed` is one:
+    a frame in an encoding the payload decodes that fails to decode,
+    the first frame included.
+    An encoding the payload cannot decode, or a source that cannot be read,
+    says nothing about the frames.
+
+    Parameters
+    ----------
+    ctx : StreamContext
+        The camera stream to check, with a payload other than a `VideoPayload`.
+
+    Returns
+    -------
+    MetricResult
+        `report_only` with 0.0 when a frame the reads reached failed to decode,
+        and 1.0 when every one of them decoded;
+        `not_applicable` or `unavailable` when the frames could not be judged.
+    """
+
+    try:
+        read = _shared_read(ctx)
+    except DecoderUnavailable as exc:
+        return not_applicable(str(exc))
+    if isinstance(read, MetricResult):
+        return read
+
+    frames_failure = read.frames.failure if isinstance(read.frames, _Frames) else None
+    # `finish` drops the failure when no frame decoded,
+    # so a corrupt frame 0 survives only in pass_failure.
+    failures = [
+        failure
+        for failure in (read.pass_failure, frames_failure, read.cut_failure)
+        if isinstance(failure, DecodeFailed)
+    ]
+    defect = next((f for f in failures if isinstance(f, FrameDecodeFailed)), None)
+    if defect is None:
+        if isinstance(read.frames, MetricResult):
+            return read.frames
+        if read.frames.stopped is not None:
+            return _stopped_result(read.frames.stopped)
+        # A read that broke outside the vision windows left some frames unjudged.
+        if failures:
+            return _stopped_result((Availability.UNAVAILABLE, str(failures[0])))
+
+    return MetricResult(
+        value=0.0 if defect is not None else 1.0,
+        unit="flag",
+        status=MetricStatus.REPORT_ONLY,
+        evidence={
+            "camera": ctx.stream.source_field,
+            "path": str(ctx.stream.source_path),
+            "stage": "decode" if defect is not None else None,
             "reason": str(defect) if defect is not None else None,
         },
     )
@@ -3282,6 +3385,8 @@ def frozen_frame_pct(ctx: StreamContext) -> MetricResult:
         `report_only` in percent, with each counted run as a support interval,
         or `not_applicable` when the stream cannot be sampled,
         has no action stream beside it, or holds too few frames to show a freeze.
+        The evidence lists each counted run's time range in seconds as `runs_s`,
+        from its first repeated frame to its last.
     """
 
     # Step 1: the camera, and the actions that tell a freeze from an idle robot.
@@ -3352,6 +3457,13 @@ def frozen_frame_pct(ctx: StreamContext) -> MetricResult:
         "n_idle_runs": idle,
         "longest_run_s": float(longest / fps),
         "first_run_index": counted[0][0] if counted else None,
+        "runs_s": [
+            [
+                round(float(timestamps[index]), 3),
+                round(float(timestamps[min(index + run - 1, n - 1)]), 3),
+            ]
+            for index, run in counted
+        ],
         "eps": float(eps),
         "n_blank_pairs": n_blank,
     }

@@ -37,6 +37,7 @@ A Stream carries:
 | `clock` | capture, receive, log, reconstructed, or unknown |
 | `timestamp_dtype` | the float format the timestamps were stored in at the source: float16, float32 or float64 |
 | `is_regular` | whether the sampling behind this stream classified as regular |
+| `is_static` | whether each value holds until a later one replaces it, as a static transform does |
 
 Timestamps are eager because every timing metric needs them and they are cheap. Payloads are lazy because decoding a camera stream is not, and most of a grade can be computed without doing it.
 
@@ -186,7 +187,7 @@ Two files, split between facts and policy.
 
 | File | Answers | Changes |
 |---|---|---|
-| `dictionary.yaml` | *What is this signal?* Taxonomy types, aliases (and, for an entry that opts in, `namespace_aliases` that match an enclosing dotted segment, and `channel_patterns`: feature-scoped globs over channel names, used for a feature no alias typed and replaced by any feature mapping), unit, expected shape, plausible range. | Rarely. Ships in the wheel. Required. |
+| `dictionary.yaml` | *What is this signal?* Taxonomy types, aliases (and, for an entry that opts in, `namespace_aliases` that match an enclosing dotted segment, `excluded_parents` that keep one alias from claiming a name under a given segment, and `channel_patterns`: feature-scoped globs over channel names, used for a feature no alias typed and replaced by any feature mapping), unit, expected shape, plausible range. | Rarely. Ships in the wheel. Required. |
 | `policy.yaml` | *How do I grade this deployment?* Thresholds, weights, severities, declared limits. | Per deployment. A default ships; users override it. |
 
 `dictionary.yaml` also files each key family under its reference-taxonomy category, and puts each category in one group: sensor, command, derived, outcome or context. An entry takes its category from its key's family, and a dictionary with a family missing from that table fails to load.
