@@ -738,6 +738,33 @@ def needs_attention(report: Report, ctx: CardContext) -> list[Text]:
     return lines
 
 
+def _first_range(evidence: dict[str, object]) -> str | None:
+    """Format the first time range of a finding's `runs_s`.
+
+    Parameters
+    ----------
+    evidence : dict[str, object]
+        The finding's evidence, which a loaded report can hold in any shape.
+
+    Returns
+    -------
+    str or None
+        `<start>-<end> s`, or `None` when the evidence gives no usable range.
+    """
+
+    runs = evidence.get("runs_s")
+    if (
+        isinstance(runs, list)
+        and runs
+        and isinstance(runs[0], list)
+        and len(runs[0]) == 2
+        and all(isinstance(t, int | float) and not isinstance(t, bool) for t in runs[0])
+    ):
+        start, end = runs[0]
+        return f"{start:.2f}-{end:.2f} s"
+    return None
+
+
 def _freeze_start(members: list[Finding], times: bool = True) -> str:
     """Say where the freezes among one Findings row's members start.
 
@@ -770,20 +797,42 @@ def _freeze_start(members: list[Finding], times: bool = True) -> str:
     evidence = frozen[0].evidence
     where = f"frame {evidence['first_run_index']}"
     # Reports written before run times were recorded have no `runs_s`.
-    runs = evidence.get("runs_s")
-    if (
-        times
-        and isinstance(runs, list)
-        and runs
-        and isinstance(runs[0], list)
-        and len(runs[0]) == 2
-        and all(isinstance(t, int | float) and not isinstance(t, bool) for t in runs[0])
-    ):
-        start, end = runs[0]
-        where += f" at {start:.2f}-{end:.2f} s"
+    first_range = _first_range(evidence)
+    if times and first_range is not None:
+        where += f" at {first_range}"
     if len(frozen) > 1:
         return f", first from {where}"
     return f" from {where}"
+
+
+def _soft_start(members: list[Finding], times: bool = True) -> str:
+    """Say when sharpness is first low among one Findings row's members.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether to give the time range at all.
+
+    Returns
+    -------
+    str
+        ` at <start>-<end> s` for one low-sharpness finding with one range,
+        or `, first at <start>-<end> s` when there are more of either.
+        Empty when `times` is unset or no finding has a range,
+        as in a report without a full frame scan.
+    """
+
+    if not times:
+        return ""
+    soft = [f for f in members if f.metric_id == "vision.sharpness_score"]
+    for finding in soft:
+        first_range = _first_range(finding.evidence)
+        if first_range is not None:
+            single = len(soft) == 1 and len(finding.evidence["runs_s"]) == 1
+            return f" at {first_range}" if single else f", first at {first_range}"
+    return ""
 
 
 def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
@@ -794,21 +843,24 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     members : list[Finding]
         Every finding of the row, in report order.
     times : bool
-        Whether the repeated-frames label carries its freeze's time range.
+        Whether the repeated-frames and low-sharpness labels carry a time range.
 
     Returns
     -------
     list[str]
         The distinct metric labels, the repeated-frames one carrying
-        where its freeze starts.
+        where its freeze starts and the low-sharpness one when it is first low.
     """
 
     # Computed once per row, since a row can hold a finding per episode.
-    freeze = _freeze_start(members, times)
+    starts = {
+        "vision.frozen_frame_pct": _freeze_start(members, times),
+        "vision.sharpness_score": _soft_start(members, times),
+    }
     return _distinct(
         [
             metric_label(f.metric_id.removeprefix(f"{f.family}."))
-            + (freeze if f.metric_id == "vision.frozen_frame_pct" else "")
+            + starts.get(f.metric_id, "")
             for f in members
         ]
     )
@@ -828,7 +880,9 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
     -------
     list[Text]
         Up to `_MAX_ROWS` rows, each counting distinct episodes,
-        then how many sources are left out; `none` when nothing was found.
+        then how many sources are left out,
+        and how to get the times of a low-sharpness row that has none;
+        `none` when nothing was found.
     """
 
     if not report.findings:
@@ -868,8 +922,8 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
         right(n_episodes, _finding_labels(members), consequence)
         for _, consequence, n_episodes, members in shown
     ]
-    # A long topic name and a late freeze can push the consequence off the line.
-    # The freeze's time then goes, since the report keeps it in `runs_s`.
+    # A long topic name and a late time range can push the consequence off the line.
+    # The range then goes, since the report keeps it in `runs_s`.
     width = _right_width(
         [(row[0], cell) for row, cell in zip(shown, cells, strict=True)], ctx
     )
@@ -889,6 +943,17 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
     hidden = len({row[0] for row in rows[_MAX_ROWS:]})
     if hidden:
         lines.append(_note(f"+ {hidden} more sources in report", "muted", ctx))
+    # An empty `runs_s` comes from a full scan that found no range.
+    if any(
+        f.metric_id == "vision.sharpness_score" and "runs_s" not in f.evidence
+        for _, _, _, members in shown
+        for f in members
+    ):
+        lines.append(
+            _note(
+                "run with --full-frame-scan to see when sharpness is low", "muted", ctx
+            )
+        )
     return lines
 
 

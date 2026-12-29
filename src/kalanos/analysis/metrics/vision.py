@@ -152,6 +152,12 @@ _REBLUR = 3
 # Candidate: real out-of-focus footage reads 1.9-2.5,
 # and textureless close-ups in focus read 4.9 and up.
 _MIN_LAPLACIAN_VAR = 3.0
+# A frame scoring below this reads as low sharpness when a full scan lists ranges.
+# It is the default policy's `bad` bound for `sharpness_score`, and a test keeps
+# the two equal, since a metric is not handed the policy.
+_SOFT_SCORE = 0.55
+# Candidate: a shorter stretch is often motion blur.
+_SOFT_MIN_S = 1.0
 # The 5-point Laplacian; `_laplacian_var` builds it as a float32 kernel.
 _LAPLACIAN_KERNEL = ((0, 1, 0), (1, -4, 1), (0, 1, 0))
 # One histogram bin per gray level of a uint8 frame.
@@ -1932,6 +1938,40 @@ def _exposure(frames: _Frames) -> _Exposure:
     )
 
 
+def _soft_runs(
+    positions: list[int], soft: list[bool], timestamps: "np.ndarray"
+) -> list[tuple[int, int]]:
+    """Find the stretches of low-sharpness frames lasting at least `_SOFT_MIN_S`.
+
+    Parameters
+    ----------
+    positions : list of int
+        The ascending positions of the summary frames.
+    soft : list of bool
+        Whether each of those frames reads low sharpness.
+    timestamps : numpy.ndarray
+        The stream's timestamps, in seconds.
+
+    Returns
+    -------
+    list of tuple of (int, int)
+        Each stretch's first and last low-sharpness position, both included.
+    """
+
+    runs: list[tuple[int, int]] = []
+    first: int | None = None
+    last = 0
+    for position, is_soft in [*zip(positions, soft, strict=True), (0, False)]:
+        if is_soft:
+            first = position if first is None else first
+            last = position
+        elif first is not None:
+            if timestamps[last] - timestamps[first] >= _SOFT_MIN_S:
+                runs.append((first, last))
+            first = None
+    return runs
+
+
 @metric(level=Level.STREAM, family=Family.VISION, label="low sharpness")
 def sharpness_score(ctx: StreamContext) -> MetricResult:
     """Median share of the summary frames' Laplacian variance a 3x3 box re-blur removes.
@@ -1942,6 +1982,12 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     Frames `dark_frame_pct` or `blank_frame_pct` would count are left out,
     since those metrics already report them, unless every summary frame is one.
     A frame whose native Laplacian variance is under `_MIN_LAPLACIAN_VAR` scores 0.
+
+    A full scan's evidence also lists, as `runs_s`, the time range in seconds
+    of each stretch of at least `_SOFT_MIN_S` whose summary frames
+    all score below `_SOFT_SCORE`, a dark or blank frame ending the stretch.
+    A plain surface in focus can score that low too,
+    so a range tells where to look and does not change the value.
 
     Parameters
     ----------
@@ -1972,6 +2018,9 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
         and frames.dark_share[k] < _EXPOSED_SHARE
         and frames.p95[k] > _DIM_P95
     ]
+    # Dark and blank frames never count toward a range,
+    # even when the fallback below scores them.
+    measured = set(kept)
     # A stream of only dark or blank frames is still scored,
     # so the camera keeps counting as checked for video coverage.
     if not kept:
@@ -1982,18 +2031,38 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     ]
 
     worst = min(range(len(scores)), key=scores.__getitem__)
+    evidence: dict[str, Any] = {
+        "n_sampled": len(frames.loss),
+        "n_skipped": len(frames.loss) - len(scores),
+        "n_frames": len(ctx.timestamps),
+        "laplacian_var": float(numpy.median(frames.laplacian)),
+        "min_loss": float(scores[worst]),
+        "worst_index": int(frames.summary[kept[worst]]),
+    }
+    # The few frames of a sampled read are too far apart to bound a stretch.
+    if ctx.full_frame_scan:
+        low = {
+            j
+            for j, score in zip(kept, scores, strict=True)
+            if j in measured and score < _SOFT_SCORE
+        }
+        timestamps = ctx.timestamps.to_numpy()
+        runs = _soft_runs(
+            frames.summary, [j in low for j in range(len(frames.summary))], timestamps
+        )
+        evidence["runs_s"] = [
+            [round(float(timestamps[first]), 3), round(float(timestamps[last]), 3)]
+            for first, last in runs
+        ]
+        evidence["runs_below"] = _SOFT_SCORE
+        evidence["runs_min_s"] = _SOFT_MIN_S
+    # `support` stays whole-episode: intervals would narrow
+    # which diagnostic windows a sharpness finding applies to.
     return MetricResult(
         value=float(numpy.median(scores)),
         unit="fraction",
         status=MetricStatus.REPORT_ONLY,
-        evidence={
-            "n_sampled": len(frames.loss),
-            "n_skipped": len(frames.loss) - len(scores),
-            "n_frames": len(ctx.timestamps),
-            "laplacian_var": float(numpy.median(frames.laplacian)),
-            "min_loss": float(scores[worst]),
-            "worst_index": int(frames.summary[kept[worst]]),
-        },
+        evidence=evidence,
     )
 
 

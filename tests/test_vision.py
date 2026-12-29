@@ -85,6 +85,7 @@ from kalanos.analysis.models.metrics import (
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.analysis.models.report import CameraSummary, GradedEpisode
 from kalanos.analysis.models.scoring import Finding
+from kalanos.analysis.models.support import TemporalSupport
 from kalanos.analysis.reporting.assemble import (
     grade_episode,
     grade_stream,
@@ -2633,6 +2634,113 @@ def test_a_depth_stream_sharing_a_cached_payload_is_still_skipped():
     sharpness_score(stream_context(camera, is_regular=True))
 
     _assert_not_applicable(sharpness_score(stream_context(depth, is_regular=True)))
+
+
+def _part_soft(frames: int, soft: list[tuple[int, int]]) -> Stream:
+    """`frames` frames at 30 Hz of a sharp disc, blurred over each `[start, end)`."""
+
+    sharp, blurred = (numpy.dstack([_gray_disc(blur)] * 3) for blur in (1, 25))
+    gray = _gray_disc()
+    assert vision._reblur_loss(gray, vision._laplacian_var(gray)) > vision._SOFT_SCORE
+    images = [
+        blurred if any(start <= i < end for start, end in soft) else sharp
+        for i in range(frames)
+    ]
+    return clean_frames(frames=frames).model_copy(
+        update={"payload": SyntheticFrames(frames=images)}
+    )
+
+
+def _every_frame(stream: Stream) -> StreamContext:
+    """A full scan of `stream` that measures the sharpness of every frame."""
+
+    return _with_ratio(stream_context(stream, full_frame_scan=True), 1.0)
+
+
+def test_a_full_scan_lists_when_sharpness_is_low():
+    """A blur over a fifth of a stream is listed, and the grade stays good."""
+
+    ctx = _every_frame(_part_soft(300, [(100, 160)]))
+    timestamps = ctx.timestamps.to_numpy()
+
+    result = sharpness_score(ctx)
+
+    assert result.evidence["runs_s"] == [
+        [round(float(timestamps[100]), 3), round(float(timestamps[159]), 3)]
+    ]
+    assert (result.evidence["runs_below"], result.evidence["runs_min_s"]) == (0.55, 1.0)
+    band = load_default_policy().metrics["vision.sharpness_score"].thresholds["default"]
+    assert band.good is not None and result.value is not None
+    assert result.value >= band.good
+    # Intervals would narrow the diagnostic windows a sharpness finding covers.
+    assert result.support == TemporalSupport()
+
+
+def test_low_sharpness_edges_are_within_one_measured_step():
+    """At the default summary ratio each edge is off by at most one step inward."""
+
+    ctx = stream_context(_part_soft(600, [(205, 395)]), full_frame_scan=True)
+    timestamps = ctx.timestamps.to_numpy()
+    step = 599 / 59 / 30
+
+    [[start, end]] = sharpness_score(ctx).evidence["runs_s"]
+
+    assert timestamps[205] - 1e-3 <= start <= timestamps[205] + step + 1e-3
+    assert timestamps[394] - step - 1e-3 <= end <= timestamps[394] + 1e-3
+
+
+@pytest.mark.parametrize(
+    ("soft", "expected"),
+    [
+        ([(0, 300)], [(0, 299)]),
+        ([(100, 125)], []),
+        ([(100, 101)], []),
+        ([(20, 80), (200, 260)], [(20, 79), (200, 259)]),
+    ],
+    ids=["whole recording", "under a second", "one frame", "two stretches"],
+)
+def test_low_sharpness_ranges_span_at_least_a_second(soft, expected):
+    """Each stretch of a second or more is its own range, and shorter ones are not."""
+
+    ctx = _every_frame(_part_soft(300, soft))
+    timestamps = ctx.timestamps.to_numpy()
+
+    assert sharpness_score(ctx).evidence["runs_s"] == [
+        [round(float(timestamps[first]), 3), round(float(timestamps[last]), 3)]
+        for first, last in expected
+    ]
+
+
+def test_dark_frames_split_a_low_sharpness_range():
+    """Dark frames are not measured for sharpness, so no range runs across them."""
+
+    stream = _part_soft(300, [(50, 200)])
+    black = [numpy.zeros((96, 96, 3), numpy.uint8)] * 300
+    split = _every_frame(_with_frames(stream, black, 110, 130))
+    timestamps = split.timestamps.to_numpy()
+
+    assert sharpness_score(split).evidence["runs_s"] == [
+        [round(float(timestamps[first]), 3), round(float(timestamps[last]), 3)]
+        for first, last in [(50, 109), (130, 199)]
+    ]
+    dark = _every_frame(_with_frames(stream, black, 0, 300))
+    assert sharpness_score(dark).evidence["runs_s"] == []
+
+
+def test_a_sampled_read_lists_no_low_sharpness_range():
+    """Ten sampled frames cannot say when a camera turned soft."""
+
+    evidence = sharpness_score(stream_context(_part_soft(300, [(0, 300)]))).evidence
+
+    assert not evidence.keys() & {"runs_s", "runs_below", "runs_min_s"}
+
+
+def test_the_low_sharpness_bound_is_the_default_policys():
+    """The ranges list the frames that would grade bad on their own."""
+
+    band = load_default_policy().metrics["vision.sharpness_score"].thresholds["default"]
+
+    assert vision._SOFT_SCORE == band.bad
 
 
 def test_a_different_read_decodes_its_own_frames():

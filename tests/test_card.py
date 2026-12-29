@@ -248,6 +248,21 @@ def _frozen(
     )
 
 
+def _soft(report: Report, episode_id: str, runs_s: list | None = None) -> Finding:
+    """A low-sharpness finding on `episode_id`,
+    from a full scan's report when `runs_s` is given."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"soft-{episode_id}",
+            "metric_id": "vision.sharpness_score",
+            "family": "vision",
+            "episode_id": episode_id,
+            "evidence": {} if runs_s is None else {"runs_s": runs_s},
+        }
+    )
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -1263,3 +1278,64 @@ def test_a_repeated_frames_finding_without_run_times_names_only_its_frame(
 
     [row] = _section(render_terminal(report), "Findings")
     assert "repeated frames from frame 101  review" in row
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [
+        ([[[40.0, 55.0]]], "1 episode - low sharpness at 40.00-55.00 s  review"),
+        (
+            [[[2.0, 4.5], [40.0, 55.0]]],
+            "1 episode - low sharpness, first at 2.00-4.50 s  review",
+        ),
+        (
+            [[], [[40.0, 55.0]]],
+            "2 episodes - low sharpness, first at 40.00-55.00 s  review",
+        ),
+        ([[]], "1 episode - low sharpness  review"),
+    ],
+    ids=["one range", "two ranges", "two findings", "no range"],
+)
+def test_a_low_sharpness_finding_says_when_it_starts(vision_report, runs, expected):
+    """A full scan's finding names its first range, and needs no note."""
+
+    ids = [e.id for e in vision_report.episodes]
+    report = vision_report.model_copy(
+        update={
+            "findings": [
+                _soft(vision_report, ids[i], runs_s) for i, runs_s in enumerate(runs)
+            ]
+        }
+    )
+
+    [row] = _section(render_terminal(report), "Findings")
+    assert expected in row
+
+
+def test_a_low_sharpness_row_too_wide_for_its_time_keeps_the_consequence(
+    vision_report,
+):
+    """A row one cell too narrow for the range drops it."""
+
+    first = vision_report.episodes[0].id
+    report = vision_report.model_copy(
+        update={"findings": [_soft(vision_report, first, [[411.5, 412.75]])]}
+    )
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert "low sharpness at 411.50-412.75 s  review" in wide
+
+    [row] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert row.endswith("low sharpness  review")
+
+
+def test_a_sampled_low_sharpness_finding_points_to_the_full_scan(vision_report):
+    """Findings without ranges share one note on how to get them."""
+
+    ids = [e.id for e in vision_report.episodes[:2]]
+    report = vision_report.model_copy(
+        update={"findings": [_soft(vision_report, i) for i in ids]}
+    )
+
+    row, note = _section(render_terminal(report), "Findings")
+    assert "low sharpness  review" in row
+    assert "run with --full-frame-scan to see when sharpness is low" in note
