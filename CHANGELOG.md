@@ -58,6 +58,21 @@ Before 1.0, a minor version can break the report schema or the CLI.
 - An MCAP bag with one topic whose schema or messages could not be decoded was refused whole, listed under Not analysed with that topic's decoder error, such as `Parsing for type time is not implemented` for a ROS 1 `time` field or `'val_occ' is an invalid constant name` for a lowercase constant. That topic is now skipped with the warning `topic '<topic>' could not be decoded (<error>), skipping`, and the bag's other topics are graded. A topic that fails partway is dropped whole. A bag where no topic decodes is still refused, and the card's Not analysed section shows `no topic could be decoded: <topic>: <error>; ...`. `Voxel51/treescope-vat0723-multimodal` (revision `0b6d2a9`) and `SimonWSY/ur7e-punch-needle-bags` (revision `f8e8ee4`) were refused and now grade `Review required`, skipping 2 and 5 topics. `jlblancoc/ual-husky-campus` (revision `6988516`) `ual_husky_campus_03_stereo_2.mcap` was refused and now reads its two camera image topics with a complete inventory.
 - An MCAP bag with a long numeric array, such as an occupancy grid or a laser scan, got one channel per value, so a grade could run for hours or exhaust memory. An array of more than 256 values is now left out unless the message names a joint for each value, as `JointState` and `JointTrajectory` do. The topic's other fields and its timing are still graded, and a `long_array_not_graded` dataset warning names the topic, the array and its length, shown as `long arrays` under Coverage on the report card (report schema 8.5.0). Laser scans no longer have a channel per beam, so scores of bags that hold them can change. `BABTUNA/data-engine-corpus-fixtures` (revision `0f00741`) `hundreds-of-channels.mcap`, 20 MB, ran past 2 hours without finishing and now grades in 12 seconds.
 
+## [0.11.2] - 2026-12-24
+
+### Changed
+
+- Clarified the local LeRobot v3 quickstart, per-camera video coverage, synchronization limitations, ROS 2 MCAP support, and CI gate example in the README and PyPI package description. Added direct links to the validator guide and public audit Hub.
+- Added a WetLab camera review notebook for recording-level findings, reviewer decisions, and optional separate-copy command previews. Linked the company page from the README.
+- No grader implementation, dependencies, or report-schema changes.
+
+## [0.11.1] - 2026-12-15
+
+### Changed
+
+- Clarified the PyPI summary and keywords for robotics dataset validation.
+- Updated the README quickstart, sample audit report, and adapter and profile documentation.
+
 ## [0.11.0] - 2026-12-08
 
 Report schema 8.4.0.
@@ -533,6 +548,8 @@ Every episode now gets one decision, and the readiness score, the gate and the e
 
 Initial public release.
 
+[0.11.2]: https://github.com/KalanosAI/kalanos/compare/v0.11.1...v0.11.2
+[0.11.1]: https://github.com/KalanosAI/kalanos/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/KalanosAI/kalanos/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/KalanosAI/kalanos/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/KalanosAI/kalanos/compare/v0.10.2...v0.10.3
