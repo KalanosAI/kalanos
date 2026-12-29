@@ -12,6 +12,8 @@ Report loading rejects duplicate episode IDs and reconciles each status count ag
 | `DatasetWarning.code` | `"long_array_not_graded"` | Takes a new value: a feature holds numeric arrays with more values than its adapter reads as channels, and no joint name per value. The `mcap` adapter reads up to 256. The arrays were not graded, and the feature's other channels and timestamps were. One warning per feature across the run. The message names the feature, the limit, how many of the graded episodes it affects and each array with its longest length, as in `/scan: arrays over 256 values with no joint name per value were not graded, in 1 of 1 episodes: ranges (up to 1081 values)`. Feeds no score. |
 | `skipped[].reason` | `"no_time_axis"` | Takes a new value: a `.json` file the `json` adapter found no time axis in, in a run that graded at least one episode through the `mcap` adapter and none through the `json` adapter. A file with one JSON object per line is read by the `jsonl` adapter, so it is never skipped this way and grading one doesn't change the rule. In any other run such a file stays in `unresolved` and `inventory.refused_sources`. |
 
+`frames.parameters.max_pixels` is no longer written, since the `vision.max_pixels` setting is removed.
+
 An 8.4.0 report loads unchanged: it holds no `camera_not_checked` or `long_array_not_graded` warning, and lists a JSON file with no time axis beside graded bags in `unresolved` and `inventory.refused_sources`.
 
 ## Added in 8.4.0
