@@ -4495,6 +4495,65 @@ def test_static_pairs_sent_once_are_not_called_transient(tmp_path, caplog):
     ) in warnings
 
 
+@pytest.mark.parametrize(
+    ("topic", "static"),
+    [
+        ("/tf_static", True),
+        ("/a200_0812/tf_static", True),
+        ("/tf", False),
+        ("/tf_static_old", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("pairs", "suffixes"),
+    [
+        ([[("a", "b")]] * 3, [""]),
+        (_TWO_PUBLISHERS, [":transforms.a->b", ":transforms.c->d"]),
+    ],
+    ids=["whole-topic", "element-groups"],
+)
+def test_a_static_transform_topic_is_known_by_its_name(
+    tmp_path, caplog, topic, static, pairs, suffixes
+):
+    """Verify every stream of a `tf_static` topic is static, in any namespace."""
+
+    path = tmp_path / "tf.mcap"
+    _write_timed_bag(path, [(topic, _TF, _TF_MSGDEF, _tf_messages(pairs))])
+
+    streams, _ = _streams_of(path, caplog)
+
+    assert {name: s.is_static for name, s in streams.items()} == {
+        f"{topic}{suffix}": static for suffix in suffixes
+    }
+
+
+def test_static_transforms_are_not_flagged_for_order_or_repeats(tmp_path, caplog):
+    """Verify one backwards stamp and fixed values are flagged on `/tf` alone."""
+
+    messages = _tf_messages([[("a", "b")]] * 20)
+    # Message 10 is stamped before message 9.
+    log_time, _, message = messages[10]
+    message["transforms"][0]["header"]["stamp"] = _stamp(log_time - 20_000_000)
+
+    flagged: dict[str, list[str]] = {}
+    channels: dict[str, list[str]] = {}
+    for topic in ("/tf", "/tf_static"):
+        path = tmp_path / f"{topic[1:]}.mcap"
+        _write_timed_bag(path, [(topic, _TF, _TF_MSGDEF, messages)])
+        flagged[topic] = [
+            f.metric_id.rpartition(".")[2]
+            for f in grade(path).findings
+            if (f.source_field or "").startswith(topic)
+        ]
+        streams, _ = _streams_of(path, caplog)
+        channels[topic] = [c.name for c in streams[topic].channels]
+
+    assert flagged["/tf"].count("monotonic_violations") == 1
+    assert "flatline_pct" in flagged["/tf"]
+    assert not {"monotonic_violations", "flatline_pct"} & set(flagged["/tf_static"])
+    assert channels["/tf_static"] == channels["/tf"]
+
+
 def test_a_long_array_in_an_element_is_left_out_and_listed(tmp_path, caplog):
     """Verify an element's 300-value array is listed, and its other numbers kept."""
 

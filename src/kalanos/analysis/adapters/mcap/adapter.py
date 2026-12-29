@@ -185,6 +185,10 @@ _SYSTEM_TYPES = frozenset(
     }
 )
 
+# The name ROS 2 publishes static transforms under, with or without a namespace.
+# The topic's durability isn't used, because many bags don't record it.
+_STATIC_TOPIC = "tf_static"
+
 # What a std_msgs/Header looks like once decoded. The stamp is the stream's clock,
 # not one of its channels, so a field of this shape is consumed rather than flattened.
 _HEADER_SLOTS = ("stamp", "frame_id")
@@ -1939,6 +1943,7 @@ def _topic_stream(
         ),
         timestamp_dtype=TimestampDtype.FLOAT64,
         is_regular=is_regular,
+        is_static=topic.rpartition("/")[2] == _STATIC_TOPIC,
         channels=channels,
     )
 

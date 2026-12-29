@@ -37,6 +37,7 @@ A Stream carries:
 | `clock` | capture, receive, log, reconstructed, or unknown |
 | `timestamp_dtype` | the float format the timestamps were stored in at the source: float16, float32 or float64 |
 | `is_regular` | whether the sampling behind this stream classified as regular |
+| `is_static` | whether each value holds until a later one replaces it, as a static transform does |
 
 Timestamps are eager because every timing metric needs them and they are cheap. Payloads are lazy because decoding a camera stream is not, and most of a grade can be computed without doing it.
 
