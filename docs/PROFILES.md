@@ -1,4 +1,4 @@
-# Requirements profiles
+# Robotics dataset audit profiles: numeric and camera quality checks
 
 A bundle keeps binding, requirements, policy and execution separate. Existing `kalanos-map.yaml`, `--map-file` and `--map` inputs remain supported under the existing precedence; sidecars are not deprecated or auto-migrated into a bundle.
 
