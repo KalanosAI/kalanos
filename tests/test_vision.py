@@ -437,6 +437,25 @@ def _gray_disc(blur: int = 1) -> Any:
     return cv2.blur(gray, (blur, blur)) if blur > 1 else gray
 
 
+def _plain_wall(side: int = 96) -> Any:
+    """Draw a wall in focus: a faint gradient with a little pixel noise.
+
+    Parameters
+    ----------
+    side : int
+        The frame's height and width.
+
+    Returns
+    -------
+    numpy.ndarray
+        A `(side, side, 3)` uint8 frame, neither dark nor blank.
+    """
+
+    gradient = numpy.linspace(100, 130, side).round().astype(numpy.uint8)
+    noise = numpy.random.default_rng(67).random((side, side)) < 0.05
+    return numpy.dstack([numpy.tile(gradient, (side, 1)) + noise.astype("uint8")] * 3)
+
+
 # ░█▀▀░▀█▀░█░█░▀█▀░█░█░█▀▄░█▀▀░█▀▀
 # ░█▀▀░░█░░▄▀▄░░█░░█░█░█▀▄░█▀▀░▀▀█
 # ░▀░░░▀▀▀░▀░▀░░▀░░▀▀▀░▀░▀░▀▀▀░▀▀▀
@@ -2411,6 +2430,49 @@ def test_dark_and_blank_frames_are_left_out_of_sharpness():
     assert (dark.value, dark.evidence["n_skipped"]) == (0.0, 0)
 
 
+def test_plain_frames_are_left_out_of_sharpness():
+    """A wall in focus has little fine detail, but no coarse detail either."""
+
+    wall, sharp = _plain_wall(), numpy.dstack([_gray_disc()] * 3)
+    assert vision._laplacian_var(wall[:, :, 0]) < vision._MIN_LAPLACIAN_VAR
+    # The wall fills most of the summary, so only leaving it out keeps the score.
+    ctx = stream_context(_with_payload([wall if i % 3 else sharp for i in range(30)]))
+    frames = vision._frames(ctx)
+    assert not isinstance(frames, MetricResult)
+    n_walls = sum(1 for i in frames.summary if i % 3)
+
+    alone = sharpness_score(stream_context(_with_payload([sharp] * 30)))
+    result = sharpness_score(ctx)
+
+    assert n_walls > len(frames.summary) / 2
+    assert result.value == alone.value
+    assert (result.evidence["n_plain"], result.evidence["n_skipped"]) == (
+        n_walls,
+        n_walls,
+    )
+
+
+def test_a_camera_facing_only_a_plain_wall_is_scored_and_not_called_blurry():
+    """The camera counts as checked, and its grade stays good."""
+
+    result = sharpness_score(stream_context(_with_payload([_plain_wall()] * 30)))
+
+    band = load_default_policy().metrics["vision.sharpness_score"].thresholds["default"]
+    assert state_of(result) == Availability.COMPUTED
+    assert result.value is not None and band.good is not None
+    assert result.value >= band.good
+    assert result.evidence["n_plain"] == result.evidence["n_sampled"]
+    assert result.evidence["n_skipped"] == 0
+
+
+def test_a_frame_too_small_for_coarse_detail_is_never_plain():
+    """Under 3 blocks a side nothing tells a wall from a blur, so the floor holds."""
+
+    result = sharpness_score(stream_context(_with_payload([_plain_wall(20)] * 30)))
+
+    assert (result.value, result.evidence["n_plain"]) == (0.0, 0)
+
+
 def _gray_frames(kind: str) -> list:
     """Build square gray frames of side `_SAMPLE_SIZE`, as `gray_windows` yields them.
 
@@ -2725,6 +2787,22 @@ def test_dark_frames_split_a_low_sharpness_range():
     ]
     dark = _every_frame(_with_frames(stream, black, 0, 300))
     assert sharpness_score(dark).evidence["runs_s"] == []
+
+
+def test_plain_frames_split_a_low_sharpness_range():
+    """A plain frame says nothing of the focus, so no range runs across it."""
+
+    stream = _part_soft(300, [(50, 200)])
+    walls = [_plain_wall()] * 300
+    split = _every_frame(_with_frames(stream, walls, 110, 130))
+    timestamps = split.timestamps.to_numpy()
+
+    assert sharpness_score(split).evidence["runs_s"] == [
+        [round(float(timestamps[first]), 3), round(float(timestamps[last]), 3)]
+        for first, last in [(50, 109), (130, 199)]
+    ]
+    only_walls = _every_frame(_with_frames(stream, walls, 0, 300))
+    assert sharpness_score(only_walls).evidence["runs_s"] == []
 
 
 def test_a_sampled_read_lists_no_low_sharpness_range():

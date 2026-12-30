@@ -10,6 +10,10 @@ Before 1.0, a minor version can break the report schema or the CLI.
 
 - `sharpness_score` evidence now lists when a camera's sharpness is low under `--full-frame-scan`, as `runs_s`: the time range, in seconds of the stream's own timestamps, of each stretch of at least 1 s whose measured frames all read below 0.55. In `sir30na/record-test-20250717-160815` (revision `431a899`), the `top` camera of episode 3 starts out of focus and gives `runs_s` `[[0.0, 3.6]]`. When sharpness raised a finding, the card's Findings row adds the first range, as `low sharpness at 0.00-3.60 s`, or a note to run with `--full-frame-scan` when the run had none. A plain surface in focus can be listed too. By default a tenth of the frames are measured, so a stretch slightly longer than 1 s can be missed; `--vision-summary-ratio 1` measures them all. Scores, grades and review decisions don't change.
 
+### Changed
+
+- `sharpness_score` now leaves out plain frames, those with neither fine nor coarse detail, so a camera in focus on a plain surface is no longer graded as fully blurred. The evidence counts them as `n_plain`. In `kimyg119/umi_test_v0` (revision `8789e22`), critical `sharpness_score` findings fall from 55 to 18, and the 18 left are on a wrist camera that is dark in at least 88% of its frames. Grades and review decisions are not comparable with those of earlier versions for datasets with such views.
+
 ## [0.12.0] - 2026-12-29
 
 Report schema 8.5.0.
