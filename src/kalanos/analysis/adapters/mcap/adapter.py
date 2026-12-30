@@ -823,6 +823,9 @@ class McapAdapter:
                                 raw_stamps,
                                 logs,
                             ),
+                            recorder_regular=_recorder_regular(
+                                not (from_header or from_publish), logs
+                            ),
                         )
                     )
 
@@ -1745,6 +1748,30 @@ def _recorder_domain(
     return domain if 0 <= offset < statistics.median(steps) else None
 
 
+def _recorder_regular(from_log: bool, log_ns: Sequence[int]) -> bool | None:
+    """Whether a topic's `log_time` kept a steady pace, for a topic on another clock.
+
+    Parameters
+    ----------
+    from_log : bool
+        Whether the topic is timed by `log_time`.
+    log_ns : Sequence[int]
+        Each message's `log_time`, in file order.
+
+    Returns
+    -------
+    bool or None
+        `True` when no `log_time` is below the one before it
+        and their intervals are regular;
+        `None` for a `log_time` topic or one with fewer than two messages.
+    """
+
+    if from_log or len(log_ns) < 2:
+        return None
+    steps = [float(b - a) for a, b in itertools.pairwise(log_ns)]
+    return min(steps) >= 0 and regularity(steps).is_regular
+
+
 def _topic_stream(
     topic: str,
     schema_name: str,
@@ -1762,6 +1789,7 @@ def _topic_stream(
     depth: bool = False,
     joint_names: tuple[str, ...] | None = None,
     clock_domain: str | None = None,
+    recorder_regular: bool | None = None,
     source_field: str | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
@@ -1811,6 +1839,8 @@ def _topic_stream(
     clock_domain : str or None
         The clock domain the episodes loop measured for this topic,
         from `_recorder_domain`.
+    recorder_regular : bool or None
+        Whether the topic's `log_time` kept a steady pace, from `_recorder_regular`.
     source_field : str or None
         The stream's name when it holds one group of a topic's named elements,
         `<topic>:<array>.<element>`; `None` names it after the topic.
@@ -1864,6 +1894,7 @@ def _topic_stream(
         native_unit="ns",
         native_dtype="int64" if from_header else "uint64",
         domain=clock_domain,
+        recorder_regular=recorder_regular,
         # Cross-topic alignment is stated by `domain`, which is measured;
         # MCAP permits arbitrary producer epochs, including boot time.
         epoch=None,
@@ -2071,6 +2102,9 @@ def _group_stream(
         dtypes=dtypes,
         clock_domain=_recorder_domain(
             path, not (from_header or from_publish), stamps, group_logs
+        ),
+        recorder_regular=_recorder_regular(
+            not (from_header or from_publish), group_logs
         ),
         source_field=f"{topic}:{group.name}",
     )

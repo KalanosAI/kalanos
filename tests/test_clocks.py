@@ -751,3 +751,29 @@ def test_many_gaps_are_listed_up_to_a_limit():
     assert result.evidence["n_stretches"] == 130
     assert len(result.evidence["gaps"]) == 100
     assert result.evidence["gaps_truncated"] is True
+
+
+def test_a_backwards_step_gives_its_times_past_an_invalid_row():
+    evidence = metrics(signal([0, None, 2, 3, 2.5, 4, 1]))[
+        "monotonic_violations"
+    ].evidence
+
+    assert evidence["first_backwards"] == {
+        "row": 4,
+        "previous_time_s": 3.0,
+        "time_s": 2.5,
+        "step_s": -0.5,
+        "recorder_log_regular": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("values", "native_unit"),
+    [([0, 1, 1, 2, 3], "s"), ([0, 2, 1, 3, 4], "unknown")],
+    ids=["repeated only", "unknown units"],
+)
+def test_a_step_without_a_time_in_seconds_is_not_located(values, native_unit):
+    result = metrics(signal(values, native_unit=native_unit))["monotonic_violations"]
+
+    assert result.value == 1
+    assert "first_backwards" not in result.evidence

@@ -843,6 +843,35 @@ def _range_start(members: list[Finding], metric_id: str, times: bool = True) -> 
     return ""
 
 
+def _backwards_start(members: list[Finding], times: bool = True) -> str:
+    """Say when the clock first steps back among one Findings row's members.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether to give the time at all.
+
+    Returns
+    -------
+    str
+        ` after <time> s`, the last time before the first located step.
+        Empty when `times` is unset or no finding locates one.
+    """
+
+    if not times:
+        return ""
+    for finding in members:
+        if finding.metric_id != "timing.monotonic_violations":
+            continue
+        step = finding.evidence.get("first_backwards")
+        before = step.get("previous_time_s") if isinstance(step, dict) else None
+        if isinstance(before, int | float) and not isinstance(before, bool):
+            return f" after {before:.2f} s"
+    return ""
+
+
 def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     """Name what one Findings row's members found, each label once.
 
@@ -851,14 +880,14 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     members : list[Finding]
         Every finding of the row, in report order.
     times : bool
-        Whether the repeated-frames, low-sharpness and missing-samples labels
-        carry a time range.
+        Whether the labels that can say when something happened do.
 
     Returns
     -------
     list[str]
         The distinct metric labels, the repeated-frames one carrying
-        where its freeze starts, and the low-sharpness and missing-samples ones when.
+        where its freeze starts, and the low-sharpness, missing-samples
+        and backwards-timestamps ones when.
     """
 
     # Computed once per row, since a row can hold a finding per episode.
@@ -868,6 +897,7 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
             members, "vision.sharpness_score", times
         ),
         "timing.sample_gaps": _range_start(members, "timing.sample_gaps", times),
+        "timing.monotonic_violations": _backwards_start(members, times),
     }
     return _distinct(
         [

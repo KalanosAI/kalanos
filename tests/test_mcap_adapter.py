@@ -5140,6 +5140,65 @@ def test_a_topic_without_a_steady_rate_leaves_the_verdict_alone(tmp_path):
     assert _verdict(mixed) == _verdict(alone) == "pass"
 
 
+@pytest.mark.parametrize("steady", [True, False], ids=["steady log", "uneven log"])
+def test_a_backwards_header_stamp_says_when_and_if_the_log_kept_time(tmp_path, steady):
+    """Verify the step's times are given, with the state of the recorder's log times."""
+
+    (tmp_path / "bag").mkdir()
+    messages = _joint_state_messages(100, 100_000_000, _swing)
+    log_time, publish_time, message = messages[40]
+    stamp = _stamp(log_time - 400_000_000)
+    messages[40] = (
+        log_time,
+        publish_time,
+        {**message, "header": {**message["header"], "stamp": stamp}},
+    )
+    if not steady:
+        messages = [
+            (2_000_000_000 + i * i * 1_000_000, publish, message)
+            for i, (_, publish, message) in enumerate(messages)
+        ]
+
+    report, streams = _graded_topics(
+        tmp_path, [_joint_topic("/joint_states", messages)]
+    )
+
+    # Position, velocity and effort share one finding when the log clock is known.
+    finding = next(
+        f for f in report.findings if f.metric_id == "timing.monotonic_violations"
+    )
+    assert finding.source_field == "/joint_states"
+    step = finding.evidence["first_backwards"]
+    assert step["row"] == 40
+    assert step["previous_time_s"] == pytest.approx(3.9)
+    assert step["time_s"] == pytest.approx(3.6)
+    assert step["step_s"] == pytest.approx(-0.3)
+    assert step["recorder_log_regular"] is steady
+    assert streams["/joint_states"].clock_info.recorder_regular is steady
+
+
+def test_a_log_timed_topic_has_no_separate_recorder_clock(tmp_path):
+    (tmp_path / "bag").mkdir()
+    times = [2_000_000_000 + i * 100_000_000 for i in range(20)]
+    times[10] -= 400_000_000
+
+    _, streams = _graded_topics(tmp_path, [_twist_topic("/cmd_vel", times)])
+
+    stream = streams["/cmd_vel"]
+    assert stream.clock_info.recorder_regular is None
+    step = stream.metrics["monotonic_violations"].evidence["first_backwards"]
+    assert step["recorder_log_regular"] is None
+
+
+def test_a_recorder_log_that_steps_back_is_not_regular():
+    logs = [i * 100 for i in range(100)]
+
+    assert mcap_adapter._recorder_regular(False, logs) is True
+    assert mcap_adapter._recorder_regular(False, [*logs, 50]) is False
+    assert mcap_adapter._recorder_regular(True, logs) is None
+    assert mcap_adapter._recorder_regular(False, [0]) is None
+
+
 # ░▀▀█░█▀▀░█▀█░█▀█░░░█▀▀░█░░░█▀▀░█▄█░█▀▀░█▀█░▀█▀░█▀▀
 # ░░░█░▀▀█░█░█░█░█░░░█▀▀░█░░░█▀▀░█░█░█▀▀░█░█░░█░░▀▀█
 # ░▀▀░░▀▀▀░▀▀▀░▀░▀░░░▀▀▀░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀░▀░░▀░░▀▀▀

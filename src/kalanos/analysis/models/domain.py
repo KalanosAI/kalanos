@@ -169,6 +169,9 @@ class ClockInfo(BaseModel):
         What zero means at the source, when declared.
     transforms : list[str]
         Every conversion applied, in order, e.g. `ns->s`, `sorted`.
+    recorder_regular : bool or None
+        Whether the recorder's own log times are steady and never step back.
+        `None` when the stream is timed by them or the source has none.
     """
 
     origin: ClockOrigin = ClockOrigin.UNKNOWN
@@ -180,6 +183,7 @@ class ClockInfo(BaseModel):
     epoch: str | None = None
     transforms: list[str] = Field(default_factory=list)
     tick_period_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recorder_regular: bool | None = None
 
     @classmethod
     def from_legacy(cls, clock: "Clock") -> "ClockInfo":

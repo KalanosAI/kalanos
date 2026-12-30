@@ -1,8 +1,16 @@
 # Report schema
 
-This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions, the 8.4.0 additions and the 8.5.0 additions below.
+This page lists what changed from 6.5 to 7.0.0 (written by Kalanos 0.7.0), what a consumer must do, and what a legacy file can and cannot provide, the 7.1.0 and 7.2.0 additions, the 8.0.0 changes (written by Kalanos 0.9.0), the 8.1.0 additions, the 8.2.0 addition, the 8.3.0 additions, the 8.4.0 additions, the 8.5.0 additions and the 8.6.0 addition below.
 
 Report loading rejects duplicate episode IDs and reconciles each status count against episode decisions, adding identified failures and unresolved inventory to unknown. A published eligible share must match those counts; an omitted share remains readable. Diagnostic window counts also reconcile with the recorded window statuses and explicit unexamined-budget unknowns. Valid report shapes are unchanged; contradictory summaries are rejected rather than silently repaired.
+
+## Added in 8.6.0
+
+| Field | Type | What it is |
+|---|---|---|
+| `episodes[].streams[].clock_info.recorder_regular` | `bool` or `null` | Whether the recorder's own log times are steady and never step back, for an MCAP topic timed by a message or publish timestamp. `null` for a topic timed by log time, one with fewer than two messages, and every other format. Feeds no score. |
+
+An 8.5.0 report loads unchanged: its `recorder_regular` is `null`.
 
 ## Added in 8.5.0
 

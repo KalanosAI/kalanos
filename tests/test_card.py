@@ -1370,6 +1370,30 @@ def test_a_missing_samples_row_says_when(vision_report, stretches, expected):
     assert narrow.endswith("missing samples  review")
 
 
+def test_a_backwards_timestamp_row_says_after_when(vision_report):
+    """The time is dropped from a row too narrow for it, and absent without one."""
+
+    label = "repeated or backwards timestamps"
+    finding = vision_report.findings[0].model_copy(
+        update={
+            "metric_id": "timing.monotonic_violations",
+            "family": "timing",
+            "evidence": {"first_backwards": {"previous_time_s": 3.9}},
+        }
+    )
+    report = vision_report.model_copy(update={"findings": [finding]})
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert f"{label} after 3.90 s  review" in wide
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith(f"{label}  review")
+
+    untimed = finding.model_copy(update={"evidence": {}})
+    report = vision_report.model_copy(update={"findings": [untimed]})
+    [row] = _section(render_terminal(report, width=300), "Findings")
+    assert f"{label}  review" in row
+
+
 def test_a_sampled_low_sharpness_finding_points_to_the_full_scan(vision_report):
     """Findings without ranges share one note on how to get them."""
 

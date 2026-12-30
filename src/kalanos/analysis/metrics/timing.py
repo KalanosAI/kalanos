@@ -209,6 +209,7 @@ def monotonic_violations(ctx: StreamContext) -> MetricResult:
     Missing rows are never removed and then bridged to invent a step.
     Clock origin does not suppress structural evidence.
     A static stream is not applicable: its order describes no motion.
+    The first backwards step is given its times when the units are known.
     """
     if ctx.stream.is_static:
         return not_applicable(STATIC_REASON, inapplicable=True)
@@ -243,6 +244,20 @@ def monotonic_violations(ctx: StreamContext) -> MetricResult:
         sample_indices_truncated=len(offending) > 100,
         ungraded_reason=_UNGRADED_REASON,
     )
+    info = ctx.stream.clock_info or ClockInfo.from_legacy(ctx.stream.clock)
+    if backwards and info.native_unit != "unknown" and data.seconds:
+        row = backwards[0]
+        step_s = data.gaps[data.end_rows.index(row)]
+        # Looked up by row, since an invalid row breaks a running sum of the gaps.
+        order = ctx.stream.source_order.original_index
+        time_s = ctx.stream.timestamps[row if order is None else order.index(row)]
+        evidence["first_backwards"] = {
+            "row": row,
+            "previous_time_s": round(time_s - step_s, 6),
+            "time_s": round(time_s, 6),
+            "step_s": round(step_s, 6),
+            "recorder_log_regular": info.recorder_regular,
+        }
     return MetricResult(
         value=float(len(offending)),
         unit="count",
