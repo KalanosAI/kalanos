@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from itertools import accumulate
 
 # Internal
-from kalanos.analysis.inference.regularity import TOLERANCE_FRACTION
 from kalanos.analysis.models.domain import ClockInfo, Stream
 
 
@@ -25,6 +24,12 @@ _SECONDS_PER_UNIT: dict[str | None, float] = {
     "us": 1e-6,
     "ns": 1e-9,
 }
+
+# Samples a stall delayed follow it at intervals below this share of the median.
+# A slower burst can't be told from a loss followed by a faster rate,
+# so it counts as a loss.
+# Candidate: unconfirmed on labelled recordings.
+_LATE_FRACTION = 0.25
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -150,7 +155,7 @@ def find_sample_gaps(data: ClockSamples) -> SampleGaps:
     Time is followed through the latest timestamp reached,
     so a row stamped at or before it counts as received and opens no gap.
     Samples a stall only delayed count as received too:
-    they follow it closer together than a steady stream's samples do.
+    they follow it at least four times faster than the stream's usual rate.
 
     Parameters
     ----------
@@ -164,7 +169,7 @@ def find_sample_gaps(data: ClockSamples) -> SampleGaps:
     """
 
     interval = statistics.median(data.gaps)
-    late = (1 - TOLERANCE_FRACTION) * interval
+    late = _LATE_FRACTION * interval
     times = list(accumulate(data.gaps, initial=data.start_s or 0.0))
 
     def missing(before: int, last: int) -> int:

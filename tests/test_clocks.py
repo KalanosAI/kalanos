@@ -647,6 +647,21 @@ def test_late_samples_are_not_missing():
     assert "gaps" not in result.evidence
 
 
+@pytest.mark.parametrize("speed", [2, 3])
+def test_a_faster_stretch_does_not_hide_a_loss(speed):
+    """A second is lost, then enough fast samples follow to make up the count."""
+
+    before = grid(30, 90)
+    n_fast = 30 * speed // (speed - 1) + 1
+    after = [4 + i / (30 * speed) for i in range(n_fast)]
+    steady = [after[-1] + i / 30 for i in range(1, 200)]
+
+    result = gap_result(before + after + steady)
+
+    assert severity(result) == MetricStatus.CRITICAL
+    assert result.evidence["missing_samples"] == 30
+
+
 def test_a_stall_that_loses_samples_counts_only_those():
     values = grid(30, 180, range(60, 66))
     # The six samples after the lost ones arrive in a burst.
