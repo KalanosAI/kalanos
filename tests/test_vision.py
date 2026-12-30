@@ -2465,12 +2465,41 @@ def test_a_camera_facing_only_a_plain_wall_is_scored_and_not_called_blurry():
     assert result.evidence["n_skipped"] == 0
 
 
+def test_detail_ratios_drop_with_blur_and_ignore_dimming():
+    """The ratio tells a lens out of focus from a view that is only dimmer."""
+
+    disc = _gray_disc()
+    [sharp, dimmed, blurred] = [
+        sharpness_score(
+            stream_context(_with_payload([numpy.dstack([frame] * 3)] * 30))
+        ).evidence["detail_ratios"]
+        for frame in (disc, (disc * 0.5).astype(numpy.uint8), _gray_disc(9))
+    ]
+
+    assert len(sharp) == len(dimmed) == len(blurred) == 10
+    assert dimmed == pytest.approx(sharp, rel=0.05)
+    assert max(blurred) < min(sharp) / 10
+
+
+def test_a_full_scan_gives_the_detail_ratios_of_a_sampled_read():
+    """Cameras compare alike however many frames the scan summarizes."""
+
+    stream = _part_soft(300, [(100, 200)])
+
+    sampled = sharpness_score(stream_context(stream)).evidence["detail_ratios"]
+    full = sharpness_score(_every_frame(stream)).evidence["detail_ratios"]
+
+    assert len(set(sampled)) == 2
+    assert full == sampled
+
+
 def test_a_frame_too_small_for_coarse_detail_is_never_plain():
     """Under 3 blocks a side nothing tells a wall from a blur, so the floor holds."""
 
     result = sharpness_score(stream_context(_with_payload([_plain_wall(20)] * 30)))
 
     assert (result.value, result.evidence["n_plain"]) == (0.0, 0)
+    assert result.evidence["detail_ratios"] == []
 
 
 def _gray_frames(kind: str) -> list:

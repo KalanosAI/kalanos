@@ -2035,6 +2035,11 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     A nearly plain surface in focus can score that low too,
     so a range tells where to look and does not change the value.
 
+    `detail_ratios` in the evidence holds, for each frame a sampled read would measure
+    that is neither dark, blank nor without coarse detail,
+    its native Laplacian variance over its `_coarse_var`.
+    `kalanos.analysis.scoring.cameras` compares it across episodes.
+
     Parameters
     ----------
     ctx : StreamContext
@@ -2082,12 +2087,18 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     scores = [0.0 if frames.laplacian[j] < floor else frames.loss[j] for j in kept]
 
     worst = min(range(len(scores)), key=scores.__getitem__)
+    sampled = set(frames.evidence_positions)
     evidence: dict[str, Any] = {
         "n_sampled": len(frames.loss),
         "n_skipped": len(frames.loss) - len(scores),
         "n_plain": len(plain),
         "n_frames": len(ctx.timestamps),
         "laplacian_var": float(numpy.median(frames.laplacian)),
+        "detail_ratios": [
+            float(f"{frames.laplacian[j] / frames.coarse[j]:.6g}")
+            for j in lit
+            if frames.summary[j] in sampled and frames.coarse[j] >= _MIN_COARSE_VAR
+        ],
         "min_loss": float(scores[worst]),
         "worst_index": int(frames.summary[kept[worst]]),
     }

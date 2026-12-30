@@ -64,19 +64,21 @@ if TYPE_CHECKING:
 # ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
-# The rules below are candidates, measured on lerobot/aloha_static_towel
-# (docs/METRICS.md, "Across episodes"), and not calibrated.
-# Below 5 episodes the quartiles miss injected blurs and dims on aloha.
+# The rules below are candidates, not calibrated; docs/METRICS.md, "Across episodes",
+# gives the measurements behind them.
+# Below 5 episodes the quartiles miss injected dims on lerobot/aloha_static_towel.
 _MIN_EPISODES = 5
-# Tukey's fence; on its own it held a false positive in about one aloha window in eight.
+# Tukey's fence, which on its own flags clean episodes, so each rule adds a gap.
 _IQR_FENCE = 1.5
-# A blur outlier must also sit at or below this share of the camera's median variance,
-# which removed every false positive on aloha and kept every injected 3x3 blur.
+# A blur outlier must also sit at or below this share of the camera's median ratio.
 _BLUR_GAP = 0.5
+# Candidate: an episode takes part in the blur comparison
+# once this many of its frames have coarse detail to compare their fine detail with.
+_MIN_DETAIL_FRAMES = 3
 # A camera is dark or white when at least this share of its pixels is crushed or clipped
 # in every compared episode.
 _TRAIT_SHARE = 0.5
-# Raw Laplacian variance of a flat frame is 0, which has no logarithm.
+# A frame with no fine detail at all has a ratio of 0, which has no logarithm.
 _LOG_FLOOR = 1e-6
 # Candidate: a frame is also corrupt when its noise statistic is this many times
 # its camera's median across the dataset, and at least `_RELATIVE_FLOOR`.
@@ -432,6 +434,12 @@ def _sample(episode_id: str, stream: GradedStream) -> CameraSample:
         source_field=stream.source_field,
         source_path=stream.source_path,
         laplacian_var=float(variance) if variance is not None else None,
+        detail_ratios=tuple(
+            float(ratio)
+            for ratio in (
+                sharpness.evidence.get("detail_ratios", ()) if sharpness else ()
+            )
+        ),
         exposure_level=level.value if level else None,
         dark_share=level.evidence.get("dark_share") if level else None,
         bright_share=level.evidence.get("bright_share") if level else None,
@@ -710,6 +718,9 @@ def compare_cameras(
 
     An episode is flagged when its camera is markedly blurrier,
     or darker or brighter, than the same camera in the other episodes.
+    Blur compares each frame's fine detail with its own coarse detail,
+    which an unfocused lens keeps and a plain surface lacks,
+    so a view with little in it is not taken for a blurred one.
     A camera is compared only once at least `_MIN_EPISODES` of its episodes
     have the value.
     An episode is also flagged when its camera's sampled frames hash identically
@@ -743,7 +754,12 @@ def compare_cameras(
     findings: list[Finding] = []
     for key, by_episode in cameras.items():
         members = list(by_episode.values())
-        blurred = [(s, s.laplacian_var) for s in members if s.laplacian_var is not None]
+        variances = [s.laplacian_var for s in members if s.laplacian_var is not None]
+        blurred = [
+            (s, _median(list(s.detail_ratios)))
+            for s in members
+            if len(s.detail_ratios) >= _MIN_DETAIL_FRAMES
+        ]
         exposed = [
             (s, s.exposure_level) for s in members if s.exposure_level is not None
         ]
@@ -760,14 +776,13 @@ def compare_cameras(
 
         # Step 2: blur, on the low side only.
         if blur_median is not None and len(blurred) >= _MIN_EPISODES:
-            # Raw variance is skewed upwards; on aloha its fences raised 2 false
-            # positives over 50 clean episodes, and the log scale none.
+            # A variance ratio is skewed upwards, so its fences sit on the log scale.
             _center, low, high = _fences(
                 [math.log(max(v, _LOG_FLOOR)) for _s, v in blurred]
             )
             ceiling = _BLUR_GAP * blur_median
-            for sample, variance in blurred:
-                if math.log(max(variance, _LOG_FLOOR)) >= low or variance > ceiling:
+            for sample, ratio in blurred:
+                if math.log(max(ratio, _LOG_FLOOR)) >= low or ratio > ceiling:
                     continue
                 blur_outliers.append(sample.episode_id)
                 findings.append(
@@ -775,13 +790,14 @@ def compare_cameras(
                         sample,
                         key,
                         metric_id="vision.blur_vs_camera",
-                        value=variance,
-                        unit="variance",
+                        value=ratio,
+                        unit="ratio",
                         evidence={
                             "n_episodes": len(blurred),
                             "camera_median": blur_median,
                             "fences": [math.exp(low), math.exp(high)],
                             "gap": _BLUR_GAP,
+                            "laplacian_var": sample.laplacian_var,
                         },
                         grades_vision=grades_vision,
                     )
@@ -856,7 +872,7 @@ def compare_cameras(
                     if short
                     else None
                 ),
-                laplacian_var=blur_median,
+                laplacian_var=_median(variances) if variances else None,
                 exposure_level=level_median,
                 trait=trait,
                 blur_outliers=blur_outliers,

@@ -51,6 +51,9 @@ class CameraSample(BaseModel):
         The stream's own, for the findings and the camera's summary.
     laplacian_var : float or None
         The computed sharpness evidence, `None` when sharpness did not compute.
+    detail_ratios : tuple[float, ...]
+        The sharpness evidence's fine over coarse detail of each frame that has both,
+        empty when sharpness did not compute.
     exposure_level : float or None
         The computed exposure level, `None` when it did not compute.
     dark_share, bright_share : float or None
@@ -85,6 +88,7 @@ class CameraSample(BaseModel):
     dark_share: float | None
     bright_share: float | None
     luma: tuple[str, ...] | None
+    detail_ratios: tuple[float, ...] = ()
     corrupt_share: float | None = None
     corrupt_bad: tuple[int, ...] = ()
     corrupt_median: float | None = None
