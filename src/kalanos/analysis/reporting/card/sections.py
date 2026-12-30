@@ -805,32 +805,40 @@ def _freeze_start(members: list[Finding], times: bool = True) -> str:
     return f" from {where}"
 
 
-def _soft_start(members: list[Finding], times: bool = True) -> str:
-    """Say when sharpness is first low among one Findings row's members.
+def _range_start(members: list[Finding], metric_id: str, times: bool = True) -> str:
+    """Say when one metric's finding first happens among one Findings row's members.
 
     Parameters
     ----------
     members : list[Finding]
         Every finding of the row, in report order.
+    metric_id : str
+        The metric whose findings give the range.
     times : bool
         Whether to give the time range at all.
 
     Returns
     -------
     str
-        ` at <start>-<end> s` for one low-sharpness finding with one range,
+        ` at <start>-<end> s` for one finding with one range,
         or `, first at <start>-<end> s` when there are more of either.
+        A finding that counts more stretches than it gives ranges, in `n_stretches`,
+        has more than one.
         Empty when `times` is unset or no finding has a range,
-        as in a report without a full frame scan.
+        as low sharpness has none without a full frame scan.
     """
 
     if not times:
         return ""
-    soft = [f for f in members if f.metric_id == "vision.sharpness_score"]
-    for finding in soft:
+    found = [f for f in members if f.metric_id == metric_id]
+    for finding in found:
         first_range = _first_range(finding.evidence)
         if first_range is not None:
-            single = len(soft) == 1 and len(finding.evidence["runs_s"]) == 1
+            single = (
+                len(found) == 1
+                and len(finding.evidence["runs_s"]) == 1
+                and finding.evidence.get("n_stretches", 1) == 1
+            )
             return f" at {first_range}" if single else f", first at {first_range}"
     return ""
 
@@ -843,19 +851,23 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     members : list[Finding]
         Every finding of the row, in report order.
     times : bool
-        Whether the repeated-frames and low-sharpness labels carry a time range.
+        Whether the repeated-frames, low-sharpness and missing-samples labels
+        carry a time range.
 
     Returns
     -------
     list[str]
         The distinct metric labels, the repeated-frames one carrying
-        where its freeze starts and the low-sharpness one when it is first low.
+        where its freeze starts, and the low-sharpness and missing-samples ones when.
     """
 
     # Computed once per row, since a row can hold a finding per episode.
     starts = {
         "vision.frozen_frame_pct": _freeze_start(members, times),
-        "vision.sharpness_score": _soft_start(members, times),
+        "vision.sharpness_score": _range_start(
+            members, "vision.sharpness_score", times
+        ),
+        "timing.sample_gaps": _range_start(members, "timing.sample_gaps", times),
     }
     return _distinct(
         [

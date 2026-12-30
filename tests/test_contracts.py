@@ -50,6 +50,7 @@ BUILT_IN_DEFECTS: dict[str, Defect | None] = {
     "dt_jitter_ms": Defect.JITTER,
     "monotonic_violations": Defect.REPEATED_TIMESTAMPS,
     "drop_rate": Defect.DROPOUT,
+    "sample_gaps": Defect.DROPOUT,
     "missing_pct": Defect.NULLS,
     "flatline_pct": Defect.STUCK_CHANNEL,
     "spike_pct": Defect.SPIKE,

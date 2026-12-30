@@ -688,3 +688,42 @@ def test_streams_on_one_timestamp_column_raise_one_order_finding(tmp_path):
     assert {entry["stream"] for entry in finding.evidence["shared_by"]} == {
         stream.taxonomy_type for stream in repeated
     } - {finding.stream}
+
+
+def test_a_gap_in_one_lerobot_episode_sends_it_alone_to_review(tmp_path):
+    """Verify streams on one timestamp column raise one missing-samples finding.
+
+    Episode 0's timestamps jump by 1 s halfway, as if 1 s of rows had been lost.
+    """
+
+    root = tmp_path / "lerobot"
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    data = root / "data" / "chunk-000" / "file-000.parquet"
+    frame = pl.read_parquet(data)
+    first_episode = (frame["episode_index"] == 0).arg_true()
+    stamps = frame["timestamp"].to_list()
+    for row in first_episode[len(first_episode) // 2 :]:
+        stamps[row] += 1.0
+    frame.with_columns(
+        pl.Series("timestamp", stamps, dtype=frame["timestamp"].dtype)
+    ).write_parquet(data)
+
+    report = _grade(root)
+
+    [finding] = [f for f in report.findings if f.metric_id == "timing.sample_gaps"]
+    episode = next(e for e in report.episodes if e.id.endswith("episode_000000"))
+    assert finding.episode_id == episode.id
+    assert finding.consequence == "review"
+    assert finding.evidence["recording_during_longest_gap"] == []
+    [gap] = finding.evidence["gaps"]
+    assert gap["end_row"] == len(first_episode) // 2
+    affected = {
+        stream.taxonomy_type
+        for stream in episode.streams
+        if stream.metrics["sample_gaps"].value == 1
+        or (stream.metrics["sample_gaps"].value or 0) > 1
+    }
+    assert len(affected) >= 2
+    assert {entry["stream"] for entry in finding.evidence["shared_by"]} == affected - {
+        finding.stream
+    }

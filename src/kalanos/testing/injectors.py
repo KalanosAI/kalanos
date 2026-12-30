@@ -366,6 +366,7 @@ def stream_context(
     episode_streams: Sequence[Stream] | None = None,
     full_frame_scan: bool = False,
     simulated: bool = False,
+    nominal_rate_hz: float | None = None,
 ) -> StreamContext:
     """Wrap a Stream in the context a stream-level metric function is handed.
 
@@ -379,6 +380,7 @@ def stream_context(
         episode_streams=list(episode_streams) if episode_streams is not None else None,
         full_frame_scan=full_frame_scan,
         simulated=simulated,
+        nominal_rate_hz=nominal_rate_hz,
     )
 
 

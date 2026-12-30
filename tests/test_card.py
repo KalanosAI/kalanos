@@ -59,7 +59,7 @@ from helpers import (
 
 @pytest.fixture(scope="module")
 def csv_report() -> Report:
-    """The CSV fixture graded under the default scope: one passing episode."""
+    """The CSV fixture graded under the default scope: one episode in review."""
 
     return grade(CSV_FIXTURE)
 
@@ -263,6 +263,20 @@ def _soft(report: Report, episode_id: str, runs_s: list | None = None) -> Findin
     )
 
 
+def _missing(report: Report, episode_id: str, stretches: int = 1) -> Finding:
+    """A missing-samples finding on `episode_id` with that many gaps."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"missing-{episode_id}",
+            "metric_id": "timing.sample_gaps",
+            "family": "timing",
+            "episode_id": episode_id,
+            "evidence": {"n_stretches": stretches, "runs_s": [[3.9, 5.0]]},
+        }
+    )
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -344,7 +358,9 @@ def test_a_coverage_gap_reads_as_a_gap_and_never_as_zero(csv_report):
 
 
 def test_needs_attention_is_absent_when_every_episode_passes(csv_report):
-    assert "Needs attention" not in render_terminal(csv_report)
+    report = _flagged(csv_report, ("ep", EligibilityStatus.PASS, 90.0))
+
+    assert "Needs attention" not in render_terminal(report)
 
 
 def test_needs_attention_lists_each_episode_in_review(vision_report):
@@ -1326,6 +1342,32 @@ def test_a_low_sharpness_row_too_wide_for_its_time_keeps_the_consequence(
 
     [row] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
     assert row.endswith("low sharpness  review")
+
+
+@pytest.mark.parametrize(
+    ("stretches", "expected"),
+    [
+        ([1], "1 episode - missing samples at 3.90-5.00 s  review"),
+        ([4], "1 episode - missing samples, first at 3.90-5.00 s  review"),
+        ([1, 1], "2 episodes - missing samples, first at 3.90-5.00 s  review"),
+    ],
+    ids=["one gap", "several gaps", "two findings"],
+)
+def test_a_missing_samples_row_says_when(vision_report, stretches, expected):
+    ids = [e.id for e in vision_report.episodes]
+    report = vision_report.model_copy(
+        update={
+            "findings": [
+                _missing(vision_report, ids[i], n) for i, n in enumerate(stretches)
+            ]
+        }
+    )
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert expected in wide
+
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith("missing samples  review")
 
 
 def test_a_sampled_low_sharpness_finding_points_to_the_full_scan(vision_report):

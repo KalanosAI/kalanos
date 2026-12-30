@@ -14,9 +14,20 @@ Uniformity alone neither proves generation nor disproves measured capture time.
 
 # Built-in
 import statistics
+from typing import Any
+
+# External
+import polars as pl
 
 # Internal
-from kalanos.analysis.clocks import clock_evidence, samples
+from kalanos.analysis.clocks import (
+    SampleGap,
+    SampleGaps,
+    clock_evidence,
+    find_sample_gaps,
+    samples,
+)
+from kalanos.analysis.inference.regularity import TOLERANCE_FRACTION
 from kalanos.analysis.metrics.registry import metric
 from kalanos.analysis.metrics.results import STATIC_REASON, not_applicable
 from kalanos.analysis.models.domain import ClockInfo
@@ -36,11 +47,29 @@ from kalanos.analysis.models.metrics import (
 
 _UNGRADED_REASON = "grading needs policy thresholds, which this stage does not read"
 _RECORDED_REASON = "recorded timeline diagnostic; does not certify acquisition timing"
+_UNKNOWN_UNITS_REASON = "timestamp units are unknown; cannot measure cadence in seconds"
+
+# Missing samples request review when this many in a row are missing
+# and together they cover this long.
+_REVIEW_MISSING = 3
+_REVIEW_MISSING_S = 0.1
+# So does any gap this long, whatever the rate.
+_REVIEW_GAP_S = 1.0
+# So does this share of the samples missing within one window.
+# Candidates, like the tolerance below: none is confirmed on labelled recordings.
+_WINDOW_S = 10.0
+_WINDOW_SHARE = 0.05
+# Absorbs rounded timestamps: 3 missing samples at 30 Hz cover exactly 0.1 s.
+_LIMIT_TOLERANCE = 0.02
+
+# The most gaps, and the most other streams, one result lists.
+_LISTED_GAPS = 100
+_LISTED_STREAMS = 5
 
 # Metrics whose findings on streams that read one timestamp column are one defect,
 # so the report keeps one finding for them per episode.
 # Bare names, since the policy picks the family.
-ONE_FINDING_PER_CLOCK = frozenset({"monotonic_violations"})
+ONE_FINDING_PER_CLOCK = frozenset({"monotonic_violations", "sample_gaps"})
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -63,7 +92,7 @@ def _cadence(ctx: StreamContext, *, acquisition: bool, kind: str) -> MetricResul
             "evidence for capture time is required"
         )
     if not reason and (info.native_unit == "unknown" or not data.seconds):
-        reason = "timestamp units are unknown; cannot measure cadence in seconds"
+        reason = _UNKNOWN_UNITS_REASON
     if not reason and data.invalid_rows:
         reason = "invalid timestamps prevent a whole-stream cadence estimate"
     if not reason and len(data.gaps) < (4 if kind == "spread" else 1):
@@ -217,6 +246,195 @@ def monotonic_violations(ctx: StreamContext) -> MetricResult:
     return MetricResult(
         value=float(len(offending)),
         unit="count",
+        status=MetricStatus.REPORT_ONLY,
+        evidence=evidence,
+    )
+
+
+def _worst_window(
+    found: SampleGaps, first_s: float
+) -> tuple[int, dict[str, float | int]]:
+    """Find the window of `_WINDOW_S` with the most missing samples.
+
+    Parameters
+    ----------
+    found : SampleGaps
+        A stream's gaps, at least one.
+    first_s : float
+        The time the recording starts at, which the window does not precede.
+
+    Returns
+    -------
+    tuple[int, dict]
+        How many samples are missing in it, and its evidence:
+        its times, that count and the share of its expected samples.
+    """
+
+    worst, end_s = 0, 0.0
+    first, held = 0, 0
+    for gap in found.gaps:
+        held += gap.n_missing
+        while found.gaps[first].end_s <= gap.end_s - _WINDOW_S:
+            held -= found.gaps[first].n_missing
+            first += 1
+        if held > worst:
+            worst, end_s = held, gap.end_s
+    length = min(_WINDOW_S, found.duration_s)
+    start_s = max(first_s, end_s - length)
+    return worst, {
+        "start_s": round(start_s, 6),
+        "end_s": round(start_s + length, 6),
+        "n_missing": worst,
+        "missing_share": worst * found.interval_s / length,
+    }
+
+
+def _recording_during(
+    ctx: StreamContext, start_s: float, end_s: float
+) -> list[str] | None:
+    """Name the episode's other streams with a sample in a time range.
+
+    Parameters
+    ----------
+    ctx : StreamContext
+        The stream with the gap, and its episode's streams.
+    start_s, end_s : float
+        The range, both ends included.
+
+    Returns
+    -------
+    list[str] or None
+        The first `_LISTED_STREAMS` source fields by name,
+        or `None` when no clock is known to be shared with this stream's.
+    """
+
+    info = ctx.stream.clock_info
+    if ctx.episode_streams is None or info is None or info.domain is None:
+        return None
+    names = {
+        other.source_field
+        for other in ctx.episode_streams
+        if other.source_field not in (None, ctx.stream.source_field)
+        and other.clock_info is not None
+        and other.clock_info.domain == info.domain
+        and other.timestamps.cast(pl.Float64).round(6).is_between(start_s, end_s).any()
+    }
+    return sorted(name for name in names if name is not None)[:_LISTED_STREAMS]
+
+
+@metric(
+    level=Level.STREAM,
+    family=Family.TIMING,
+    requires=Requires(),
+    label="missing samples",
+)
+def sample_gaps(ctx: StreamContext) -> MetricResult:
+    """Missing samples on the recorded timeline, against the limits for review.
+
+    The value is the ratio to the nearest limit: 0 without a gap, 1 at a limit.
+    It says nothing about why the samples are missing,
+    and a rate the samples do not keep makes the count unknown.
+    A static stream is not applicable: it has no rate.
+    """
+    if ctx.stream.is_static:
+        return not_applicable(STATIC_REASON, inapplicable=True)
+    data = samples(ctx.stream)
+    info = ctx.stream.clock_info or ClockInfo.from_legacy(ctx.stream.clock)
+    declared = ctx.nominal_rate_hz
+    evidence: dict[str, Any] = {
+        **clock_evidence(ctx.stream, data),
+        "measurement_scope": "recorded_timeline",
+        "timestamp_field": info.source_field,
+    }
+    interval = statistics.median(data.gaps) if data.gaps else 0.0
+    keeps_declared = declared is not None and (
+        abs(interval * declared - 1) <= TOLERANCE_FRACTION
+    )
+    reason = data.reason
+    if not reason and (info.native_unit == "unknown" or not data.seconds):
+        reason = _UNKNOWN_UNITS_REASON
+    if not reason and data.invalid_rows:
+        reason = "invalid timestamps prevent counting missing samples"
+    if not reason and data.n_samples < 5:
+        reason = "fewer than five valid samples"
+    if not reason and interval <= 0:
+        reason = "the median interval is not positive, so no rate can be measured"
+    if not reason and not ctx.is_regular and not keeps_declared:
+        reason = "no steady sampling rate, so missing samples cannot be counted"
+        if declared is not None:
+            reason += (
+                f"; the median interval does not match the declared {declared:g} Hz"
+            )
+    if reason:
+        return MetricResult(
+            value=None,
+            unit=None,
+            status=MetricStatus.NOT_APPLICABLE,
+            evidence={**evidence, "reason": reason},
+        )
+
+    found = find_sample_gaps(data)
+    n_missing = sum(gap.n_missing for gap in found.gaps)
+    expected = data.n_samples + n_missing
+    evidence.update(
+        expected_interval_s=interval,
+        declared_rate_hz=declared,
+        observed_samples=data.n_samples,
+        missing_samples=n_missing,
+        expected_samples=expected,
+        missing_share=n_missing / expected,
+        n_stretches=len(found.gaps),
+        longest_gap_s=0.0,
+        ungraded_reason=_UNGRADED_REASON,
+    )
+    value = 0.0
+    if found.gaps:
+
+        def length(gap: SampleGap) -> float:
+            return gap.end_s - gap.start_s
+
+        longest = max(found.gaps, key=length)
+        in_window, window = _worst_window(found, data.start_s or 0.0)
+        value = max(
+            *(
+                min(
+                    gap.n_missing / _REVIEW_MISSING,
+                    gap.n_missing * interval / _REVIEW_MISSING_S,
+                )
+                for gap in found.gaps
+            ),
+            length(longest) / _REVIEW_GAP_S,
+            min(in_window / _REVIEW_MISSING, window["missing_share"] / _WINDOW_SHARE),
+        )
+        if 1 - _LIMIT_TOLERANCE <= value < 1:
+            value = 1.0
+
+        # Rounded, so streams on one timeline give equal evidence.
+        def described(gap: SampleGap) -> dict[str, float | int]:
+            return {
+                "start_s": round(gap.start_s, 6),
+                "end_s": round(gap.end_s, 6),
+                "gap_s": round(length(gap), 6),
+                "missing_from_s": round(gap.start_s + interval, 6),
+                "missing_to_s": round(gap.end_s - interval, 6),
+                "n_missing": gap.n_missing,
+                "end_row": gap.end_row,
+            }
+
+        where = described(longest)
+        evidence.update(
+            longest_gap_s=where["gap_s"],
+            gaps=[described(gap) for gap in found.gaps[:_LISTED_GAPS]],
+            gaps_truncated=len(found.gaps) > _LISTED_GAPS,
+            runs_s=[[where["start_s"], where["end_s"]]],
+            worst_window=window,
+            recording_during_longest_gap=_recording_during(
+                ctx, where["missing_from_s"], where["missing_to_s"]
+            ),
+        )
+    return MetricResult(
+        value=value,
+        unit="of review limit",
         status=MetricStatus.REPORT_ONLY,
         evidence=evidence,
     )

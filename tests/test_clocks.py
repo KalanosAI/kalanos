@@ -24,8 +24,10 @@ from kalanos.analysis.adapters.hdf5 import Hdf5Adapter
 from kalanos.analysis.adapters.lerobot.v2 import LeRobotV2Adapter
 from kalanos.analysis.adapters.lerobot.v3 import LeRobotV3Adapter
 from kalanos.analysis.adapters.mcap.adapter import McapAdapter
+from kalanos.analysis.clocks import find_sample_gaps, samples
 from kalanos.analysis.execution import use_tier
 from kalanos.analysis.metrics.registry import run_stream_metrics
+from kalanos.analysis.metrics.timing import sample_gaps
 from kalanos.analysis.models.domain import (
     Clock,
     ClockInfo,
@@ -40,7 +42,9 @@ from kalanos.analysis.models.metrics import MetricStatus, StreamContext
 from kalanos.analysis.models.provenance import ExecutionTier
 from kalanos.analysis.models.report import Report
 from kalanos.api import grade
+from kalanos.assets.policy import load_default_policy
 from kalanos.benchmark import benchmark_dataset
+from kalanos.testing import stream_context
 
 
 # ░█▀▀░█▀█░█▀█░█▀▀░▀█▀░█▀█░█▀█░▀█▀░█▀▀
@@ -97,6 +101,34 @@ def metrics(stream):
     return run_stream_metrics(
         StreamContext(stream=stream, is_regular=stream.is_regular)
     )
+
+
+def grid(hz, n, missing=()):
+    """`n` times at `hz` Hz, without the rows in `missing`."""
+
+    dropped = set(missing)
+    return [i / hz for i in range(n) if i not in dropped]
+
+
+def gap_result(values, *, regular=True, nominal_rate_hz=None, **clock):
+    """`sample_gaps` on one stream of times."""
+
+    return sample_gaps(
+        stream_context(
+            signal(values, regular=regular, **clock),
+            is_regular=regular,
+            nominal_rate_hz=nominal_rate_hz,
+        )
+    )
+
+
+def severity(result):
+    """The status the shipped bands give a `sample_gaps` result."""
+
+    band = load_default_policy().metrics["timing.sample_gaps"].thresholds["default"]
+    if result.value <= band.good:
+        return MetricStatus.GOOD
+    return MetricStatus.CRITICAL if result.value >= band.bad else MetricStatus.WARNING
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -529,3 +561,193 @@ def test_publication_and_log_origins_are_distinct_and_never_capture():
     assert ClockOrigin.PUBLISH.compatibility_clock == Clock.LOG
     assert ClockOrigin.PRESENTATION.compatibility_clock == Clock.UNKNOWN
     assert ClockOrigin.GENERATED.compatibility_clock == Clock.RECONSTRUCTED
+
+
+def test_a_one_second_gap_is_critical_and_says_what_is_missing():
+    result = gap_result(grid(30, 180, range(60, 90)))
+
+    assert severity(result) == MetricStatus.CRITICAL
+    assert result.evidence["missing_samples"] == 30
+    assert result.evidence["observed_samples"] == 150
+    assert result.evidence["expected_samples"] == 180
+    assert result.evidence["missing_share"] == pytest.approx(1 / 6)
+    assert result.evidence["longest_gap_s"] == pytest.approx(31 / 30, abs=1e-6)
+    [gap] = result.evidence["gaps"]
+    assert gap["start_s"] == pytest.approx(59 / 30, abs=1e-6)
+    assert gap["end_s"] == 3.0
+    assert gap["missing_from_s"] == 2.0
+    assert gap["missing_to_s"] == pytest.approx(89 / 30, abs=1e-6)
+    assert gap["end_row"] == 60
+    assert result.evidence["runs_s"] == [[gap["start_s"], gap["end_s"]]]
+
+
+@pytest.mark.parametrize("dtype", [pl.Float64, pl.Float32])
+def test_three_missing_samples_at_30_hz_reach_the_limit_despite_rounding(dtype):
+    values = pl.Series(grid(30, 180, range(72, 75)), dtype=dtype).to_list()
+
+    result = gap_result(values)
+
+    assert result.evidence["missing_samples"] == 3
+    assert severity(result) == MetricStatus.CRITICAL
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        grid(30, 180, [72]),
+        grid(200, 400, range(100, 105)),
+        grid(10, 20, [10]),
+        grid(30, 1800, range(60, 1800, 120)),
+    ],
+    ids=[
+        "one missing at 30 Hz",
+        "five missing in 25 ms",
+        "over 5% but one missing",
+        "fifteen missing over 60 s",
+    ],
+)
+def test_smaller_losses_only_warn(values):
+    assert severity(gap_result(values)) == MetricStatus.WARNING
+
+
+def test_repeated_small_gaps_within_ten_seconds_are_critical():
+    result = gap_result(grid(30, 1800, range(600, 900, 20)))
+
+    assert severity(result) == MetricStatus.CRITICAL
+    assert all(gap["n_missing"] == 1 for gap in result.evidence["gaps"])
+    assert result.evidence["worst_window"]["n_missing"] == 15
+    assert result.evidence["worst_window"]["missing_share"] == pytest.approx(0.05)
+
+
+def test_the_same_gap_reads_the_same_in_a_short_and_a_long_recording():
+    short, long = (gap_result(grid(10, n, range(40, 50))) for n in (100, 600))
+
+    assert severity(short) == severity(long) == MetricStatus.CRITICAL
+    assert short.evidence["gaps"] == long.evidence["gaps"]
+    assert short.evidence["gaps"][0]["gap_s"] == 1.1
+
+
+def test_a_one_second_gap_is_critical_with_fewer_than_three_missing():
+    result = gap_result(grid(1.5, 60, [30]))
+
+    assert result.evidence["missing_samples"] == 1
+    assert severity(result) == MetricStatus.CRITICAL
+
+
+def test_late_samples_are_not_missing():
+    values = grid(30, 180)
+    # Rows 60-71 wait out a 0.4 s stall, then arrive 1 ms apart.
+    for offset, row in enumerate(range(60, 72)):
+        values[row] = values[71] + (offset - 11) * 0.001
+
+    result = gap_result(values)
+
+    assert max(b - a for a, b in zip(values, values[1:], strict=False)) > 0.35
+    assert result.value == 0
+    assert "gaps" not in result.evidence
+
+
+def test_a_stall_that_loses_samples_counts_only_those():
+    values = grid(30, 180, range(60, 66))
+    # The six samples after the lost ones arrive in a burst.
+    for offset, row in enumerate(range(60, 66)):
+        values[row] = values[65] + (offset - 5) * 0.001
+
+    [gap] = find_sample_gaps(samples(signal(values))).gaps
+
+    assert gap.n_missing == 6
+    assert gap.end_row == 60
+
+
+@pytest.mark.parametrize("step", [-0.4, None], ids=["backwards", "repeated"])
+def test_a_wrong_stamp_loses_no_sample(step):
+    values = grid(30, 180)
+    values[90] = values[89] if step is None else values[90] + step
+
+    result = gap_result(values)
+
+    assert result.value == 0
+    assert result.evidence["missing_samples"] == 0
+
+
+def test_an_unsteady_stream_needs_a_declared_rate():
+    values = grid(30, 300, range(4, 300, 5))
+
+    unknown = gap_result(values, regular=False)
+    declared = gap_result(values, regular=False, nominal_rate_hz=30)
+
+    assert unknown.status == MetricStatus.NOT_APPLICABLE
+    assert "no steady sampling rate" in unknown.evidence["reason"]
+    assert severity(declared) == MetricStatus.CRITICAL
+    assert declared.evidence["declared_rate_hz"] == 30
+
+
+def test_a_declared_rate_the_samples_do_not_keep_is_not_used():
+    result = gap_result(grid(15, 100), regular=False, nominal_rate_hz=30)
+
+    assert result.status == MetricStatus.NOT_APPLICABLE
+    assert "declared 30 Hz" in result.evidence["reason"]
+
+
+def test_a_steady_stream_at_half_its_declared_rate_has_no_gap():
+    assert gap_result(grid(15, 100), nominal_rate_hz=30).value == 0
+
+
+@pytest.mark.parametrize("hz", [10, 20])
+def test_a_clean_stream_has_no_gap(hz):
+    result = gap_result(grid(hz, 200))
+
+    assert result.value == 0
+    assert result.evidence["missing_share"] == 0
+    assert "runs_s" not in result.evidence
+
+
+@pytest.mark.parametrize(
+    ("values", "clock", "reason"),
+    [
+        ([0, 1, None, 3, 4, 5], {}, "invalid timestamps"),
+        ([0, 1, 2, 3], {}, "fewer than five"),
+        ([0, 0, 0, 0, 1], {}, "median interval"),
+        ([0, 1, 2, 3, 4], {"native_unit": "unknown"}, "units are unknown"),
+        (
+            [0, 1, 2, 3, 4],
+            {"order": SourceOrder(preserved=False)},
+            "source row order",
+        ),
+    ],
+)
+def test_gaps_are_not_counted_without_usable_times(values, clock, reason):
+    result = gap_result(values, **clock)
+
+    assert result.status == MetricStatus.NOT_APPLICABLE
+    assert reason in result.evidence["reason"]
+
+
+def test_gap_times_start_at_the_first_source_row_of_a_sorted_view():
+    recorded = grid(10, 100, range(40, 50))
+    # The second row is stamped before the first, so a sorted view swaps them.
+    recorded[1] = -0.05
+    view = sorted(range(len(recorded)), key=recorded.__getitem__)
+    order = SourceOrder(
+        preserved=False, original_index=view, transform="sorted_by_timestamp"
+    )
+
+    sorted_view = gap_result([recorded[row] for row in view], order=order)
+
+    assert sorted_view.evidence["gaps"] == gap_result(recorded).evidence["gaps"]
+
+
+def test_the_worst_window_stays_inside_a_short_recording():
+    window = gap_result(grid(30, 180, range(60, 90))).evidence["worst_window"]
+
+    assert window["start_s"] == 0
+    assert window["end_s"] == pytest.approx(179 / 30, abs=1e-6)
+    assert window["n_missing"] == 30
+
+
+def test_many_gaps_are_listed_up_to_a_limit():
+    result = gap_result(grid(10, 1300, range(5, 1300, 10)))
+
+    assert result.evidence["n_stretches"] == 130
+    assert len(result.evidence["gaps"]) == 100
+    assert result.evidence["gaps_truncated"] is True

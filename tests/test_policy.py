@@ -70,6 +70,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "timing.effective_hz":                 5,
     "timing.dt_jitter_ms":                 3,
     "timing.drop_rate":                    4,
+    "timing.sample_gaps":                  0,
     "timing.recorded_hz":                  1,
     "timing.recorded_dt_spread_ms":        1,
     "timing.recorded_drop_estimate":       2,
@@ -266,6 +267,10 @@ def test_the_default_policy_bands_match_the_documented_numbers():
     band = _entry(policy, "effective_hz").thresholds["default"]
     assert band.good == pytest.approx(0.10)
     assert band.bad == pytest.approx(0.25)
+
+    band = _entry(policy, "sample_gaps").thresholds["default"]
+    assert band.good == pytest.approx(0.001)
+    assert band.bad == pytest.approx(1.0)
 
     band = _entry(policy, "missing_pct").thresholds["default"]
     assert band.good == pytest.approx(0.5)

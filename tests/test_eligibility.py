@@ -54,7 +54,7 @@ from kalanos.api import grade
 from kalanos.cli import app
 
 # Local
-from helpers import CSV_FIXTURE, no_gate_policy
+from helpers import CSV_FIXTURE, MCAP_FIXTURE, no_gate_policy
 from helpers import write_spiked_arm as _write_arm
 
 
@@ -207,14 +207,15 @@ def test_review_findings_is_written_and_read_back():
     assert EpisodeEligibility.model_validate(dumped).review_findings == 2
 
 
-def test_a_written_report_carries_review_findings():
+@pytest.mark.parametrize(("fixture", "count"), [(CSV_FIXTURE, 1), (MCAP_FIXTURE, 0)])
+def test_a_written_report_carries_review_findings(fixture, count):
     """Every episode in a graded report's JSON holds the count, 0 included."""
 
-    written = json.loads(render_json(grade(CSV_FIXTURE)))
+    written = json.loads(render_json(grade(fixture)))
 
     assert written["episodes"]
     assert all(
-        episode["eligibility"]["review_findings"] == 0
+        episode["eligibility"]["review_findings"] == count
         for episode in written["episodes"]
     )
 
