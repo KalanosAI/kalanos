@@ -358,16 +358,53 @@ def test_a_brief_blur_is_not_reported():
     assert findings == []
 
 
-def test_a_view_with_little_in_it_is_not_a_blurred_one():
-    """A plain surface lowers the variance and keeps the ratio, and is not flagged."""
+@pytest.mark.parametrize("grades_vision", [True, False])
+def test_a_view_with_little_detail_is_a_warning(grades_vision):
+    """A low variance with a usual ratio is a plain view or a heavy blur: no review."""
 
     variances = [*CLEAN_VARIANCES]
     variances[3] = 5.0
 
-    summaries, findings = _compare(_camera(variances, CLEAN_LEVELS), grades_vision=True)
+    summaries, findings = _compare(
+        _camera(variances, CLEAN_LEVELS), grades_vision=grades_vision
+    )
 
-    assert findings == []
+    [low] = findings
+    assert (low.metric_id, low.episode_id) == (
+        "vision.low_detail_vs_camera",
+        "episode_3",
+    )
+    assert (low.severity.value, low.consequence.value) == ("warning", "report_only")
+    assert (low.value, low.unit) == (5.0, "variance")
+    assert summaries[0].blur_outliers == []
     assert summaries[0].laplacian_var == pytest.approx(numpy.median(variances))
+
+
+@pytest.mark.parametrize(
+    ("ratios", "metric_id"),
+    [
+        ([0.015] * 10, "vision.blur_vs_camera"),
+        ([0.147] * 5 + [0.015] * 5, "vision.partial_blur_vs_camera"),
+    ],
+)
+def test_a_blur_finding_replaces_the_low_detail_warning(ratios, metric_id):
+    """An episode already reported for blur is not reported for low detail too."""
+
+    episodes = [
+        _episode(
+            index,
+            _stream(
+                5.0 if index == 3 else variance,
+                90.0,
+                ratios=ratios if index == 3 else [CLEAN_RATIOS[index]] * 10,
+            ),
+        )
+        for index, variance in enumerate(CLEAN_VARIANCES)
+    ]
+
+    _summaries, findings = _compare(episodes, grades_vision=True)
+
+    assert [(f.metric_id, f.episode_id) for f in findings] == [(metric_id, "episode_3")]
 
 
 def test_an_episode_blurred_on_every_camera_is_flagged_on_each():
