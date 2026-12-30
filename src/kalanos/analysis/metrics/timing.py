@@ -27,7 +27,11 @@ from kalanos.analysis.clocks import (
     find_sample_gaps,
     samples,
 )
-from kalanos.analysis.inference.regularity import TOLERANCE_FRACTION
+from kalanos.analysis.inference.regularity import (
+    TOLERANCE_FRACTION,
+    entity_split_gaps,
+    regularity,
+)
 from kalanos.analysis.metrics.registry import metric
 from kalanos.analysis.metrics.results import STATIC_REASON, not_applicable
 from kalanos.analysis.models.domain import ClockInfo
@@ -48,6 +52,7 @@ from kalanos.analysis.models.metrics import (
 _UNGRADED_REASON = "grading needs policy thresholds, which this stage does not read"
 _RECORDED_REASON = "recorded timeline diagnostic; does not certify acquisition timing"
 _UNKNOWN_UNITS_REASON = "timestamp units are unknown; cannot measure cadence in seconds"
+_PLANNED_REASON = "timestamps are when planned points are due, not recorded samples"
 
 # Missing samples request review when this many in a row are missing
 # and together they cover this long.
@@ -281,8 +286,9 @@ def _worst_window(
     Returns
     -------
     tuple[int, dict]
-        How many samples are missing in it, and its evidence:
-        its times, that count and the share of its expected samples.
+        How many samples are missing in the gaps that end in it, and its evidence:
+        its times, that count and the share of its expected samples,
+        neither above what the window holds when a gap starts before it.
     """
 
     worst, end_s = 0, 0.0
@@ -299,8 +305,8 @@ def _worst_window(
     return worst, {
         "start_s": round(start_s, 6),
         "end_s": round(start_s + length, 6),
-        "n_missing": worst,
-        "missing_share": worst * found.interval_s / length,
+        "n_missing": min(worst, round(length / found.interval_s)),
+        "missing_share": min(1.0, worst * found.interval_s / length),
     }
 
 
@@ -332,6 +338,7 @@ def _recording_during(
         if other.source_field not in (None, ctx.stream.source_field)
         and other.clock_info is not None
         and other.clock_info.domain == info.domain
+        and not other.is_planned
         and other.timestamps.cast(pl.Float64).round(6).is_between(start_s, end_s).any()
     }
     return sorted(name for name in names if name is not None)[:_LISTED_STREAMS]
@@ -350,9 +357,12 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
     It says nothing about why the samples are missing,
     and a rate the samples do not keep makes the count unknown.
     A static stream is not applicable: it has no rate.
+    Neither is a planned one: its times are not when samples were recorded.
     """
     if ctx.stream.is_static:
         return not_applicable(STATIC_REASON, inapplicable=True)
+    if ctx.stream.is_planned:
+        return not_applicable(_PLANNED_REASON, inapplicable=True)
     data = samples(ctx.stream)
     info = ctx.stream.clock_info or ClockInfo.from_legacy(ctx.stream.clock)
     declared = ctx.nominal_rate_hz
@@ -365,6 +375,10 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
     keeps_declared = declared is not None and (
         abs(interval * declared - 1) <= TOLERANCE_FRACTION
     )
+    # A tabular file's regularity pools every instance, so the stream's own counts too.
+    steady = ctx.is_regular and (
+        regularity(entity_split_gaps([ctx.stream.timestamps.to_list()])).is_regular
+    )
     reason = data.reason
     if not reason and (info.native_unit == "unknown" or not data.seconds):
         reason = _UNKNOWN_UNITS_REASON
@@ -374,7 +388,7 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
         reason = "fewer than five valid samples"
     if not reason and interval <= 0:
         reason = "the median interval is not positive, so no rate can be measured"
-    if not reason and not ctx.is_regular and not keeps_declared:
+    if not reason and not steady and not keeps_declared:
         reason = "no steady sampling rate, so missing samples cannot be counted"
         if declared is not None:
             reason += (

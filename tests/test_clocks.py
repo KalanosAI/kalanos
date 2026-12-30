@@ -745,6 +745,34 @@ def test_the_worst_window_stays_inside_a_short_recording():
     assert window["n_missing"] == 30
 
 
+def test_the_worst_window_counts_no_more_than_it_holds():
+    """A 60 s outage fills the 10 s window that ends with it."""
+
+    window = gap_result(grid(10, 1200, range(100, 700))).evidence["worst_window"]
+
+    assert window["n_missing"] == 100
+    assert window["missing_share"] == 1
+
+
+def test_an_uneven_device_is_not_judged_by_the_steady_ones_in_its_file(tmp_path):
+    """A tabular file's regularity pools every device, so each needs its own."""
+
+    rows = [(i / 10, f"arm{arm}", i) for arm in range(6) for i in range(200)]
+    rows += [(i * i / 500, "event", i) for i in range(100)]
+    path = tmp_path / "recording.csv"
+    pl.DataFrame(rows, schema=["time_s", "device_id", "position"], orient="row").sort(
+        "time_s", maintain_order=True
+    ).write_csv(path)
+
+    report = grade(path)
+
+    [episode] = report.episodes
+    results = {s.instance: s.metrics["sample_gaps"] for s in episode.streams}
+    assert results["event"].status is MetricStatus.NOT_APPLICABLE
+    assert "no steady sampling rate" in results["event"].evidence["reason"]
+    assert results["arm0"].value == 0
+
+
 def test_many_gaps_are_listed_up_to_a_limit():
     result = gap_result(grid(10, 1300, range(5, 1300, 10)))
 

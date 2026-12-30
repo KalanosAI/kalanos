@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 from typing import cast
 
 # External
+import polars as pl
 import pytest
 from rich.cells import cell_len
 from upath import UPath
@@ -263,8 +264,10 @@ def _soft(report: Report, episode_id: str, runs_s: list | None = None) -> Findin
     )
 
 
-def _missing(report: Report, episode_id: str, stretches: int = 1) -> Finding:
-    """A missing-samples finding on `episode_id` with that many gaps."""
+def _missing(
+    report: Report, episode_id: str, longest: tuple[float, float], stretches: int = 1
+) -> Finding:
+    """A missing-samples finding on `episode_id`, with its longest gap's range."""
 
     return report.findings[0].model_copy(
         update={
@@ -272,7 +275,7 @@ def _missing(report: Report, episode_id: str, stretches: int = 1) -> Finding:
             "metric_id": "timing.sample_gaps",
             "family": "timing",
             "episode_id": episode_id,
-            "evidence": {"n_stretches": stretches, "runs_s": [[3.9, 5.0]]},
+            "evidence": {"n_stretches": stretches, "runs_s": [list(longest)]},
         }
     )
 
@@ -1345,20 +1348,27 @@ def test_a_low_sharpness_row_too_wide_for_its_time_keeps_the_consequence(
 
 
 @pytest.mark.parametrize(
-    ("stretches", "expected"),
+    ("gaps", "expected"),
     [
-        ([1], "1 episode - missing samples at 3.90-5.00 s  review"),
-        ([4], "1 episode - missing samples, first at 3.90-5.00 s  review"),
-        ([1, 1], "2 episodes - missing samples, first at 3.90-5.00 s  review"),
+        ([((3.9, 5.0), 1)], "1 episode - missing samples at 3.90-5.00 s  review"),
+        (
+            [((3.9, 5.0), 4)],
+            "1 episode - missing samples, longest at 3.90-5.00 s  review",
+        ),
+        (
+            [((3.9, 5.0), 1), ((7.0, 9.0), 1)],
+            "2 episodes - missing samples, longest at 7.00-9.00 s  review",
+        ),
     ],
     ids=["one gap", "several gaps", "two findings"],
 )
-def test_a_missing_samples_row_says_when(vision_report, stretches, expected):
+def test_a_missing_samples_row_says_when(vision_report, gaps, expected):
     ids = [e.id for e in vision_report.episodes]
     report = vision_report.model_copy(
         update={
             "findings": [
-                _missing(vision_report, ids[i], n) for i, n in enumerate(stretches)
+                _missing(vision_report, ids[i], longest, n)
+                for i, (longest, n) in enumerate(gaps)
             ]
         }
     )
@@ -1368,6 +1378,23 @@ def test_a_missing_samples_row_says_when(vision_report, stretches, expected):
 
     [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
     assert narrow.endswith("missing samples  review")
+
+
+def test_the_card_names_the_longest_gap_of_a_graded_recording(tmp_path):
+    """A short early gap doesn't take the place of the long one behind the review."""
+
+    lost = {20, *range(400, 415)}
+    path = tmp_path / "recording.csv"
+    pl.DataFrame(
+        {
+            "time_s": [i / 10 for i in range(600) if i not in lost],
+            "position": [i for i in range(600) if i not in lost],
+        }
+    ).write_csv(path)
+
+    text = render_terminal(grade(path), width=300)
+
+    assert "missing samples, longest at 39.90-41.50 s" in text
 
 
 def test_a_backwards_timestamp_row_says_after_when(vision_report):

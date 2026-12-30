@@ -805,42 +805,64 @@ def _freeze_start(members: list[Finding], times: bool = True) -> str:
     return f" from {where}"
 
 
-def _range_start(members: list[Finding], metric_id: str, times: bool = True) -> str:
-    """Say when one metric's finding first happens among one Findings row's members.
+def _soft_start(members: list[Finding], times: bool = True) -> str:
+    """Say when sharpness is first low among one Findings row's members.
 
     Parameters
     ----------
     members : list[Finding]
         Every finding of the row, in report order.
-    metric_id : str
-        The metric whose findings give the range.
     times : bool
         Whether to give the time range at all.
 
     Returns
     -------
     str
-        ` at <start>-<end> s` for one finding with one range,
+        ` at <start>-<end> s` for one low-sharpness finding with one range,
         or `, first at <start>-<end> s` when there are more of either.
-        A finding that counts more stretches than it gives ranges, in `n_stretches`,
-        has more than one.
         Empty when `times` is unset or no finding has a range,
-        as low sharpness has none without a full frame scan.
+        as in a report without a full frame scan.
     """
 
     if not times:
         return ""
-    found = [f for f in members if f.metric_id == metric_id]
-    for finding in found:
+    soft = [f for f in members if f.metric_id == "vision.sharpness_score"]
+    for finding in soft:
         first_range = _first_range(finding.evidence)
         if first_range is not None:
-            single = (
-                len(found) == 1
-                and len(finding.evidence["runs_s"]) == 1
-                and finding.evidence.get("n_stretches", 1) == 1
-            )
+            single = len(soft) == 1 and len(finding.evidence["runs_s"]) == 1
             return f" at {first_range}" if single else f", first at {first_range}"
     return ""
+
+
+def _gap_range(members: list[Finding], times: bool = True) -> str:
+    """Say when the longest gap is among one Findings row's members.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether to give the time range at all.
+
+    Returns
+    -------
+    str
+        ` at <start>-<end> s` for one missing-samples finding with one gap,
+        or `, longest at <start>-<end> s` when there are more of either.
+        Empty when `times` is unset or no finding has a range.
+    """
+
+    if not times:
+        return ""
+    gaps = [f.evidence for f in members if f.metric_id == "timing.sample_gaps"]
+    ranged = [evidence for evidence in gaps if _first_range(evidence) is not None]
+    if not ranged:
+        return ""
+    # `runs_s` holds each finding's longest gap.
+    longest = max(ranged, key=lambda e: e["runs_s"][0][1] - e["runs_s"][0][0])
+    single = len(gaps) == 1 and longest.get("n_stretches") == 1
+    return f"{' at' if single else ', longest at'} {_first_range(longest)}"
 
 
 def _backwards_start(members: list[Finding], times: bool = True) -> str:
@@ -893,10 +915,8 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     # Computed once per row, since a row can hold a finding per episode.
     starts = {
         "vision.frozen_frame_pct": _freeze_start(members, times),
-        "vision.sharpness_score": _range_start(
-            members, "vision.sharpness_score", times
-        ),
-        "timing.sample_gaps": _range_start(members, "timing.sample_gaps", times),
+        "vision.sharpness_score": _soft_start(members, times),
+        "timing.sample_gaps": _gap_range(members, times),
         "timing.monotonic_violations": _backwards_start(members, times),
     }
     return _distinct(

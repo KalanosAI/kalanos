@@ -5121,6 +5121,42 @@ def test_a_log_timed_topic_is_checked_for_missing_messages(tmp_path):
     assert _gap_findings(report) == []
 
 
+def test_the_time_between_two_plans_is_not_missing_samples(tmp_path):
+    """Verify planned waypoints are not read as samples, whose pauses would be gaps."""
+
+    (tmp_path / "bag").mkdir()
+    plan = [_point(i * 100_000_000, _swing(i / 10)) for i in range(30)]
+    _write_trajectory_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [(start * 1_000_000_000, _trajectory(plan)) for start in (2, 10, 18)],
+    )
+
+    report = grade(tmp_path / "bag")
+
+    [episode] = report.episodes
+    [stream] = episode.streams
+    result = stream.metrics["sample_gaps"]
+    assert result.status is MetricStatus.NOT_APPLICABLE
+    assert "planned" in result.evidence["reason"]
+    assert _gap_findings(report) == []
+
+
+def test_commands_of_one_point_each_are_checked_for_missing_messages(tmp_path):
+    (tmp_path / "bag").mkdir()
+    _write_trajectory_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (2_000_000_000 + i * 100_000_000, _trajectory([_point(0, _swing(i / 10))]))
+            for i in range(100)
+            if not 40 <= i < 50
+        ],
+    )
+
+    [finding] = _gap_findings(grade(tmp_path / "bag"))
+
+    assert finding.evidence["missing_samples"] == 10
+
+
 def test_a_topic_without_a_steady_rate_leaves_the_verdict_alone(tmp_path):
     """Verify an event-driven topic is not applicable, and its episode unaffected."""
 

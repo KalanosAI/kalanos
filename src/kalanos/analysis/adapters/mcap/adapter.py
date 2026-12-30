@@ -826,6 +826,11 @@ class McapAdapter:
                             recorder_regular=_recorder_regular(
                                 not (from_header or from_publish), logs
                             ),
+                            planned=how.ros2_type == _JOINT_TRAJECTORY
+                            and any(
+                                len(points) > 1
+                                for points in trajectories_by_topic[topic]
+                            ),
                         )
                     )
 
@@ -1790,6 +1795,7 @@ def _topic_stream(
     joint_names: tuple[str, ...] | None = None,
     clock_domain: str | None = None,
     recorder_regular: bool | None = None,
+    planned: bool = False,
     source_field: str | None = None,
 ) -> Stream:
     """Build one topic's Stream, on its own clock rather than a shared axis.
@@ -1841,6 +1847,9 @@ def _topic_stream(
         from `_recorder_domain`.
     recorder_regular : bool or None
         Whether the topic's `log_time` kept a steady pace, from `_recorder_regular`.
+    planned : bool
+        Whether a message of the topic holds several trajectory points,
+        so `stamps_ns` are the times they are due.
     source_field : str or None
         The stream's name when it holds one group of a topic's named elements,
         `<topic>:<array>.<element>`; `None` names it after the topic.
@@ -1975,6 +1984,7 @@ def _topic_stream(
         timestamp_dtype=TimestampDtype.FLOAT64,
         is_regular=is_regular,
         is_static=topic.rpartition("/")[2] == _STATIC_TOPIC,
+        is_planned=planned,
         channels=channels,
     )
 

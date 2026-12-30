@@ -414,6 +414,9 @@ class Stream(BaseModel):
     is_static : bool
         Whether each value holds until a later one replaces it, as a static
         transform does, so sample times and repeats describe no motion.
+    is_planned : bool
+        Whether the timestamps are when planned points are due, several to a message,
+        as in a trajectory, so the time between two plans holds no missing sample.
     channels : list[Channel]
         The scalar series inside this stream.
     """
@@ -439,6 +442,7 @@ class Stream(BaseModel):
     timestamp_dtype: TimestampDtype
     is_regular: bool = False
     is_static: bool = False
+    is_planned: bool = False
     channels: list[Channel] = Field(default_factory=list)
 
     @model_validator(mode="after")
