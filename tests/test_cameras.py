@@ -67,6 +67,8 @@ CAMERA = "extero.exterior_rgb"
 # Ten clean episodes spanning lerobot/aloha_static_towel cam_high's measured range
 # (docs/METRICS.md, "Across episodes").
 CLEAN_VARIANCES = [88.7, 92.0, 95.5, 98.0, 100.8, 101.5, 104.0, 108.3, 113.6, 119.9]
+# Fine over coarse detail of the same ten episodes, spread as their variances are.
+CLEAN_RATIOS = [0.133, 0.138, 0.143, 0.147, 0.151, 0.152, 0.156, 0.162, 0.170, 0.180]
 CLEAN_LEVELS = [83.0, 85.6, 88.1, 90.4, 92.4, 93.0, 95.2, 97.5, 99.8, 101.9]
 
 
@@ -86,9 +88,14 @@ def _stream(
     source_field: str | None = "observation.images.cam_high",
     luma: list[str] | None = None,
     missing_rows: list[int] | None = None,
+    ratios: list[float] | None = None,
 ) -> GradedStream:
     """A graded camera stream with the given blur and exposure results,
-    and frame hashes when `luma` is given."""
+    and frame hashes when `luma` is given.
+
+    `ratios` holds each sampled frame's fine over coarse detail,
+    ten frames of 0.15 by default.
+    """
 
     frames = None
     if luma is not None:
@@ -131,7 +138,10 @@ def _stream(
                 value=0.8,
                 unit="fraction",
                 status=MetricStatus.REPORT_ONLY,
-                evidence={"laplacian_var": variance},
+                evidence={
+                    "laplacian_var": variance,
+                    "detail_ratios": [0.15] * 10 if ratios is None else ratios,
+                },
             ),
             "exposure_level": MetricResult(
                 value=level,
@@ -169,6 +179,15 @@ def _camera(
     return [
         _episode(index, _stream(variance, level, **kwargs))
         for index, (variance, level) in enumerate(zip(variances, levels, strict=True))
+    ]
+
+
+def _detail(ratios: list[list[float]], **kwargs) -> list[GradedEpisode]:
+    """One episode per list of frame ratios, of a camera ordinary in all else."""
+
+    return [
+        _episode(index, _stream(100.0, 90.0, ratios=frames, **kwargs))
+        for index, frames in enumerate(ratios)
     ]
 
 
@@ -290,31 +309,150 @@ def _swaps(world):
 
 
 def test_a_blurred_episode_is_flagged_against_its_camera():
-    """A 3x3-blurred episode's variance falls below its camera's and is flagged."""
+    """A blurred episode keeps its coarse detail, loses the fine, and is flagged."""
 
-    variances = [*CLEAN_VARIANCES]
-    variances[3] = 20.3
+    ratios = [*CLEAN_RATIOS]
+    ratios[3] = 0.015
 
-    _summaries, findings = _compare(
-        _camera(variances, CLEAN_LEVELS), grades_vision=True
+    summaries, findings = _compare(
+        _detail([[ratio] * 10 for ratio in ratios]), grades_vision=True
     )
 
-    assert [(f.metric_id, f.episode_id) for f in findings] == [
-        ("vision.blur_vs_camera", "episode_3")
+    [blur] = findings
+    assert (blur.metric_id, blur.episode_id) == ("vision.blur_vs_camera", "episode_3")
+    assert (blur.severity.value, blur.consequence.value) == ("critical", "review")
+    assert (blur.value, blur.unit) == (0.015, "ratio")
+    assert summaries[0].blur_outliers == ["episode_3"]
+
+
+@pytest.mark.parametrize("grades_vision", [True, False])
+def test_a_camera_blurred_for_half_an_episode_is_a_warning(grades_vision):
+    """A median hides a blur over half the frames; it is reported, not reviewed."""
+
+    episodes = [[ratio] * 10 for ratio in CLEAN_RATIOS]
+    episodes[3] = [CLEAN_RATIOS[3]] * 5 + [0.015] * 5
+
+    summaries, findings = _compare(_detail(episodes), grades_vision=grades_vision)
+
+    [partial] = findings
+    assert (partial.metric_id, partial.episode_id) == (
+        "vision.partial_blur_vs_camera",
+        "episode_3",
+    )
+    assert (partial.severity.value, partial.consequence.value) == (
+        "warning",
+        "report_only",
+    )
+    assert (partial.value, partial.unit) == (50.0, "%")
+    assert summaries[0].blur_outliers == []
+
+
+def test_a_brief_blur_is_not_reported():
+    """Two soft frames in ten stay under the share that counts as partly blurred."""
+
+    episodes = [[ratio] * 10 for ratio in CLEAN_RATIOS]
+    episodes[3] = [CLEAN_RATIOS[3]] * 8 + [0.015] * 2
+
+    _summaries, findings = _compare(_detail(episodes), grades_vision=True)
+
+    assert findings == []
+
+
+@pytest.mark.parametrize("grades_vision", [True, False])
+def test_a_view_with_little_detail_is_a_warning(grades_vision):
+    """A low variance with a usual ratio is a plain view or a heavy blur: no review."""
+
+    variances = [*CLEAN_VARIANCES]
+    variances[3] = 5.0
+
+    summaries, findings = _compare(
+        _camera(variances, CLEAN_LEVELS), grades_vision=grades_vision
+    )
+
+    [low] = findings
+    assert (low.metric_id, low.episode_id) == (
+        "vision.low_detail_vs_camera",
+        "episode_3",
+    )
+    assert (low.severity.value, low.consequence.value) == ("warning", "report_only")
+    assert (low.value, low.unit) == (5.0, "variance")
+    assert summaries[0].blur_outliers == []
+    assert summaries[0].laplacian_var == pytest.approx(numpy.median(variances))
+
+
+@pytest.mark.parametrize(
+    ("ratios", "metric_id"),
+    [
+        ([0.015] * 10, "vision.blur_vs_camera"),
+        ([0.147] * 5 + [0.015] * 5, "vision.partial_blur_vs_camera"),
+    ],
+)
+def test_a_blur_finding_replaces_the_low_detail_warning(ratios, metric_id):
+    """An episode already reported for blur is not reported for low detail too."""
+
+    episodes = [
+        _episode(
+            index,
+            _stream(
+                5.0 if index == 3 else variance,
+                90.0,
+                ratios=ratios if index == 3 else [CLEAN_RATIOS[index]] * 10,
+            ),
+        )
+        for index, variance in enumerate(CLEAN_VARIANCES)
+    ]
+
+    _summaries, findings = _compare(episodes, grades_vision=True)
+
+    assert [(f.metric_id, f.episode_id) for f in findings] == [(metric_id, "episode_3")]
+
+
+def test_an_episode_blurred_on_every_camera_is_flagged_on_each():
+    """Each camera is its own reference, so agreement between them hides nothing."""
+
+    cameras = ["observation.images.cam_left", "observation.images.cam_right"]
+    ratios = [*CLEAN_RATIOS]
+    ratios[3] = 0.015
+    episodes = [
+        _episode(
+            index,
+            *(
+                _stream(100.0, 90.0, ratios=[ratio] * 10, source_field=camera)
+                for camera in cameras
+            ),
+        )
+        for index, ratio in enumerate(ratios)
+    ]
+
+    _summaries, findings = _compare(episodes, grades_vision=True)
+
+    assert [(f.metric_id, f.episode_id, f.source_field) for f in findings] == [
+        ("vision.blur_vs_camera", "episode_3", camera) for camera in cameras
     ]
 
 
-def test_a_dimmed_episode_carries_both_findings():
-    """Dimming lowers both the level and the variance, so both rules flag it."""
+def test_an_episode_with_too_few_detailed_frames_is_not_compared_for_blur():
+    """Two frames with coarse detail are too few to stand for an episode."""
+
+    short, full = [0.015] * 2, [0.15] * 3
+
+    summaries, findings = _compare(_detail([short] + [full] * 4), grades_vision=True)
+
+    assert findings == []
+    assert "blur" in (summaries[0].reason or "")
+    assert summaries[0].laplacian_var == 100.0
+
+
+def test_a_dimmed_episode_carries_only_the_exposure_finding():
+    """Dimming lowers the level and the variance, but fine and coarse detail alike."""
 
     variances, levels = [*CLEAN_VARIANCES], [*CLEAN_LEVELS]
     variances[6], levels[6] = 26.4, 46.2
 
     _summaries, findings = _compare(_camera(variances, levels), grades_vision=True)
 
-    assert sorted((f.metric_id, f.episode_id) for f in findings) == [
-        ("vision.blur_vs_camera", "episode_6"),
-        ("vision.exposure_vs_camera", "episode_6"),
+    assert [(f.metric_id, f.episode_id) for f in findings] == [
+        ("vision.exposure_vs_camera", "episode_6")
     ]
 
 
@@ -332,11 +470,8 @@ def test_clean_episodes_raise_nothing():
 def test_fewer_than_five_episodes_are_not_compared():
     """Four episodes are too few to place quartiles, so even a blur goes unflagged."""
 
-    variances = [*CLEAN_VARIANCES[:4]]
-    variances[0] = 20.3
-
     summaries, findings = _compare(
-        _camera(variances, CLEAN_LEVELS[:4]), grades_vision=True
+        _detail([[0.015] * 10] + [[0.15] * 10] * 3), grades_vision=True
     )
 
     assert findings == []
@@ -378,9 +513,9 @@ def test_a_value_measured_in_too_few_episodes_is_named():
 def test_the_consequence_follows_the_scope():
     """The outlier is a critical review only where the scope grades vision."""
 
-    variances = [*CLEAN_VARIANCES]
-    variances[3] = 20.3
-    episodes = _camera(variances, CLEAN_LEVELS)
+    ratios = [*CLEAN_RATIOS]
+    ratios[3] = 0.015
+    episodes = _detail([[ratio] * 10 for ratio in ratios])
 
     _s, graded = _compare(episodes, grades_vision=True)
     _s, reported = _compare(episodes, grades_vision=False)

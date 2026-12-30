@@ -64,19 +64,26 @@ if TYPE_CHECKING:
 # ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
-# The rules below are candidates, measured on lerobot/aloha_static_towel
-# (docs/METRICS.md, "Across episodes"), and not calibrated.
-# Below 5 episodes the quartiles miss injected blurs and dims on aloha.
+# The rules below are candidates, not calibrated; docs/METRICS.md, "Across episodes",
+# gives the measurements behind them.
+# Below 5 episodes the quartiles miss injected dims on lerobot/aloha_static_towel.
 _MIN_EPISODES = 5
-# Tukey's fence; on its own it held a false positive in about one aloha window in eight.
+# Tukey's fence, which on its own flags clean episodes, so each rule adds a gap.
 _IQR_FENCE = 1.5
-# A blur outlier must also sit at or below this share of the camera's median variance,
-# which removed every false positive on aloha and kept every injected 3x3 blur.
+# A blur outlier must also sit at or below this share of the camera's median ratio,
+# and a low detail one at or below this share of its median variance.
 _BLUR_GAP = 0.5
+# Candidate: an episode takes part in the blur comparison
+# once this many of its frames have coarse detail to compare their fine detail with.
+_MIN_DETAIL_FRAMES = 3
+# Candidate: a frame reads soft below this share of its camera's median ratio,
+# and an episode with at least `_SOFT_SHARE` of its frames soft is partly blurred.
+_SOFT_RATIO = 0.2
+_SOFT_SHARE = 0.3
 # A camera is dark or white when at least this share of its pixels is crushed or clipped
 # in every compared episode.
 _TRAIT_SHARE = 0.5
-# Raw Laplacian variance of a flat frame is 0, which has no logarithm.
+# A frame with no fine detail at all has a ratio of 0, which has no logarithm.
 _LOG_FLOOR = 1e-6
 # Candidate: a frame is also corrupt when its noise statistic is this many times
 # its camera's median across the dataset, and at least `_RELATIVE_FLOOR`.
@@ -432,6 +439,12 @@ def _sample(episode_id: str, stream: GradedStream) -> CameraSample:
         source_field=stream.source_field,
         source_path=stream.source_path,
         laplacian_var=float(variance) if variance is not None else None,
+        detail_ratios=tuple(
+            float(ratio)
+            for ratio in (
+                sharpness.evidence.get("detail_ratios", ()) if sharpness else ()
+            )
+        ),
         exposure_level=level.value if level else None,
         dark_share=level.evidence.get("dark_share") if level else None,
         bright_share=level.evidence.get("bright_share") if level else None,
@@ -565,10 +578,15 @@ def _finding(
     evidence_strength: Literal["deterministic", "statistical", "heuristic"] = (
         "statistical"
     ),
+    report_only: bool = False,
 ) -> Finding:
     """An episode-scoped finding that `sample` is unlike its camera,
-    or repeats other footage."""
+    or repeats other footage.
 
+    With `report_only` it never requests review, whatever the scope grades.
+    """
+
+    reviewed = grades_vision and not report_only
     return Finding(
         id=content_digest(
             {"metric": metric_id, "episode": sample.episode_id, "camera": key}
@@ -577,7 +595,7 @@ def _finding(
         family=Family.VISION.value,
         # A critical finding reads FAIL on the card and sorts before graded ones,
         # which would misstate a scope that does not grade vision.
-        severity=Severity.CRITICAL if grades_vision else Severity.WARNING,
+        severity=Severity.CRITICAL if reviewed else Severity.WARNING,
         value=value,
         unit=unit,
         points=0,
@@ -589,7 +607,7 @@ def _finding(
         subject_level=Level.STREAM,
         evidence_strength=evidence_strength,
         evidence={"camera": key, **evidence},
-        consequence=Consequence.REVIEW if grades_vision else Consequence.REPORT_ONLY,
+        consequence=Consequence.REVIEW if reviewed else Consequence.REPORT_ONLY,
         route=None,
         calibration=dict(_UNCALIBRATED),
     )
@@ -710,8 +728,14 @@ def compare_cameras(
 
     An episode is flagged when its camera is markedly blurrier,
     or darker or brighter, than the same camera in the other episodes.
+    Blur compares each frame's fine detail with its own coarse detail,
+    which an unfocused lens keeps and a plain surface lacks,
+    so a view with little in it is not taken for a blurred one.
     A camera is compared only once at least `_MIN_EPISODES` of its episodes
     have the value.
+    An episode that isn't flagged for blur but has many soft frames,
+    or far less fine detail than the camera's other episodes, is reported,
+    and never sent to review for it.
     An episode is also flagged when its camera's sampled frames hash identically
     to another episode's, for which two episodes suffice.
 
@@ -721,7 +745,8 @@ def compare_cameras(
         Every episode's `camera_samples`, in episode order.
     grades_vision : bool
         Whether the scope grades the vision family:
-        the findings then request review, and are only reported otherwise.
+        the findings then request review, a partial blur or low detail excepted,
+        and are only reported otherwise.
     footage : FootageVariation or None
         Each camera's pooled frames, gathered while grading `episodes`,
         for its visual variation; without it no camera has one.
@@ -743,7 +768,14 @@ def compare_cameras(
     findings: list[Finding] = []
     for key, by_episode in cameras.items():
         members = list(by_episode.values())
-        blurred = [(s, s.laplacian_var) for s in members if s.laplacian_var is not None]
+        detailed = [
+            (s, s.laplacian_var) for s in members if s.laplacian_var is not None
+        ]
+        blurred = [
+            (s, _median(list(s.detail_ratios)))
+            for s in members
+            if len(s.detail_ratios) >= _MIN_DETAIL_FRAMES
+        ]
         exposed = [
             (s, s.exposure_level) for s in members if s.exposure_level is not None
         ]
@@ -754,20 +786,21 @@ def compare_cameras(
         ]
         blur_median = _median([v for _s, v in blurred]) if blurred else None
         level_median = _median([v for _s, v in exposed]) if exposed else None
+        variance_median = _median([v for _s, v in detailed]) if detailed else None
         blur_outliers: list[str] = []
+        partly_blurred: list[str] = []
         exposure_outliers: list[str] = []
         trait: Literal["dark", "white"] | None = None
 
         # Step 2: blur, on the low side only.
         if blur_median is not None and len(blurred) >= _MIN_EPISODES:
-            # Raw variance is skewed upwards; on aloha its fences raised 2 false
-            # positives over 50 clean episodes, and the log scale none.
+            # A variance ratio is skewed upwards, so its fences sit on the log scale.
             _center, low, high = _fences(
                 [math.log(max(v, _LOG_FLOOR)) for _s, v in blurred]
             )
             ceiling = _BLUR_GAP * blur_median
-            for sample, variance in blurred:
-                if math.log(max(variance, _LOG_FLOOR)) >= low or variance > ceiling:
+            for sample, ratio in blurred:
+                if math.log(max(ratio, _LOG_FLOOR)) >= low or ratio > ceiling:
                     continue
                 blur_outliers.append(sample.episode_id)
                 findings.append(
@@ -775,15 +808,41 @@ def compare_cameras(
                         sample,
                         key,
                         metric_id="vision.blur_vs_camera",
-                        value=variance,
-                        unit="variance",
+                        value=ratio,
+                        unit="ratio",
                         evidence={
                             "n_episodes": len(blurred),
                             "camera_median": blur_median,
                             "fences": [math.exp(low), math.exp(high)],
                             "gap": _BLUR_GAP,
+                            "laplacian_var": sample.laplacian_var,
                         },
                         grades_vision=grades_vision,
+                    )
+                )
+            # An episode's median hides a blur over less than half of its frames.
+            soft_below = _SOFT_RATIO * blur_median
+            for sample, _ratio in blurred:
+                ratios = sample.detail_ratios
+                share = sum(ratio < soft_below for ratio in ratios) / len(ratios)
+                if share < _SOFT_SHARE or sample.episode_id in blur_outliers:
+                    continue
+                partly_blurred.append(sample.episode_id)
+                findings.append(
+                    _finding(
+                        sample,
+                        key,
+                        metric_id="vision.partial_blur_vs_camera",
+                        value=100 * share,
+                        unit="%",
+                        evidence={
+                            "n_episodes": len(blurred),
+                            "camera_median": blur_median,
+                            "soft_below": soft_below,
+                            "n_measured": len(ratios),
+                        },
+                        grades_vision=grades_vision,
+                        report_only=True,
                     )
                 )
 
@@ -815,7 +874,42 @@ def compare_cameras(
             elif all((s.bright_share or 0) >= _TRAIT_SHARE for s, _v in exposed):
                 trait = "white"
 
-        # Step 4: footage repeated across episodes, with no minimum episode count.
+        # Step 4: low fine detail that no finding above explains.
+        # A blur heavy enough to take the coarse detail too leaves the ratio alone,
+        # and so does a plain view, so this can only be reported.
+        # Dimming lowers the variance as well, and has its own finding.
+        explained = {*blur_outliers, *partly_blurred, *exposure_outliers}
+        if variance_median is not None and len(detailed) >= _MIN_EPISODES:
+            # Variance is skewed upwards too.
+            _center, low, high = _fences(
+                [math.log(max(v, _LOG_FLOOR)) for _s, v in detailed]
+            )
+            for sample, variance in detailed:
+                if (
+                    sample.episode_id in explained
+                    or math.log(max(variance, _LOG_FLOOR)) >= low
+                    or variance > _BLUR_GAP * variance_median
+                ):
+                    continue
+                findings.append(
+                    _finding(
+                        sample,
+                        key,
+                        metric_id="vision.low_detail_vs_camera",
+                        value=variance,
+                        unit="variance",
+                        evidence={
+                            "n_episodes": len(detailed),
+                            "camera_median": variance_median,
+                            "fences": [math.exp(low), math.exp(high)],
+                            "gap": _BLUR_GAP,
+                        },
+                        grades_vision=grades_vision,
+                        report_only=True,
+                    )
+                )
+
+        # Step 5: footage repeated across episodes, with no minimum episode count.
         # A match says the footage repeats, not that the whole episode was copied:
         # a video linked to the wrong episode matches,
         # and so does a camera replaying its output.
@@ -856,7 +950,7 @@ def compare_cameras(
                     if short
                     else None
                 ),
-                laplacian_var=blur_median,
+                laplacian_var=variance_median,
                 exposure_level=level_median,
                 trait=trait,
                 blur_outliers=blur_outliers,

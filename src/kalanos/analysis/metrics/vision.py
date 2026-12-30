@@ -152,6 +152,13 @@ _REBLUR = 3
 # Candidate: real out-of-focus footage reads 1.9-2.5,
 # and textureless close-ups in focus read 4.9 and up.
 _MIN_LAPLACIAN_VAR = 3.0
+# The side of the pixel blocks averaged to measure a frame's coarse detail,
+# which a blur keeps and a plain surface never had.
+_COARSE_BLOCK = 8
+# Candidate: a frame whose block averages have a Laplacian variance under this
+# has no structure to be in or out of focus.
+# Plain surfaces in focus mostly read under it, real out-of-focus frames 60 and up.
+_MIN_COARSE_VAR = 40.0
 # A frame scoring below this reads as low sharpness when a full scan lists ranges.
 # It is the default policy's `bad` bound for `sharpness_score`, and a test keeps
 # the two equal, since a metric is not handed the policy.
@@ -326,6 +333,8 @@ class _Frames:
         lost under a `_REBLUR` box blur.
     laplacian : list of float
         Each summary frame's native Laplacian variance.
+    coarse : list of float
+        Each summary frame's `_coarse_var`, `nan` for a frame too small to have one.
     mean, p5, p95 : list of float
         Each sampled frame's mean, 5th and 95th percentile gray level.
     white_share : list of float
@@ -378,6 +387,7 @@ class _Frames:
     summary_slots: list[int]
     loss: list[float]
     laplacian: list[float]
+    coarse: list[float]
     mean: list[float]
     p5: list[float]
     p95: list[float]
@@ -492,6 +502,7 @@ class _VisionAccumulator:
             for name in (
                 "loss",
                 "laplacian",
+                "coarse",
                 "mean",
                 "p5",
                 "p95",
@@ -593,6 +604,7 @@ class _VisionAccumulator:
             self.hashes.append(hashlib.sha256(full.tobytes()).hexdigest())
             self.kept["loss"].append(_reblur_loss(full, laplacian))
             self.kept["laplacian"].append(laplacian)
+            self.kept["coarse"].append(_coarse_var(full))
 
         # Only the frames a sample measures are pooled,
         # so a full scan's vector matches a sampled read's.
@@ -1844,6 +1856,37 @@ def _laplacian_var(frame: "np.ndarray") -> float:
     return float(deviation[0, 0]) ** 2
 
 
+def _coarse_var(frame: "np.ndarray") -> float:
+    """`_laplacian_var` of the frame's `_COARSE_BLOCK` block averages.
+
+    Pixels past the last whole block are left out.
+
+    Parameters
+    ----------
+    frame : numpy.ndarray
+        A 2-D uint8 luminance frame.
+
+    Returns
+    -------
+    float
+        The variance, or `nan` for a frame under 3 blocks in either dimension.
+    """
+
+    rows, columns = (side // _COARSE_BLOCK for side in frame.shape)
+    if rows < 3 or columns < 3:
+        return math.nan
+    numpy = load_numpy()
+    cv2 = load_cv2()
+    assert numpy is not None and cv2 is not None
+
+    whole = frame[: rows * _COARSE_BLOCK, : columns * _COARSE_BLOCK]
+    # Averaging uint8 input would round each block to a whole gray level.
+    blocks = cv2.resize(
+        whole.astype(numpy.float32), (columns, rows), interpolation=cv2.INTER_AREA
+    )
+    return _laplacian_var(blocks)
+
+
 def _reblur_loss(frame: "np.ndarray", laplacian: float) -> float:
     """Share of `laplacian` a `_REBLUR` box blur of the frame removes.
 
@@ -1981,13 +2024,21 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     plus the sampled read's.
     Frames `dark_frame_pct` or `blank_frame_pct` would count are left out,
     since those metrics already report them, unless every summary frame is one.
-    A frame whose native Laplacian variance is under `_MIN_LAPLACIAN_VAR` scores 0.
+    A frame whose native Laplacian variance is under `_MIN_LAPLACIAN_VAR` scores 0,
+    unless its `_coarse_var` is under `_MIN_COARSE_VAR` too:
+    such a plain frame, a wall filling the view for one, is left out as well,
+    and a camera that shows nothing else is scored without that floor.
 
     A full scan's evidence also lists, as `runs_s`, the time range in seconds
     of each stretch of at least `_SOFT_MIN_S` whose summary frames
-    all score below `_SOFT_SCORE`, a dark or blank frame ending the stretch.
-    A plain surface in focus can score that low too,
+    all score below `_SOFT_SCORE`, a dark, blank or plain frame ending the stretch.
+    A nearly plain surface in focus can score that low too,
     so a range tells where to look and does not change the value.
+
+    `detail_ratios` in the evidence holds, for each frame a sampled read would measure
+    that is neither dark, blank nor without coarse detail,
+    its native Laplacian variance over its `_coarse_var`.
+    `kalanos.analysis.scoring.cameras` compares it across episodes.
 
     Parameters
     ----------
@@ -2011,31 +2062,43 @@ def sharpness_score(ctx: StreamContext) -> MetricResult:
     assert numpy is not None
 
     # The blank and dark rules `blank_frame_pct` and `dark_frame_pct` apply.
-    kept = [
+    lit = [
         j
         for j, k in enumerate(frames.summary_slots)
         if frames.p95[k] - frames.p5[k] >= _BLANK_SPREAD
         and frames.dark_share[k] < _EXPOSED_SHARE
         and frames.p95[k] > _DIM_P95
     ]
-    # Dark and blank frames never count toward a range,
-    # even when the fallback below scores them.
+    plain = {
+        j
+        for j in lit
+        if frames.laplacian[j] < _MIN_LAPLACIAN_VAR
+        and frames.coarse[j] < _MIN_COARSE_VAR
+    }
+    kept = [j for j in lit if j not in plain]
+    # Dark, blank and plain frames never count toward a range,
+    # even when a fallback below scores them.
     measured = set(kept)
-    # A stream of only dark or blank frames is still scored,
+    # A stream of only dark, blank or plain frames is still scored,
     # so the camera keeps counting as checked for video coverage.
-    if not kept:
-        kept = list(range(len(frames.summary)))
-    scores = [
-        0.0 if frames.laplacian[j] < _MIN_LAPLACIAN_VAR else frames.loss[j]
-        for j in kept
-    ]
+    # The floor would read a wall in focus as fully blurred.
+    floor = _MIN_LAPLACIAN_VAR if kept or not lit else 0.0
+    kept = kept or lit or list(range(len(frames.summary)))
+    scores = [0.0 if frames.laplacian[j] < floor else frames.loss[j] for j in kept]
 
     worst = min(range(len(scores)), key=scores.__getitem__)
+    sampled = set(frames.evidence_positions)
     evidence: dict[str, Any] = {
         "n_sampled": len(frames.loss),
         "n_skipped": len(frames.loss) - len(scores),
+        "n_plain": len(plain),
         "n_frames": len(ctx.timestamps),
         "laplacian_var": float(numpy.median(frames.laplacian)),
+        "detail_ratios": [
+            float(f"{frames.laplacian[j] / frames.coarse[j]:.6g}")
+            for j in lit
+            if frames.summary[j] in sampled and frames.coarse[j] >= _MIN_COARSE_VAR
+        ],
         "min_loss": float(scores[worst]),
         "worst_index": int(frames.summary[kept[worst]]),
     }
