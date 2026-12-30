@@ -9,6 +9,7 @@ Before 1.0, a minor version can break the report schema or the CLI.
 ### Added
 
 - `sharpness_score` evidence now lists when a camera's sharpness is low under `--full-frame-scan`, as `runs_s`: the time range, in seconds of the stream's own timestamps, of each stretch of at least 1 s whose measured frames all read below 0.55. In `sir30na/record-test-20250717-160815` (revision `431a899`), the `top` camera of episode 3 starts out of focus and gives `runs_s` `[[0.0, 3.6]]`. When sharpness raised a finding, the card's Findings row adds the first range, as `low sharpness at 0.00-3.60 s`, or a note to run with `--full-frame-scan` when the run had none. A plain surface in focus can be listed too. By default a tenth of the frames are measured, so a stretch slightly longer than 1 s can be missed; `--vision-summary-ratio 1` measures them all. Scores, grades and review decisions don't change.
+- `vision.partial_blur_vs_camera`, a warning for an episode that `blur_vs_camera` leaves alone but whose camera looks out of focus for part of it: at least 30% of its measured frames have less than a fifth of the fine detail, for their coarse detail, that the same camera usually has. It needs 5 episodes of the camera, never requests review and doesn't move the score. In `sir30na/record-test-20250717-160815` (revision `431a899`), it is raised for episodes 10 and 14 on the `top` camera.
 
 ### Changed
 

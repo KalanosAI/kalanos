@@ -75,6 +75,10 @@ _BLUR_GAP = 0.5
 # Candidate: an episode takes part in the blur comparison
 # once this many of its frames have coarse detail to compare their fine detail with.
 _MIN_DETAIL_FRAMES = 3
+# Candidate: a frame reads soft below this share of its camera's median ratio,
+# and an episode with at least `_SOFT_SHARE` of its frames soft is partly blurred.
+_SOFT_RATIO = 0.2
+_SOFT_SHARE = 0.3
 # A camera is dark or white when at least this share of its pixels is crushed or clipped
 # in every compared episode.
 _TRAIT_SHARE = 0.5
@@ -573,10 +577,15 @@ def _finding(
     evidence_strength: Literal["deterministic", "statistical", "heuristic"] = (
         "statistical"
     ),
+    report_only: bool = False,
 ) -> Finding:
     """An episode-scoped finding that `sample` is unlike its camera,
-    or repeats other footage."""
+    or repeats other footage.
 
+    With `report_only` it never requests review, whatever the scope grades.
+    """
+
+    reviewed = grades_vision and not report_only
     return Finding(
         id=content_digest(
             {"metric": metric_id, "episode": sample.episode_id, "camera": key}
@@ -585,7 +594,7 @@ def _finding(
         family=Family.VISION.value,
         # A critical finding reads FAIL on the card and sorts before graded ones,
         # which would misstate a scope that does not grade vision.
-        severity=Severity.CRITICAL if grades_vision else Severity.WARNING,
+        severity=Severity.CRITICAL if reviewed else Severity.WARNING,
         value=value,
         unit=unit,
         points=0,
@@ -597,7 +606,7 @@ def _finding(
         subject_level=Level.STREAM,
         evidence_strength=evidence_strength,
         evidence={"camera": key, **evidence},
-        consequence=Consequence.REVIEW if grades_vision else Consequence.REPORT_ONLY,
+        consequence=Consequence.REVIEW if reviewed else Consequence.REPORT_ONLY,
         route=None,
         calibration=dict(_UNCALIBRATED),
     )
@@ -723,6 +732,8 @@ def compare_cameras(
     so a view with little in it is not taken for a blurred one.
     A camera is compared only once at least `_MIN_EPISODES` of its episodes
     have the value.
+    An episode that isn't flagged for blur but has many soft frames is reported,
+    and never sent to review for it.
     An episode is also flagged when its camera's sampled frames hash identically
     to another episode's, for which two episodes suffice.
 
@@ -732,7 +743,8 @@ def compare_cameras(
         Every episode's `camera_samples`, in episode order.
     grades_vision : bool
         Whether the scope grades the vision family:
-        the findings then request review, and are only reported otherwise.
+        the findings then request review, a partial blur excepted,
+        and are only reported otherwise.
     footage : FootageVariation or None
         Each camera's pooled frames, gathered while grading `episodes`,
         for its visual variation; without it no camera has one.
@@ -800,6 +812,30 @@ def compare_cameras(
                             "laplacian_var": sample.laplacian_var,
                         },
                         grades_vision=grades_vision,
+                    )
+                )
+            # An episode's median hides a blur over less than half of its frames.
+            soft_below = _SOFT_RATIO * blur_median
+            for sample, _ratio in blurred:
+                ratios = sample.detail_ratios
+                share = sum(ratio < soft_below for ratio in ratios) / len(ratios)
+                if share < _SOFT_SHARE or sample.episode_id in blur_outliers:
+                    continue
+                findings.append(
+                    _finding(
+                        sample,
+                        key,
+                        metric_id="vision.partial_blur_vs_camera",
+                        value=100 * share,
+                        unit="%",
+                        evidence={
+                            "n_episodes": len(blurred),
+                            "camera_median": blur_median,
+                            "soft_below": soft_below,
+                            "n_measured": len(ratios),
+                        },
+                        grades_vision=grades_vision,
+                        report_only=True,
                     )
                 )
 

@@ -325,6 +325,39 @@ def test_a_blurred_episode_is_flagged_against_its_camera():
     assert summaries[0].blur_outliers == ["episode_3"]
 
 
+@pytest.mark.parametrize("grades_vision", [True, False])
+def test_a_camera_blurred_for_half_an_episode_is_a_warning(grades_vision):
+    """A median hides a blur over half the frames; it is reported, not reviewed."""
+
+    episodes = [[ratio] * 10 for ratio in CLEAN_RATIOS]
+    episodes[3] = [CLEAN_RATIOS[3]] * 5 + [0.015] * 5
+
+    summaries, findings = _compare(_detail(episodes), grades_vision=grades_vision)
+
+    [partial] = findings
+    assert (partial.metric_id, partial.episode_id) == (
+        "vision.partial_blur_vs_camera",
+        "episode_3",
+    )
+    assert (partial.severity.value, partial.consequence.value) == (
+        "warning",
+        "report_only",
+    )
+    assert (partial.value, partial.unit) == (50.0, "%")
+    assert summaries[0].blur_outliers == []
+
+
+def test_a_brief_blur_is_not_reported():
+    """Two soft frames in ten stay under the share that counts as partly blurred."""
+
+    episodes = [[ratio] * 10 for ratio in CLEAN_RATIOS]
+    episodes[3] = [CLEAN_RATIOS[3]] * 8 + [0.015] * 2
+
+    _summaries, findings = _compare(_detail(episodes), grades_vision=True)
+
+    assert findings == []
+
+
 def test_a_view_with_little_in_it_is_not_a_blurred_one():
     """A plain surface lowers the variance and keeps the ratio, and is not flagged."""
 
