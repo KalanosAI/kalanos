@@ -321,6 +321,28 @@ def test_a_folder_with_one_gradeable_file_and_one_unclaimed_file(tmp_path):
     assert report.skipped[0].path.name == "unclaimed.bin"
 
 
+@pytest.mark.parametrize("delimiter", [";", "\t", "|"])
+def test_a_folder_grades_csv_files_with_each_supported_delimiter(tmp_path, delimiter):
+    """Grade the recording regardless of the delimiter used to export it."""
+
+    (tmp_path / "arm_multi_device.csv").write_bytes(CSV_FIXTURE.read_bytes())
+    (tmp_path / "unclaimed.bin").write_bytes(b"\x00\x01\x02")
+    with (tmp_path / "sensor.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle, delimiter=delimiter)
+        writer.writerow(["t_ms", "tcp_pose_x_mm", "tcp_pose_y_mm", "tcp_pose_z_mm"])
+        writer.writerows((index * 10, 100, 40, 20) for index in range(100))
+
+    report = _grade(tmp_path)
+
+    assert {episode.id: episode.adapter for episode in report.episodes} == {
+        "arm_multi_device.csv": "csv",
+        "sensor.csv": "csv",
+    }
+    assert [(item.path.name, item.reason) for item in report.skipped] == [
+        ("unclaimed.bin", SkipReason.NO_ADAPTER)
+    ]
+
+
 def test_a_copied_recording_is_flagged_as_an_exact_duplicate(tmp_path):
     """Three copies of one recording pair with the first copy,
     and all three are held for review."""

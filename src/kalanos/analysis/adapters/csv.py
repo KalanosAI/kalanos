@@ -37,12 +37,10 @@ _SUFFIX = ".csv"
 
 
 def _looks_delimited(path: UPath) -> bool:
-    """Sniff whether a file's first line is delimited like CSV.
+    """Check whether the first line has multiple fields in a supported CSV dialect.
 
-    Reads only the first line:
-    - Rejects an empty first line
-    - Line opening with `{` or `[`
-    - Line with no comma-separated fields
+    Read the first line and reject blank lines and JSON openers. Check for comma
+    separation first, then use the parser's dialect sniff for other delimiters.
 
     Parameters
     ----------
@@ -52,7 +50,7 @@ def _looks_delimited(path: UPath) -> bool:
     Returns
     -------
     bool
-        Whether the first line parses as more than one comma-delimited field,
+        Whether the first line parses as more than one delimited field,
         or `False` if the file could not be opened, decoded, or parsed —
         `detect` must not raise.
     """
@@ -65,10 +63,16 @@ def _looks_delimited(path: UPath) -> bool:
         if not stripped or stripped[0] in "{[":
             return False
 
-        fields = next(csv.reader([first_line]))
+        if len(next(csv.reader([first_line]))) > 1:
+            return True
+
+        delimiter = sniff_dialect(path).delimiter
+        return (
+            delimiter != ","
+            and len(next(csv.reader([first_line], delimiter=delimiter))) > 1
+        )
     except (OSError, UnicodeDecodeError, csv.Error):
         return False
-    return len(fields) > 1
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀

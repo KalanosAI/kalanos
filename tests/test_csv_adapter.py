@@ -101,10 +101,17 @@ def test_detect_bids_the_generic_table_band_below_any_specialised_adapter(tmp_pa
     assert adapter.detect(tmp_path / "no_extension") == 0.0
 
 
-def test_csv_named_file_with_non_csv_content_fails_the_sniff(tmp_path):
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"fps": 30, "codec": "h264"}\n',
+        "Calibration notes; read first\nNo table here.\n",
+    ],
+)
+def test_csv_named_file_with_non_csv_content_fails_the_sniff(tmp_path, text):
     """Verify the content sniff catches a .csv extension that lies about its content."""
 
-    path = _csv(tmp_path, "not_really.csv", '{"fps": 30, "codec": "h264"}\n')
+    path = _csv(tmp_path, "not_really.csv", text)
 
     assert CsvAdapter().detect(path) == 0.0
 
