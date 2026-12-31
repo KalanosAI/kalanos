@@ -417,6 +417,9 @@ class Stream(BaseModel):
     is_planned : bool
         Whether the timestamps are when planned points are due, several to a message,
         as in a trajectory, so the time between two plans holds no missing sample.
+    is_unit_guessed : bool
+        Whether the unit `timestamps` were converted from was guessed
+        from the size of the steps, so a rate in Hz can be off by a power of 1000.
     channels : list[Channel]
         The scalar series inside this stream.
     """
@@ -443,6 +446,7 @@ class Stream(BaseModel):
     is_regular: bool = False
     is_static: bool = False
     is_planned: bool = False
+    is_unit_guessed: bool = False
     channels: list[Channel] = Field(default_factory=list)
 
     @model_validator(mode="after")

@@ -30,6 +30,8 @@ from kalanos.analysis.models.report import Report
 from kalanos.analysis.models.schema import RefusalCode
 from kalanos.analysis.models.scoring import Finding
 from kalanos.analysis.scoring.cameras import _TOO_FEW_FOOTAGE
+from kalanos.api import grade
+from kalanos.assets.policy import load_policy
 from kalanos.cli import app
 from kalanos.core.settings import get_settings
 
@@ -134,6 +136,45 @@ def _repeated_arm(tmp_path: Path) -> Path:
     path = tmp_path / "arm.hdf5"
     write_arm(path, 4, glitched=set(), jittered={0, 1, 2, 3}, repeated={1})
     return path
+
+
+def _scaled_lerobot(root: Path, scale: float = 1.0) -> Path:
+    """Copy the LeRobot fixture to `root`, multiplying episode 0's timestamps."""
+
+    shutil.copytree(str(LEROBOT_FIXTURE), root)
+    data = root / "data" / "chunk-000" / "file-000.parquet"
+    frame = pl.read_parquet(data)
+    stamps = pl.col("timestamp")
+    frame.with_columns(
+        pl.when(pl.col("episode_index") == 0)
+        .then(stamps * scale)
+        .otherwise(stamps)
+        .cast(frame["timestamp"].dtype)
+        .alias("timestamp")
+    ).write_parquet(data)
+    return root
+
+
+def _rate_findings(report: Report) -> list[Finding]:
+    """The report's findings on a recorded rate off the declared one."""
+
+    return [f for f in report.findings if f.metric_id == "timing.recorded_hz"]
+
+
+def _statuses(report: Report) -> list[str]:
+    """Each episode's eligibility status, in report order."""
+
+    return [e.eligibility.status.value for e in report.episodes if e.eligibility]
+
+
+def _scores(report: Report) -> list[tuple]:
+    """Each episode's score, grade and family scores, in report order."""
+
+    return [
+        (e.score.score, e.score.grade, e.score.families)
+        for e in report.episodes
+        if e.score
+    ]
 
 
 def _order_findings(report: Report, episode_id: str) -> list[Finding]:
@@ -727,3 +768,87 @@ def test_a_gap_in_one_lerobot_episode_sends_it_alone_to_review(tmp_path):
     assert {entry["stream"] for entry in finding.evidence["shared_by"]} == affected - {
         finding.stream
     }
+
+
+@pytest.mark.parametrize(
+    ("scale", "recorded_hz"),
+    [(2, 15), (30 / 25, 25), (31 / 30, 900 / 31), (1000, 0.03)],
+    ids=["every other sample", "25 Hz", "30 against 31 Hz", "milliseconds"],
+)
+def test_a_rate_off_the_declared_one_sends_its_episode_alone_to_review(
+    tmp_path, scale, recorded_hz
+):
+    """Verify one finding per episode gives both rates, and no score moves."""
+
+    clean = _grade(_scaled_lerobot(tmp_path / "clean"))
+    report = _grade(_scaled_lerobot(tmp_path / "scaled", scale))
+
+    assert _statuses(report) == ["review", "pass"]
+    [finding] = _rate_findings(report)
+    episode = report.episodes[0]
+    assert episode.id.endswith("episode_000000")
+    assert finding.episode_id == episode.id
+    assert finding.value == pytest.approx(recorded_hz, rel=1e-4)
+    assert finding.evidence["target"] == 30
+    assert len(episode.streams) >= 2
+    assert {entry["stream"] for entry in finding.evidence["shared_by"]} == {
+        stream.taxonomy_type for stream in episode.streams
+    } - {finding.stream}
+    assert len(_scores(clean)) == 2
+    assert _scores(report) == _scores(clean)
+
+
+def test_a_relaxed_band_for_one_type_hides_no_finding_on_the_others(tmp_path):
+    """Verify streams on one clock merge only with those graded the same."""
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        """
+extends: default
+metrics:
+  timing.recorded_hz:
+    mode: abs_dev
+    target: nominal_hz
+    target_source: nominal_rate_hz
+    thresholds:
+      default: {good: 0.01, bad: 0.03}
+      proprio.joint_position: {good: 0.01, bad: 5}
+"""
+    )
+
+    root = _scaled_lerobot(tmp_path / "lerobot", 2)
+    report = grade(root, policy=load_policy(policy))
+
+    findings = {f.severity.value: f for f in _rate_findings(report)}
+    assert len(_rate_findings(report)) == 2
+    assert findings["warning"].stream == "proprio.joint_position"
+    assert "shared_by" not in findings["warning"].evidence
+    assert findings["critical"].consequence == "review"
+    assert len(findings["critical"].evidence["shared_by"]) == 2
+
+
+def test_a_declared_rate_below_the_recorded_one_sends_every_episode_to_review(
+    tmp_path,
+):
+    root = _scaled_lerobot(tmp_path / "lerobot")
+    info = root / "meta" / "info.json"
+    info.write_text(json.dumps({**json.loads(info.read_text()), "fps": 15}))
+
+    report = _grade(root)
+
+    assert _statuses(report) == ["review", "review"]
+    assert {f.episode_id for f in _rate_findings(report)} == {
+        e.id for e in report.episodes
+    }
+
+
+@pytest.mark.parametrize(
+    ("scale", "severities"),
+    [(1, []), (1.005, []), (1.02, ["warning"])],
+    ids=["untouched", "0.5% off", "2% off"],
+)
+def test_a_rate_close_to_the_declared_one_passes(tmp_path, scale, severities):
+    report = _grade(_scaled_lerobot(tmp_path / "lerobot", scale))
+
+    assert [f.severity.value for f in _rate_findings(report)] == severities
+    assert _statuses(report) == ["pass", "pass"]

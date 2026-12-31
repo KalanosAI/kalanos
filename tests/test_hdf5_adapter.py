@@ -40,13 +40,19 @@ _LIFT_ENV_ARGS = {"env_name": "Lift", "type": 1, "env_kwargs": {"control_freq": 
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
 
 
+def _ms_ticks(hz: int) -> np.ndarray:
+    """240 samples at `hz` Hz, rounded to whole milliseconds."""
+
+    return np.round(np.arange(240) * 1000 / hz).astype(np.int64)
+
+
 def _write_demos(
     path,
     timestamps,
     *,
     key="timestamps",
     rate=None,
-    dtype: type[np.floating] = np.float64,
+    dtype: type[np.number] = np.float64,
 ):
     """Write a two-demo robomimic-shaped file, each demo carrying `timestamps`."""
 
@@ -1010,3 +1016,82 @@ def test_an_unreadable_string_dataset_gives_no_label_and_the_file_still_reads(
     episodes = list(Hdf5Adapter().episodes(UPath(path)))
 
     assert [e.labels for e in episodes] == [{"note": "calm"}, {}]
+
+
+@pytest.mark.parametrize("rate", [float("nan"), -1.0, 0.0])
+def test_a_rate_that_is_not_finite_and_positive_is_skipped(tmp_path, rate):
+    """Verify the next usable rate is read instead, here the root's."""
+
+    path = tmp_path / "rate.hdf5"
+    _write_demos(path, [0.0, 0.1, 0.2], rate=rate)
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz is None
+
+    with h5py.File(str(path), "a") as store:
+        store.attrs["fps"] = 10.0
+    assert Hdf5Adapter().describe(UPath(path)).nominal_rate_hz == 10.0
+
+
+@pytest.mark.parametrize(
+    ("ticks", "rate", "verdict"),
+    [
+        (np.arange(60), 20, None),
+        (np.arange(60) * 1.0, 1, None),
+        (np.arange(60) * 2.0, 0.5, None),
+        (np.arange(60) * 1.02, 1, None),
+        (np.arange(60), 1000, "good"),
+        (np.arange(60) / 20, 20, "good"),
+        (np.arange(60) / 19.6, 20, "warning"),
+        (np.arange(60) / 10, 20, "critical"),
+        *((_ms_ticks(hz), hz, "good") for hz in (30, 60, 120)),
+        *((_ms_ticks(hz)[::2], hz, "critical") for hz in (30, 60, 120)),
+    ],
+    ids=[
+        "a step index",
+        "1 Hz in seconds",
+        "0.5 Hz in seconds",
+        "a slow 1 Hz in seconds",
+        "1 kHz in milliseconds",
+        "20 Hz in seconds",
+        "19.6 Hz against 20 Hz",
+        "10 Hz against 20 Hz",
+        *(f"{hz} Hz in milliseconds" for hz in (30, 60, 120)),
+        *(f"{hz} Hz without every other sample" for hz in (30, 60, 120)),
+    ],
+)
+def test_a_guessed_time_unit_is_not_reported_as_a_wrong_rate(
+    tmp_path, ticks, rate, verdict
+):
+    """Verify the rate is graded only when the guessed unit can be relied on."""
+
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "ticks.hdf5"
+    _write_demos(path, ticks, rate=rate, dtype=ticks.dtype.type)
+
+    report = grade(path)
+
+    findings = [f for f in report.findings if f.metric_id == "timing.recorded_hz"]
+    results = [
+        s.metrics["recorded_hz"] for episode in report.episodes for s in episode.streams
+    ]
+    assert len(results) == 2
+    if verdict is None:
+        assert all(r.status == "not_applicable" for r in results)
+        assert all("time unit is a guess" in r.evidence["reason"] for r in results)
+    else:
+        assert all(r.status == verdict for r in results)
+    consequences = {"warning": "report_only", "critical": "review"}
+    expected = [consequences[verdict]] * 2 if verdict in consequences else []
+    assert [f.consequence for f in findings] == expected
+
+
+def test_a_guessed_time_unit_without_a_declared_rate_still_gives_a_rate(tmp_path):
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "undeclared.hdf5"
+    _write_demos(path, np.arange(60))
+
+    stream = grade(path).episodes[0].streams[0]
+
+    assert stream.metrics["recorded_hz"].value == pytest.approx(1000)
+    assert stream.metrics["recorded_hz"].status == "report_only"

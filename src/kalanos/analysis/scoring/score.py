@@ -493,6 +493,8 @@ def _resolve(
 
     # Step 4: graded, and there is a full band to grade against.
     evidence.pop("ungraded_reason", None)
+    if metric_policy.mode == ScoreMode.ABS_DEV and metric_policy.target is not None:
+        evidence["target"] = metric_policy.limits[metric_policy.target]
     status = _status_for_points(points)
     # A channel that never changed in an episode is an unused joint or a
     # disconnected sensor, and the data cannot tell which; either way it does

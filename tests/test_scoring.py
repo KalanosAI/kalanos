@@ -478,6 +478,7 @@ def test_abs_dev_scores_full_points_when_the_value_equals_its_declared_target():
     )
 
     assert resolved.status == MetricStatus.GOOD
+    assert resolved.evidence["target"] == 100.0
 
 
 def test_abs_dev_scores_no_points_once_deviation_reaches_the_bad_bound():
@@ -535,6 +536,7 @@ def test_abs_dev_with_no_target_declared_under_limits_stays_report_only():
 
     assert resolved.status == MetricStatus.REPORT_ONLY
     assert "nominal_hz" in resolved.evidence["ungraded_reason"]
+    assert "target" not in resolved.evidence
 
 
 def test_dt_jitter_and_effective_hz_stay_report_only_with_a_fresh_reason():

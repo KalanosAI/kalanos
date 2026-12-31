@@ -708,6 +708,18 @@ def test_a_steady_stream_at_half_its_declared_rate_has_no_gap():
     assert gap_result(grid(15, 100), nominal_rate_hz=30).value == 0
 
 
+@pytest.mark.parametrize("hz", [30, 60, 120])
+def test_the_recorded_rate_survives_timestamps_rounded_to_a_millisecond(hz):
+    """The samples lost between rows 200 and 260 don't move it either."""
+
+    rounded = [round(t, 3) for t in grid(hz, 600, range(200, 260))]
+
+    result = metrics(signal(rounded))["recorded_hz"]
+
+    assert result.value == pytest.approx(hz, rel=1e-3)
+    assert result.evidence["median_gap_s"] == pytest.approx(round(1 / hz, 3))
+
+
 @pytest.mark.parametrize("hz", [10, 20])
 def test_a_clean_stream_has_no_gap(hz):
     result = gap_result(grid(hz, 200))

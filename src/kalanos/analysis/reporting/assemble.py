@@ -962,7 +962,7 @@ def _merge_shared_timelines(
 
     Two findings merge when their metric is in `ONE_FINDING_PER_CLOCK`,
     their streams carry the same clock `domain`, `source_field` and timestamps,
-    and they report the same value with the same evidence.
+    and they report the same value, severity and consequence with the same evidence.
     The first one stays where it was and lists the others under `shared_by`.
 
     Parameters
@@ -1003,7 +1003,13 @@ def _merge_shared_timelines(
         if timeline is None:
             kept.append(finding)
             continue
-        key = (timeline, finding.value, to_json(finding.evidence))
+        key = (
+            timeline,
+            finding.value,
+            finding.severity,
+            finding.consequence,
+            to_json(finding.evidence),
+        )
         if key not in shared:
             shared[key] = (len(kept), [])
             kept.append(finding)

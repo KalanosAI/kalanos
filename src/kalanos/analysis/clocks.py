@@ -18,7 +18,7 @@ from kalanos.analysis.models.domain import ClockInfo, Stream
 # ░█░░░█░█░█░█░▀▀█░░█░░█▀█░█░█░░█░░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀░▀░▀░░▀░░▀▀▀
 
-_SECONDS_PER_UNIT: dict[str | None, float] = {
+SECONDS_PER_UNIT: dict[str | None, float] = {
     "s": 1.0,
     "ms": 1e-3,
     "us": 1e-6,
@@ -114,7 +114,7 @@ def samples(stream: Stream) -> ClockSamples:
     if not stream.source_order.preserved and indices is None:
         return ClockSamples([], [], n, [], "source row order is unavailable")
     indices = list(range(n)) if indices is None else indices
-    factor = info.tick_period_s or _SECONDS_PER_UNIT.get(info.native_unit)
+    factor = info.tick_period_s or SECONDS_PER_UNIT.get(info.native_unit)
     native = stream.native_timestamps
     values = native.to_list() if native is not None else stream.timestamps.to_list()
     scale = factor if native is not None and factor is not None else 1.0

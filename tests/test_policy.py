@@ -71,7 +71,7 @@ DEFAULT_METRIC_WEIGHTS: dict[str, float | None] = {
     "timing.dt_jitter_ms":                 3,
     "timing.drop_rate":                    4,
     "timing.sample_gaps":                  0,
-    "timing.recorded_hz":                  1,
+    "timing.recorded_hz":                  0,
     "timing.recorded_dt_spread_ms":        1,
     "timing.recorded_drop_estimate":       2,
     "timing.monotonic_violations":         4,
@@ -272,6 +272,10 @@ def test_the_default_policy_bands_match_the_documented_numbers():
     assert band.good == pytest.approx(0.001)
     assert band.bad == pytest.approx(1.0)
 
+    band = _entry(policy, "recorded_hz").thresholds["default"]
+    assert band.good == pytest.approx(0.01)
+    assert band.bad == pytest.approx(0.03)
+
     band = _entry(policy, "missing_pct").thresholds["default"]
     assert band.good == pytest.approx(0.5)
     assert band.bad == pytest.approx(5.0)
@@ -377,6 +381,18 @@ def test_effective_hz_grades_relative_deviation_from_a_declared_nominal_rate():
     assert effective_hz.target == "nominal_hz"
     assert effective_hz.target_source == "nominal_rate_hz"
     assert effective_hz.limits == {}
+
+
+def test_recorded_hz_grades_against_the_declared_rate_without_moving_scores():
+    """Verify recorded_hz reads the dataset's declared rate and has weight 0."""
+
+    recorded_hz = _entry(load_default_policy(), "recorded_hz")
+
+    assert recorded_hz.weight == 0
+    assert recorded_hz.mode == ScoreMode.ABS_DEV
+    assert recorded_hz.target == "nominal_hz"
+    assert recorded_hz.target_source == "nominal_rate_hz"
+    assert recorded_hz.limits == {}
 
 
 def test_the_default_policy_weights_match_the_documented_numbers():

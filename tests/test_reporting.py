@@ -1916,6 +1916,22 @@ def test_findings_merge_under_whatever_family_the_policy_files_the_metric():
     ]
 
 
+def test_a_critical_finding_stays_apart_from_a_warning_on_its_timeline():
+    """Verify a warning on one stream never stands for a critical finding on another."""
+
+    first = _timeline_stream("robot.joint.position", _CLOCK)
+    second = _timeline_stream("robot.gripper.width", _CLOCK)
+    warning = _order_finding(first, indices=[2]).model_copy(
+        update={
+            "severity": Severity.WARNING,
+            "consequence": Consequence.REPORT_ONLY,
+        }
+    )
+    findings = [warning, _order_finding(second, indices=[2])]
+
+    assert _merge_shared_timelines(findings, [first, second]) == findings
+
+
 def test_findings_on_one_clock_with_different_rows_stay_apart():
     """Verify streams on one clock that name different rows keep their own findings."""
 

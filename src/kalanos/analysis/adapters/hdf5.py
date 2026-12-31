@@ -375,14 +375,17 @@ def _declared_rate(container: h5py.Group, root: h5py.Group) -> float | None:
     Returns
     -------
     float | None
-        The first rate found, or None when neither group declares one.
+        The first finite positive rate found, or None when neither group declares one.
     """
 
     for group in (container, root):
         for attr_name in _RATE_ATTRS:
             value = group.attrs.get(attr_name)
-            if value is not None:
-                return float(value)
+            if value is None:
+                continue
+            rate = float(value)
+            if math.isfinite(rate) and rate > 0:
+                return rate
         rate = _env_args_rate(group)
         if rate is not None:
             return rate
@@ -695,6 +698,8 @@ def _episode_streams(
                 update={
                     "clock_info": clock_info.model_copy(deep=True),
                     "native_timestamps": native,
+                    "is_unit_guessed": recorded is not None
+                    and clock_info.native_unit != "unknown",
                 }
             )
         )

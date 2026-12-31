@@ -43,11 +43,13 @@ from kalanos.analysis.reporting.families import (
     format_lowest,
 )
 from kalanos.api import _grade, grade
+from kalanos.assets.policy import load_policy
 
 # Local
 from helpers import (
     CSV_FIXTURE,
     FIXTURES_DIR,
+    HDF5_FIXTURE,
     LEROBOT_FIXTURE,
     UNREADABLE_V3_PARQUETS,
 )
@@ -276,6 +278,21 @@ def _missing(
             "family": "timing",
             "episode_id": episode_id,
             "evidence": {"n_stretches": stretches, "runs_s": [list(longest)]},
+        }
+    )
+
+
+def _off_rate(report: Report, episode_id: str, recorded: float) -> Finding:
+    """A finding on `episode_id` for a rate off the 30 Hz its dataset declares."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"rate-{episode_id}",
+            "metric_id": "timing.recorded_hz",
+            "family": "timing",
+            "episode_id": episode_id,
+            "value": recorded,
+            "evidence": {"target": 30.0},
         }
     )
 
@@ -1378,6 +1395,59 @@ def test_a_missing_samples_row_says_when(vision_report, gaps, expected):
 
     [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
     assert narrow.endswith("missing samples  review")
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        ([15.0], "1 episode - {label}: 15 Hz, declared 30 Hz  review"),
+        ([29.0323], "1 episode - {label}: 29.03 Hz, declared 30 Hz  review"),
+        ([25.0, 50.0, 15.0], "3 episodes - {label}: 50 Hz, declared 30 Hz  review"),
+    ],
+    ids=["one finding", "a fractional rate", "the furthest of three"],
+)
+def test_a_recorded_rate_row_gives_both_rates(csv_report, recorded, expected):
+    """The rates are dropped from a row too narrow for them."""
+
+    label = "recorded rate off the declared one"
+    report = csv_report.model_copy(
+        update={
+            "findings": [
+                _off_rate(csv_report, f"episode-{i}", hz)
+                for i, hz in enumerate(recorded)
+            ]
+        }
+    )
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert expected.format(label=label) in wide
+
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith(f"{label}  review")
+
+
+def test_a_recorded_rate_row_gives_the_rate_the_policy_graded_against(tmp_path):
+    """A policy's own limit wins over the 20 Hz the file declares and records."""
+
+    path = tmp_path / "policy.yaml"
+    path.write_text(
+        """
+extends: default
+metrics:
+  timing.recorded_hz:
+    mode: abs_dev
+    target: nominal_hz
+    target_source: nominal_rate_hz
+    limits: {nominal_hz: 15}
+    thresholds:
+      default: {good: 0.01, bad: 0.03}
+"""
+    )
+
+    report = grade(HDF5_FIXTURE, policy=load_policy(path))
+
+    text = render_terminal(report, width=300)
+    assert "recorded rate off the declared one: 20 Hz, declared 15 Hz" in text
 
 
 def test_the_card_names_the_longest_gap_of_a_graded_recording(tmp_path):

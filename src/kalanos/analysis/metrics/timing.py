@@ -13,6 +13,7 @@ Uniformity alone neither proves generation nor disproves measured capture time.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import math
 import statistics
 from typing import Any
 
@@ -21,6 +22,7 @@ import polars as pl
 
 # Internal
 from kalanos.analysis.clocks import (
+    SECONDS_PER_UNIT,
     SampleGap,
     SampleGaps,
     clock_evidence,
@@ -64,6 +66,11 @@ _REVIEW_GAP_S = 1.0
 # Candidates, like the tolerance below: none is confirmed on labelled recordings.
 _WINDOW_S = 10.0
 _WINDOW_SHARE = 0.05
+# How close a rate is to the declared one to confirm a guessed time unit.
+_UNIT_MATCH = 0.01
+# How close it is in another unit to doubt the guess.
+# Wider, so a rate slightly off in the right unit isn't graded in the wrong one.
+_OTHER_UNIT_MATCH = 0.03
 # Absorbs rounded timestamps: 3 missing samples at 30 Hz cover exactly 0.1 s.
 _LIMIT_TOLERANCE = 0.02
 
@@ -74,12 +81,69 @@ _LISTED_STREAMS = 5
 # Metrics whose findings on streams that read one timestamp column are one defect,
 # so the report keeps one finding for them per episode.
 # Bare names, since the policy picks the family.
-ONE_FINDING_PER_CLOCK = frozenset({"monotonic_violations", "sample_gaps"})
+ONE_FINDING_PER_CLOCK = frozenset(
+    {"monotonic_violations", "recorded_hz", "sample_gaps"}
+)
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
 # ░█░█░█▀▀░░█░░█▀█░█░█░█░█░▀▀█
 # ░▀░▀░▀▀▀░░▀░░▀░▀░▀▀▀░▀▀░░▀▀▀
+
+
+def _usual_interval(gaps: list[float], median_gap: float) -> float:
+    """Average the intervals close to the median, leaving out gaps and bursts.
+
+    The median of timestamps rounded to a coarse step is itself rounded:
+    30 Hz in whole milliseconds has a median interval of 33 ms, or 30.3 Hz.
+    """
+
+    tolerance = TOLERANCE_FRACTION * median_gap
+    return statistics.fmean(gap for gap in gaps if abs(gap - median_gap) <= tolerance)
+
+
+def _unit_doubt(ctx: StreamContext, rate_hz: float, median_gap: float) -> str | None:
+    """Say why a guessed time unit makes the recorded rate unusable.
+
+    Parameters
+    ----------
+    ctx : StreamContext
+        The stream, and the rate its dataset declares.
+    rate_hz : float
+        The recorded rate, in the guessed unit.
+    median_gap : float
+        The median interval, in seconds of the guessed unit.
+
+    Returns
+    -------
+    str or None
+        The reason, or `None` when the unit is known, no rate is declared,
+        the two rates agree, or no other unit would explain the difference.
+    """
+
+    declared = ctx.nominal_rate_hz
+    if not ctx.stream.is_unit_guessed or declared is None:
+        return None
+
+    def matches(rate: float, tolerance: float) -> bool:
+        return abs(rate - declared) <= tolerance * declared
+
+    if matches(rate_hz, _UNIT_MATCH):
+        return None
+    info = ctx.stream.clock_info or ClockInfo.from_legacy(ctx.stream.clock)
+    # A step of 1 can also be a row number, which has no unit.
+    counts_rows = math.isclose(
+        median_gap, SECONDS_PER_UNIT.get(info.native_unit, 1.0), rel_tol=1e-6
+    )
+    if counts_rows or any(
+        matches(rate_hz * 1000.0**power, _OTHER_UNIT_MATCH)
+        for power in (-3, -2, -1, 1, 2, 3)
+    ):
+        return (
+            "the time unit is a guess from the size of the steps, "
+            f"which the declared {declared:g} Hz does not settle"
+        )
+    return None
 
 
 def _cadence(ctx: StreamContext, *, acquisition: bool, kind: str) -> MetricResult:
@@ -120,7 +184,8 @@ def _cadence(ctx: StreamContext, *, acquisition: bool, kind: str) -> MetricResul
     median_gap = statistics.median(data.gaps)
     evidence["median_gap_s"] = median_gap
     if kind == "rate":
-        value, unit = 1.0 / median_gap, "Hz"
+        interval = median_gap if acquisition else _usual_interval(data.gaps, median_gap)
+        value, unit = 1.0 / interval, "Hz"
     elif kind == "spread":
         value, unit = statistics.stdev(data.gaps) * 1000.0, "ms"
     else:
@@ -172,11 +237,33 @@ def drop_rate(ctx: StreamContext) -> MetricResult:
 
 
 @metric(
-    level=Level.STREAM, family=Family.TIMING, requires=Requires(), label="recorded rate"
+    level=Level.STREAM,
+    family=Family.TIMING,
+    requires=Requires(),
+    label="recorded rate off the declared one",
 )
 def recorded_hz(ctx: StreamContext) -> MetricResult:
-    """Median cadence of the recorded timeline, including generated grids."""
-    return _cadence(ctx, acquisition=False, kind="rate")
+    """Usual cadence of the recorded timeline, including generated grids.
+
+    The reciprocal of the mean interval, over those close to the median one.
+    A difference from the declared rate does not say which one is wrong,
+    or whether samples were lost.
+    Not applicable when the time unit is a guess the declared rate does not settle.
+    """
+    result = _cadence(ctx, acquisition=False, kind="rate")
+    if result.value is None:
+        return result
+    evidence = dict(result.evidence)
+    reason = _unit_doubt(ctx, result.value, evidence["median_gap_s"])
+    if reason is None:
+        return result
+    del evidence["ungraded_reason"]
+    return MetricResult(
+        value=None,
+        unit=None,
+        status=MetricStatus.NOT_APPLICABLE,
+        evidence={**evidence, "reason": reason},
+    )
 
 
 @metric(

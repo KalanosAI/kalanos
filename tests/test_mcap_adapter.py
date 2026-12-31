@@ -5152,6 +5152,26 @@ def test_a_bag_without_missing_messages_raises_no_gap(tmp_path, command_hz):
     assert all(s.metrics["sample_gaps"].value == 0 for s in streams.values())
 
 
+def test_a_bag_declares_no_rate_to_compare_the_recorded_one_with(tmp_path):
+    (tmp_path / "bag").mkdir()
+
+    report, streams = _graded_topics(
+        tmp_path,
+        [
+            _joint_topic(
+                "/joint_states", _joint_state_messages(100, 100_000_000, _swing)
+            )
+        ],
+    )
+
+    result = streams["/joint_states"].metrics["recorded_hz"]
+    assert result.value == pytest.approx(10)
+    assert result.status is MetricStatus.REPORT_ONLY
+    assert "target" not in result.evidence
+    assert [f for f in report.findings if f.metric_id == "timing.recorded_hz"] == []
+    assert _verdict(report) == "pass"
+
+
 def test_a_log_timed_topic_is_checked_for_missing_messages(tmp_path):
     (tmp_path / "bag").mkdir()
     times = [2_000_000_000 + i * 100_000_000 for i in range(100)]

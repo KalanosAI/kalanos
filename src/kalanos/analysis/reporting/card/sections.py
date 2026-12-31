@@ -9,6 +9,7 @@ or no lines at all when it has nothing to say about this report.
 # ░▀▀▀░▀▀▀░▀▀░░▀░▀░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
 
 # Built-in
+import math
 import textwrap
 from collections import Counter
 from collections.abc import Iterable
@@ -865,6 +866,46 @@ def _gap_range(members: list[Finding], times: bool = True) -> str:
     return f"{' at' if single else ', longest at'} {_first_range(longest)}"
 
 
+def _rate_mismatch(members: list[Finding], times: bool = True) -> str:
+    """Give the recorded and declared rates of one Findings row's members.
+
+    The declared rate is the one grading used, which a policy can set itself.
+
+    Parameters
+    ----------
+    members : list[Finding]
+        Every finding of the row, in report order.
+    times : bool
+        Whether to give the rates at all.
+
+    Returns
+    -------
+    str
+        `: <recorded> Hz, declared <declared> Hz`,
+        from the recorded-rate finding furthest from its declared rate.
+        Empty when `times` is unset or no finding holds both rates.
+    """
+
+    if not times:
+        return ""
+    rates: list[tuple[float, float]] = []
+    for finding in members:
+        declared = finding.evidence.get("target")
+        if (
+            finding.metric_id == "timing.recorded_hz"
+            and isinstance(declared, int | float)
+            and not isinstance(declared, bool)
+            and math.isfinite(declared)
+            and declared > 0
+            and math.isfinite(finding.value)
+        ):
+            rates.append((finding.value, declared))
+    if not rates:
+        return ""
+    recorded, declared = max(rates, key=lambda rate: abs(rate[0] / rate[1] - 1))
+    return f": {recorded:.4g} Hz, declared {declared:.4g} Hz"
+
+
 def _backwards_start(members: list[Finding], times: bool = True) -> str:
     """Say when the clock first steps back among one Findings row's members.
 
@@ -902,14 +943,16 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
     members : list[Finding]
         Every finding of the row, in report order.
     times : bool
-        Whether the labels that can say when something happened do.
+        Whether the labels that can say when something happened,
+        or at what rates, do.
 
     Returns
     -------
     list[str]
         The distinct metric labels, the repeated-frames one carrying
-        where its freeze starts, and the low-sharpness, missing-samples
-        and backwards-timestamps ones when.
+        where its freeze starts, the low-sharpness, missing-samples
+        and backwards-timestamps ones when,
+        and the recorded-rate one both rates.
     """
 
     # Computed once per row, since a row can hold a finding per episode.
@@ -917,6 +960,7 @@ def _finding_labels(members: list[Finding], times: bool = True) -> list[str]:
         "vision.frozen_frame_pct": _freeze_start(members, times),
         "vision.sharpness_score": _soft_start(members, times),
         "timing.sample_gaps": _gap_range(members, times),
+        "timing.recorded_hz": _rate_mismatch(members, times),
         "timing.monotonic_violations": _backwards_start(members, times),
     }
     return _distinct(
@@ -984,8 +1028,8 @@ def findings(report: Report, ctx: CardContext) -> list[Text]:
         right(n_episodes, _finding_labels(members), consequence)
         for _, consequence, n_episodes, members in shown
     ]
-    # A long topic name and a late time range can push the consequence off the line.
-    # The range then goes, since the report keeps it in `runs_s`.
+    # A long topic name with a time range or rates can push the consequence off.
+    # Those then go, since the report keeps them in the evidence.
     width = _right_width(
         [(row[0], cell) for row, cell in zip(shown, cells, strict=True)], ctx
     )

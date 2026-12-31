@@ -12,7 +12,6 @@ schema_version: 1
 # A family scores in an episode only when at least one of its `core` metrics graded there.
 metrics:
   # Recorded-axis diagnostics are report-only. They establish no capture quality.
-  timing.recorded_hz: {weight: 1}
   timing.recorded_dt_spread_ms: {weight: 1}
   timing.recorded_drop_estimate: {weight: 2}
 
@@ -28,13 +27,26 @@ metrics:
   # The value is the ratio to the nearest review limit (docs/METRICS.md): any missing sample warns, and 1 requests review.
   # Candidate: the limits are unconfirmed against labelled recordings.
   # good is just above 0: one missing sample reads at least 10 / rate in Hz, so it warns at any rate below 10 kHz.
-  # Weight 0: it never moves the timing score.
+  # Weight 0: it doesn't move the timing score unless a policy sets fail_penalty.
   timing.sample_gaps:
     weight: 0
     thresholds:
       default:
         good: 0.001
         bad: 1
+
+  # Grades how far the recorded rate is from the one the dataset declares, on any clock. Ungraded where none is declared.
+  # Candidate: real LeRobot datasets stay within 0.05%, and the bounds are unconfirmed against labelled recordings.
+  # Weight 0: it doesn't move the timing score unless a policy sets fail_penalty.
+  timing.recorded_hz:
+    weight: 0
+    mode: abs_dev
+    target: nominal_hz
+    target_source: nominal_rate_hz
+    thresholds:
+      default:
+        good: 0.01
+        bad: 0.03
 
   # Good bound only, at 100 Hz specifically, and unconfirmed against real
   # recordings; bad is still to define. Kept one-sided on purpose: an
