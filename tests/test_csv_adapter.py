@@ -12,6 +12,7 @@ from pathlib import Path
 
 # External
 import pytest
+from upath import UPath
 
 # Internal
 from kalanos.analysis.adapters.csv import CsvAdapter
@@ -101,10 +102,17 @@ def test_detect_bids_the_generic_table_band_below_any_specialised_adapter(tmp_pa
     assert adapter.detect(tmp_path / "no_extension") == 0.0
 
 
-def test_csv_named_file_with_non_csv_content_fails_the_sniff(tmp_path):
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"fps": 30, "codec": "h264"}\n',
+        "Calibration notes; read first\nNo table here.\n",
+    ],
+)
+def test_csv_named_file_with_non_csv_content_fails_the_sniff(tmp_path, text):
     """Verify the content sniff catches a .csv extension that lies about its content."""
 
-    path = _csv(tmp_path, "not_really.csv", '{"fps": 30, "codec": "h264"}\n')
+    path = _csv(tmp_path, "not_really.csv", text)
 
     assert CsvAdapter().detect(path) == 0.0
 
@@ -225,6 +233,71 @@ def test_a_mystery_column_reaches_the_payload_intact(tmp_path):
     frame = stream.payload.fetch()
     assert frame.columns == ["mystery"]
     assert frame["mystery"].to_list() == [7, 9]
+
+
+def test_a_decimal_comma_column_is_kept_with_its_values(tmp_path):
+    """Verify a spreadsheet export with decimal commas keeps every channel."""
+
+    path = _csv(
+        tmp_path,
+        "excel.csv",
+        "t_ms;tcp_pose_x_mm;motor_rpm\n0;100,00;1000\n10;103,33;1013\n",
+    )
+
+    episode = next(CsvAdapter().episodes(path))
+
+    values = {
+        name: stream.payload.fetch()[name].to_list()
+        for stream in episode.streams
+        for name in stream.payload.fetch().columns
+    }
+    assert values == {"tcp_pose_x_mm": [100.0, 103.33], "motor_rpm": [1000, 1013]}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            "t_s;x_m\n" + "".join(f"{i / 10:.1f};{i * 1.7:.2f}\n" for i in range(40)),
+            id="time_in_seconds",
+        ),
+        pytest.param("t_ms;x\n0;5\n10;-1.5E-3\n20;\n30;+2.0\n", id="mixed_notation"),
+    ],
+)
+def test_decimal_commas_read_like_the_same_file_with_points(tmp_path, text):
+    """Verify the header and every value match the decimal-point twin's."""
+
+    points = CsvAdapter().parse(UPath(_csv(tmp_path, "points.csv", text)))
+    commas = CsvAdapter().parse(
+        UPath(_csv(tmp_path, "commas.csv", text.replace(".", ",")))
+    )
+
+    assert all(dtype.is_numeric() for dtype in points.frame.dtypes)
+    assert commas.frame.equals(points.frame)
+    assert commas.frame.schema == points.frame.schema
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "values"),
+    [
+        pytest.param(";", ["1.234,56", "1.235,56"], id="grouped_thousands"),
+        pytest.param(";", ["1,234", "999.5"], id="both_marks_in_one_column"),
+        pytest.param(";", ["1,2,3", "4,5,6"], id="lists"),
+        pytest.param(";", ["1,5", "n/a"], id="text_beside_numbers"),
+        pytest.param("\t", ["1,234", "1,235"], id="ambiguous_without_semicolons"),
+    ],
+)
+def test_a_value_that_may_not_be_a_decimal_comma_stays_text(
+    tmp_path, delimiter, values
+):
+    """Verify a comma that can mean something else is never read as a decimal mark."""
+
+    rows = "".join(f"{i * 10}{delimiter}{value}\n" for i, value in enumerate(values))
+    path = _csv(tmp_path, "unsure.csv", f"t_ms{delimiter}x\n{rows}")
+
+    frame = CsvAdapter().parse(UPath(path)).frame
+
+    assert frame["x"].to_list() == values
 
 
 def test_a_keyless_source_yields_one_single_group_with_no_instance(tmp_path):

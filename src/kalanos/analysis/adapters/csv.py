@@ -37,12 +37,10 @@ _SUFFIX = ".csv"
 
 
 def _looks_delimited(path: UPath) -> bool:
-    """Sniff whether a file's first line is delimited like CSV.
+    """Check whether the first line has multiple fields in a supported CSV dialect.
 
-    Reads only the first line:
-    - Rejects an empty first line
-    - Line opening with `{` or `[`
-    - Line with no comma-separated fields
+    Read the first line and reject blank lines and JSON openers. Check for comma
+    separation first, then use the parser's dialect sniff for other delimiters.
 
     Parameters
     ----------
@@ -52,7 +50,7 @@ def _looks_delimited(path: UPath) -> bool:
     Returns
     -------
     bool
-        Whether the first line parses as more than one comma-delimited field,
+        Whether the first line parses as more than one delimited field,
         or `False` if the file could not be opened, decoded, or parsed —
         `detect` must not raise.
     """
@@ -65,10 +63,48 @@ def _looks_delimited(path: UPath) -> bool:
         if not stripped or stripped[0] in "{[":
             return False
 
-        fields = next(csv.reader([first_line]))
+        if len(next(csv.reader([first_line]))) > 1:
+            return True
+
+        delimiter = sniff_dialect(path).delimiter
+        return (
+            delimiter != ","
+            and len(next(csv.reader([first_line], delimiter=delimiter))) > 1
+        )
     except (OSError, UnicodeDecodeError, csv.Error):
         return False
-    return len(fields) > 1
+
+
+def _read_decimal_commas(frame: pl.DataFrame) -> pl.DataFrame:
+    """Turn text columns of decimal-comma numbers, such as `100,00`, into floats.
+
+    A column is converted only when every value is such a number or a whole one.
+    A column that also holds a point stays text: in `1.234,56`, or in `1,234`
+    beside `999.5`, one of the marks groups thousands.
+
+    Parameters
+    ----------
+    frame : pl.DataFrame
+        A semicolon-delimited file's rows, as read with decimal points.
+
+    Returns
+    -------
+    pl.DataFrame
+        The rows with those columns as `Float64` and every other column unchanged.
+    """
+
+    converted = []
+    for column in frame.select(pl.col(pl.String)).iter_columns():
+        if not column.str.contains(",", literal=True).any():
+            continue
+        if column.str.contains(".", literal=True).any():
+            continue
+        numbers = column.str.replace(",", ".", literal=True).cast(
+            pl.Float64, strict=False
+        )
+        if numbers.null_count() == column.null_count():
+            converted.append(numbers)
+    return frame.with_columns(converted)
 
 
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
@@ -99,4 +135,8 @@ class CsvAdapter(TabularAdapter):
                 separator=dialect.delimiter,
                 has_header=dialect.has_header,
             )
+        # Spreadsheets switch to semicolons where the comma is the decimal mark.
+        # With a tab or a pipe, `1,234` could as well be a grouped thousand.
+        if dialect.delimiter == ";":
+            frame = _read_decimal_commas(frame)
         return ParsedTable(frame=frame)
