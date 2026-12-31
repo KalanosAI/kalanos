@@ -27,7 +27,7 @@ from kalanos.analysis.adapters.mcap.adapter import McapAdapter
 from kalanos.analysis.clocks import find_sample_gaps, samples
 from kalanos.analysis.execution import use_tier
 from kalanos.analysis.metrics.registry import run_stream_metrics
-from kalanos.analysis.metrics.timing import sample_gaps
+from kalanos.analysis.metrics.timing import _usual_interval, sample_gaps
 from kalanos.analysis.models.domain import (
     Clock,
     ClockInfo,
@@ -798,6 +798,50 @@ def test_an_uneven_device_is_not_judged_by_the_steady_ones_in_its_file(tmp_path)
     assert results["event"].status is MetricStatus.NOT_APPLICABLE
     assert "no steady sampling rate" in results["event"].evidence["reason"]
     assert results["arm0"].value == 0
+
+
+def test_the_usual_interval_is_the_median_when_no_interval_is_close_to_it():
+    assert _usual_interval([0.1, 0.3], 0.2) == 0.2
+    assert _usual_interval([0.1, 0.1, 0.3], 0.1) == pytest.approx(0.1)
+
+
+def test_a_device_with_two_unlike_intervals_grades_with_its_file(tmp_path):
+    """The steady devices of a file make a 3-row one pass for regular too."""
+
+    rows = [(i / 10, f"arm{arm}", float(i)) for arm in range(5) for i in range(100)]
+    rows += [(t, "short", t) for t in (0.0, 0.1, 0.4)]
+    path = tmp_path / "recording.csv"
+    pl.DataFrame(rows, schema=["time_s", "device_id", "position"], orient="row").sort(
+        "time_s", maintain_order=True
+    ).write_csv(path)
+
+    report = grade(path)
+
+    assert report.operational_errors == []
+    [episode] = report.episodes
+    results = {s.instance: s.metrics["recorded_hz"] for s in episode.streams}
+    assert results["short"].value == pytest.approx(5)
+
+
+@pytest.mark.parametrize("gap_s", [0.16, 0.2, 0.24])
+def test_streams_recording_during_a_gap_of_one_sample_are_named(gap_s):
+    """A gap under two intervals still gives an ordered range to search."""
+
+    def on_clock(values, name):
+        stream = signal(values)
+        assert stream.clock_info is not None
+        clock = stream.clock_info.model_copy(update={"domain": "bag"})
+        return stream.model_copy(update={"clock_info": clock, "source_field": name})
+
+    before = grid(10, 50)
+    late = on_clock(before + [4.9 + gap_s + i / 10 for i in range(50)], "/late")
+    other = on_clock(grid(10, 100), "/other")
+
+    evidence = sample_gaps(stream_context(late, episode_streams=[late, other])).evidence
+
+    [gap] = evidence["gaps"]
+    assert gap["start_s"] < gap["missing_from_s"] <= gap["missing_to_s"] < gap["end_s"]
+    assert evidence["recording_during_longest_gap"] == ["/other"]
 
 
 def test_many_gaps_are_listed_up_to_a_limit():

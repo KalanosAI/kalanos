@@ -1095,3 +1095,46 @@ def test_a_guessed_time_unit_without_a_declared_rate_still_gives_a_rate(tmp_path
 
     assert stream.metrics["recorded_hz"].value == pytest.approx(1000)
     assert stream.metrics["recorded_hz"].status == "report_only"
+
+
+@pytest.mark.parametrize(
+    ("ticks", "rate", "counted"),
+    [
+        (np.arange(400), 20, False),
+        (np.arange(400) * 1.0, 1, False),
+        (np.arange(400) / 20, 20, True),
+        (np.arange(400), 1000, True),
+    ],
+    ids=["a step index", "1 Hz in seconds", "20 Hz in seconds", "1 kHz"],
+)
+def test_missing_samples_are_not_counted_on_a_doubted_time_unit(
+    tmp_path, ticks, rate, counted
+):
+    """Verify the unit `recorded_hz` rejects times no gap either."""
+
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "ticks.hdf5"
+    lost = np.delete(ticks, np.arange(100, 110))
+    _write_demos(path, lost, rate=rate, dtype=ticks.dtype.type)
+
+    report = grade(path)
+
+    findings = [f for f in report.findings if f.metric_id == "timing.sample_gaps"]
+    metrics = report.episodes[0].streams[0].metrics
+    assert len(findings) == (2 if counted else 0)
+    if counted:
+        assert metrics["sample_gaps"].evidence["missing_samples"] == 10
+    else:
+        assert metrics["sample_gaps"].status == "not_applicable"
+        reason = metrics["sample_gaps"].evidence["reason"]
+        assert reason == metrics["recorded_hz"].evidence["reason"]
+
+
+def test_a_clean_step_index_raises_no_timing_finding(tmp_path):
+    from kalanos.api import grade  # local: keeps the adapter tests import-light
+
+    path = tmp_path / "index.hdf5"
+    _write_demos(path, np.arange(400), rate=20, dtype=np.int64)
+
+    assert [f for f in grade(path).findings if f.family == "timing"] == []

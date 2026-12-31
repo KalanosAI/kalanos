@@ -96,14 +96,16 @@ def _usual_interval(gaps: list[float], median_gap: float) -> float:
 
     The median of timestamps rounded to a coarse step is itself rounded:
     30 Hz in whole milliseconds has a median interval of 33 ms, or 30.3 Hz.
+    The median of two unlike intervals is close to neither, and is returned as is.
     """
 
     tolerance = TOLERANCE_FRACTION * median_gap
-    return statistics.fmean(gap for gap in gaps if abs(gap - median_gap) <= tolerance)
+    close = [gap for gap in gaps if abs(gap - median_gap) <= tolerance]
+    return statistics.fmean(close) if close else median_gap
 
 
 def _unit_doubt(ctx: StreamContext, rate_hz: float, median_gap: float) -> str | None:
-    """Say why a guessed time unit makes the recorded rate unusable.
+    """Say why a guessed time unit makes rates and times in seconds unusable.
 
     Parameters
     ----------
@@ -444,7 +446,8 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
     It says nothing about why the samples are missing,
     and a rate the samples do not keep makes the count unknown.
     A static stream is not applicable: it has no rate.
-    Neither is a planned one: its times are not when samples were recorded.
+    Neither is a planned one: its times are not when samples were recorded,
+    nor one whose time unit is a guess the declared rate does not settle.
     """
     if ctx.stream.is_static:
         return not_applicable(STATIC_REASON, inapplicable=True)
@@ -475,6 +478,9 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
         reason = "fewer than five valid samples"
     if not reason and interval <= 0:
         reason = "the median interval is not positive, so no rate can be measured"
+    if not reason:
+        rate_hz = 1.0 / _usual_interval(data.gaps, interval)
+        reason = _unit_doubt(ctx, rate_hz, interval)
     if not reason and not steady and not keeps_declared:
         reason = "no steady sampling rate, so missing samples cannot be counted"
         if declared is not None:
@@ -527,12 +533,14 @@ def sample_gaps(ctx: StreamContext) -> MetricResult:
 
         # Rounded, so streams on one timeline give equal evidence.
         def described(gap: SampleGap) -> dict[str, float | int]:
+            # A gap under two intervals puts the first of these after the second.
+            missing = sorted((gap.start_s + interval, gap.end_s - interval))
             return {
                 "start_s": round(gap.start_s, 6),
                 "end_s": round(gap.end_s, 6),
                 "gap_s": round(length(gap), 6),
-                "missing_from_s": round(gap.start_s + interval, 6),
-                "missing_to_s": round(gap.end_s - interval, 6),
+                "missing_from_s": round(missing[0], 6),
+                "missing_to_s": round(missing[1], 6),
                 "n_missing": gap.n_missing,
                 "end_row": gap.end_row,
             }
