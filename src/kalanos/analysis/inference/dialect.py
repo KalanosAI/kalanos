@@ -64,7 +64,10 @@ def sniff_dialect(path: UPath) -> CsvDialect:
     # Step 2: let csv.Sniffer resolve delimiter and header from the sample.
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=_CANDIDATE_DELIMITERS)
-        has_header = csv.Sniffer().has_header(sample)
+        # has_header() tells a header by its values not being numbers, and does not
+        # know `0,1` as one, so show it a semicolon file with decimal points.
+        points = sample.replace(",", ".") if dialect.delimiter == ";" else sample
+        has_header = csv.Sniffer().has_header(points)
         logger.debug("%s: dialect %r, header=%s", path, dialect.delimiter, has_header)
         return CsvDialect(
             delimiter=dialect.delimiter,

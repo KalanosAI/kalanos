@@ -75,6 +75,38 @@ def _looks_delimited(path: UPath) -> bool:
         return False
 
 
+def _read_decimal_commas(frame: pl.DataFrame) -> pl.DataFrame:
+    """Turn text columns of decimal-comma numbers, such as `100,00`, into floats.
+
+    A column is converted only when every value is such a number or a whole one.
+    A column that also holds a point stays text: in `1.234,56`, or in `1,234`
+    beside `999.5`, one of the marks groups thousands.
+
+    Parameters
+    ----------
+    frame : pl.DataFrame
+        A semicolon-delimited file's rows, as read with decimal points.
+
+    Returns
+    -------
+    pl.DataFrame
+        The rows with those columns as `Float64` and every other column unchanged.
+    """
+
+    converted = []
+    for column in frame.select(pl.col(pl.String)).iter_columns():
+        if not column.str.contains(",", literal=True).any():
+            continue
+        if column.str.contains(".", literal=True).any():
+            continue
+        numbers = column.str.replace(",", ".", literal=True).cast(
+            pl.Float64, strict=False
+        )
+        if numbers.null_count() == column.null_count():
+            converted.append(numbers)
+    return frame.with_columns(converted)
+
+
 # ░█▀▀░█░░░█▀█░█▀▀░█▀▀░█▀▀░█▀▀
 # ░█░░░█░░░█▀█░▀▀█░▀▀█░█▀▀░▀▀█
 # ░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀
@@ -103,4 +135,8 @@ class CsvAdapter(TabularAdapter):
                 separator=dialect.delimiter,
                 has_header=dialect.has_header,
             )
+        # Spreadsheets switch to semicolons where the comma is the decimal mark.
+        # With a tab or a pipe, `1,234` could as well be a grouped thousand.
+        if dialect.delimiter == ";":
+            frame = _read_decimal_commas(frame)
         return ParsedTable(frame=frame)
