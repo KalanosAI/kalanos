@@ -169,6 +169,9 @@ class ClockInfo(BaseModel):
         What zero means at the source, when declared.
     transforms : list[str]
         Every conversion applied, in order, e.g. `ns->s`, `sorted`.
+    recorder_regular : bool or None
+        Whether the recorder's own log times are steady and never step back.
+        `None` when the stream is timed by them or the source has none.
     """
 
     origin: ClockOrigin = ClockOrigin.UNKNOWN
@@ -180,6 +183,7 @@ class ClockInfo(BaseModel):
     epoch: str | None = None
     transforms: list[str] = Field(default_factory=list)
     tick_period_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recorder_regular: bool | None = None
 
     @classmethod
     def from_legacy(cls, clock: "Clock") -> "ClockInfo":
@@ -410,6 +414,12 @@ class Stream(BaseModel):
     is_static : bool
         Whether each value holds until a later one replaces it, as a static
         transform does, so sample times and repeats describe no motion.
+    is_planned : bool
+        Whether the timestamps are when planned points are due, several to a message,
+        as in a trajectory, so the time between two plans holds no missing sample.
+    is_unit_guessed : bool
+        Whether the unit `timestamps` were converted from was guessed
+        from the size of the steps, so a rate in Hz can be off by a power of 1000.
     channels : list[Channel]
         The scalar series inside this stream.
     """
@@ -435,6 +445,8 @@ class Stream(BaseModel):
     timestamp_dtype: TimestampDtype
     is_regular: bool = False
     is_static: bool = False
+    is_planned: bool = False
+    is_unit_guessed: bool = False
     channels: list[Channel] = Field(default_factory=list)
 
     @model_validator(mode="after")

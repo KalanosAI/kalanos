@@ -193,6 +193,8 @@ class StreamContext(BaseModel):
     simulated : bool
         Whether the footage is rendered by a simulator,
         so identical frames can be a still scene.
+    nominal_rate_hz : float or None
+        The sampling rate the dataset declares, if any.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -205,6 +207,7 @@ class StreamContext(BaseModel):
     reads_payloads: bool = True
     vision: VisionSpec = Field(default_factory=VisionSpec)
     simulated: bool = False
+    nominal_rate_hz: float | None = None
 
     @property
     def timestamps(self) -> pl.Series:

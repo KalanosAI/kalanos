@@ -98,7 +98,9 @@ class _Repeating:
         return 1.0
 
     def describe(self, path: UPath) -> DatasetInfo:
-        return DatasetInfo(adapter=self.name, path=path, episode_count=2)
+        return DatasetInfo(
+            adapter=self.name, path=path, episode_count=2, nominal_rate_hz=30.0
+        )
 
     def episodes(self, path: UPath, sample: int | None = None) -> Iterator[Episode]:
         for _ in range(2):

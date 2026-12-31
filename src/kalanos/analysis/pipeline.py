@@ -989,6 +989,7 @@ def run(
                         adapter_confidence=selection.confidence,
                         policy=episode_policy,
                         simulated=simulated,
+                        nominal_rate_hz=info.nominal_rate_hz,
                     )
                 )
                 del episode, check

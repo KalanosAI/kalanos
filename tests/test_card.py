@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 from typing import cast
 
 # External
+import polars as pl
 import pytest
 from rich.cells import cell_len
 from upath import UPath
@@ -42,11 +43,13 @@ from kalanos.analysis.reporting.families import (
     format_lowest,
 )
 from kalanos.api import _grade, grade
+from kalanos.assets.policy import load_policy
 
 # Local
 from helpers import (
     CSV_FIXTURE,
     FIXTURES_DIR,
+    HDF5_FIXTURE,
     LEROBOT_FIXTURE,
     UNREADABLE_V3_PARQUETS,
 )
@@ -59,7 +62,7 @@ from helpers import (
 
 @pytest.fixture(scope="module")
 def csv_report() -> Report:
-    """The CSV fixture graded under the default scope: one passing episode."""
+    """The CSV fixture graded under the default scope: one episode in review."""
 
     return grade(CSV_FIXTURE)
 
@@ -263,6 +266,37 @@ def _soft(report: Report, episode_id: str, runs_s: list | None = None) -> Findin
     )
 
 
+def _missing(
+    report: Report, episode_id: str, longest: tuple[float, float], stretches: int = 1
+) -> Finding:
+    """A missing-samples finding on `episode_id`, with its longest gap's range."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"missing-{episode_id}",
+            "metric_id": "timing.sample_gaps",
+            "family": "timing",
+            "episode_id": episode_id,
+            "evidence": {"n_stretches": stretches, "runs_s": [list(longest)]},
+        }
+    )
+
+
+def _off_rate(report: Report, episode_id: str, recorded: float) -> Finding:
+    """A finding on `episode_id` for a rate off the 30 Hz its dataset declares."""
+
+    return report.findings[0].model_copy(
+        update={
+            "id": f"rate-{episode_id}",
+            "metric_id": "timing.recorded_hz",
+            "family": "timing",
+            "episode_id": episode_id,
+            "value": recorded,
+            "evidence": {"target": 30.0},
+        }
+    )
+
+
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
 # ░░█░░█▀▀░▀▀█░░█░░▀▀█
 # ░░▀░░▀▀▀░▀▀▀░░▀░░▀▀▀
@@ -344,7 +378,9 @@ def test_a_coverage_gap_reads_as_a_gap_and_never_as_zero(csv_report):
 
 
 def test_needs_attention_is_absent_when_every_episode_passes(csv_report):
-    assert "Needs attention" not in render_terminal(csv_report)
+    report = _flagged(csv_report, ("ep", EligibilityStatus.PASS, 90.0))
+
+    assert "Needs attention" not in render_terminal(report)
 
 
 def test_needs_attention_lists_each_episode_in_review(vision_report):
@@ -1326,6 +1362,133 @@ def test_a_low_sharpness_row_too_wide_for_its_time_keeps_the_consequence(
 
     [row] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
     assert row.endswith("low sharpness  review")
+
+
+@pytest.mark.parametrize(
+    ("gaps", "expected"),
+    [
+        ([((3.9, 5.0), 1)], "1 episode - missing samples at 3.90-5.00 s  review"),
+        (
+            [((3.9, 5.0), 4)],
+            "1 episode - missing samples, longest at 3.90-5.00 s  review",
+        ),
+        (
+            [((3.9, 5.0), 1), ((7.0, 9.0), 1)],
+            "2 episodes - missing samples, longest at 7.00-9.00 s  review",
+        ),
+    ],
+    ids=["one gap", "several gaps", "two findings"],
+)
+def test_a_missing_samples_row_says_when(vision_report, gaps, expected):
+    ids = [e.id for e in vision_report.episodes]
+    report = vision_report.model_copy(
+        update={
+            "findings": [
+                _missing(vision_report, ids[i], longest, n)
+                for i, (longest, n) in enumerate(gaps)
+            ]
+        }
+    )
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert expected in wide
+
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith("missing samples  review")
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        ([15.0], "1 episode - {label}: 15 Hz, declared 30 Hz  review"),
+        ([29.0323], "1 episode - {label}: 29.03 Hz, declared 30 Hz  review"),
+        ([25.0, 50.0, 15.0], "3 episodes - {label}: 50 Hz, declared 30 Hz  review"),
+    ],
+    ids=["one finding", "a fractional rate", "the furthest of three"],
+)
+def test_a_recorded_rate_row_gives_both_rates(csv_report, recorded, expected):
+    """The rates are dropped from a row too narrow for them."""
+
+    label = "recorded rate off the declared one"
+    report = csv_report.model_copy(
+        update={
+            "findings": [
+                _off_rate(csv_report, f"episode-{i}", hz)
+                for i, hz in enumerate(recorded)
+            ]
+        }
+    )
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert expected.format(label=label) in wide
+
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith(f"{label}  review")
+
+
+def test_a_recorded_rate_row_gives_the_rate_the_policy_graded_against(tmp_path):
+    """A policy's own limit wins over the 20 Hz the file declares and records."""
+
+    path = tmp_path / "policy.yaml"
+    path.write_text(
+        """
+extends: default
+metrics:
+  timing.recorded_hz:
+    mode: abs_dev
+    target: nominal_hz
+    target_source: nominal_rate_hz
+    limits: {nominal_hz: 15}
+    thresholds:
+      default: {good: 0.01, bad: 0.03}
+"""
+    )
+
+    report = grade(HDF5_FIXTURE, policy=load_policy(path))
+
+    text = render_terminal(report, width=300)
+    assert "recorded rate off the declared one: 20 Hz, declared 15 Hz" in text
+
+
+def test_the_card_names_the_longest_gap_of_a_graded_recording(tmp_path):
+    """A short early gap doesn't take the place of the long one behind the review."""
+
+    lost = {20, *range(400, 415)}
+    path = tmp_path / "recording.csv"
+    pl.DataFrame(
+        {
+            "time_s": [i / 10 for i in range(600) if i not in lost],
+            "position": [i for i in range(600) if i not in lost],
+        }
+    ).write_csv(path)
+
+    text = render_terminal(grade(path), width=300)
+
+    assert "missing samples, longest at 39.90-41.50 s" in text
+
+
+def test_a_backwards_timestamp_row_says_after_when(vision_report):
+    """The time is dropped from a row too narrow for it, and absent without one."""
+
+    label = "repeated or backwards timestamps"
+    finding = vision_report.findings[0].model_copy(
+        update={
+            "metric_id": "timing.monotonic_violations",
+            "family": "timing",
+            "evidence": {"first_backwards": {"previous_time_s": 3.9}},
+        }
+    )
+    report = vision_report.model_copy(update={"findings": [finding]})
+
+    [wide] = _section(render_terminal(report, width=300), "Findings")
+    assert f"{label} after 3.90 s  review" in wide
+    [narrow] = _section(render_terminal(report, width=len(wide) - 1), "Findings")
+    assert narrow.endswith(f"{label}  review")
+
+    untimed = finding.model_copy(update={"evidence": {}})
+    report = vision_report.model_copy(update={"findings": [untimed]})
+    [row] = _section(render_terminal(report, width=300), "Findings")
+    assert f"{label}  review" in row
 
 
 def test_a_sampled_low_sharpness_finding_points_to_the_full_scan(vision_report):

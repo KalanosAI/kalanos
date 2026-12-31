@@ -198,6 +198,7 @@ def grade_stream(
     fingerprints: dict[StreamKey, PayloadFingerprint] | None = None,
     footage: FootageVariation | None = None,
     simulated: bool = False,
+    nominal_rate_hz: float | None = None,
     width_mismatch: str | None = None,
 ) -> tuple[GradedStream, list[Finding]]:
     """Grade a Stream's own metrics and every channel within it, then roll both up.
@@ -233,6 +234,8 @@ def grade_stream(
         receives its pooled sampled frames, for the camera's visual variation.
     simulated : bool
         Whether the footage is rendered by a simulator.
+    nominal_rate_hz : float or None
+        The sampling rate the dataset declares, if any.
     width_mismatch : str or None
         Why the stream's channels can't be split as declared, or `None`.
 
@@ -269,6 +272,7 @@ def grade_stream(
         reads_payloads=tier != ExecutionTier.METADATA,
         vision=vision or VisionSpec(),
         simulated=simulated,
+        nominal_rate_hz=nominal_rate_hz,
     )
     stream_results = run_stream_metrics(stream_ctx)
     stream_metrics, own_score, stream_findings = score_metrics(
@@ -424,6 +428,7 @@ def grade_episode(
     fingerprints: dict[str, dict[StreamKey, PayloadFingerprint]] | None = None,
     footage: FootageVariation | None = None,
     simulated: bool = False,
+    nominal_rate_hz: float | None = None,
 ) -> tuple[GradedEpisode, list[Finding]]:
     """Grade every stream and channel in one Episode, and roll it up.
 
@@ -453,6 +458,8 @@ def grade_episode(
         for the cameras' visual variation.
     simulated : bool
         Whether the episode's camera footage is rendered by a simulator.
+    nominal_rate_hz : float or None
+        The sampling rate the dataset declares, if any.
 
     Returns
     -------
@@ -495,6 +502,7 @@ def grade_episode(
             fingerprints=stream_prints,
             footage=footage,
             simulated=simulated,
+            nominal_rate_hz=nominal_rate_hz,
             width_mismatch=width_reasons.get(stream.source_field)
             if stream.source_field
             else None,
@@ -954,7 +962,7 @@ def _merge_shared_timelines(
 
     Two findings merge when their metric is in `ONE_FINDING_PER_CLOCK`,
     their streams carry the same clock `domain`, `source_field` and timestamps,
-    and they report the same value with the same evidence.
+    and they report the same value, severity and consequence with the same evidence.
     The first one stays where it was and lists the others under `shared_by`.
 
     Parameters
@@ -995,7 +1003,13 @@ def _merge_shared_timelines(
         if timeline is None:
             kept.append(finding)
             continue
-        key = (timeline, finding.value, to_json(finding.evidence))
+        key = (
+            timeline,
+            finding.value,
+            finding.severity,
+            finding.consequence,
+            to_json(finding.evidence),
+        )
         if key not in shared:
             shared[key] = (len(kept), [])
             kept.append(finding)
@@ -1150,7 +1164,8 @@ class ReportBuilder:
         ----------
         item : AnalysedEpisode
             The canonical episode, the adapter that read it,
-            the policy to grade it against, and whether its footage is simulated.
+            the policy to grade it against, whether its footage is simulated,
+            and the sampling rate its dataset declares.
 
         Raises
         ------
@@ -1177,6 +1192,7 @@ class ReportBuilder:
             fingerprints=self._fingerprints,
             footage=self._footage,
             simulated=item.simulated,
+            nominal_rate_hz=item.nominal_rate_hz,
         )
         self._findings.extend(episode_findings)
         from kalanos.analysis.diagnostics.dataset import stored_cohort_input

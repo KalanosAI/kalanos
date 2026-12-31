@@ -84,7 +84,7 @@ from kalanos.analysis.models.scoring import Finding, Grade, ScoreResult
 
 # Bumped whenever the graded tree's shape changes: two shapes can carry the same
 # field names, so a reader cannot tell them apart by content alone.
-CURRENT_SCHEMA_VERSION = "8.5.0"
+CURRENT_SCHEMA_VERSION = "8.6.0"
 
 # Significant digits a stored near-duplicate distance keeps.
 # The near limit, 0.02, is exact at 4 digits,
@@ -131,6 +131,8 @@ class AnalysedEpisode(BaseModel):
         or a copy with a per-deployment limit `pipeline.run` filled in.
     simulated : bool
         Whether the episode's camera footage is rendered by a simulator.
+    nominal_rate_hz : float or None
+        The sampling rate the dataset declares, if any.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -140,6 +142,7 @@ class AnalysedEpisode(BaseModel):
     adapter_confidence: float
     policy: Policy
     simulated: bool = False
+    nominal_rate_hz: float | None = None
 
 
 class GradedChannel(BaseModel):

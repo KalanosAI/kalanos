@@ -24,7 +24,7 @@ from kalanos.analysis.models.schema import SamplingRegularity
 # How far a gap may sit from the nominal interval and still count as "on
 # the grid" — generous enough to absorb clock jitter and an occasional
 # drop without masking a genuinely unclocked series.
-_TOLERANCE_FRACTION = 0.3
+TOLERANCE_FRACTION = 0.3
 # Share of gaps that must land within tolerance to call the series regular.
 _REGULAR_FRACTION_THRESHOLD = 0.8
 
@@ -80,7 +80,7 @@ def regularity(gaps: list[float]) -> SamplingRegularity:
     SamplingRegularity
         `is_regular=True` with the nominal gap as `expected_dt` when
         at least `_REGULAR_FRACTION_THRESHOLD` of gaps fall within
-        `_TOLERANCE_FRACTION` of the median; otherwise `is_regular=False`
+        `TOLERANCE_FRACTION` of the median; otherwise `is_regular=False`
         with `expected_dt=None`.
         `confidence` is the fraction on the grid either way,
         so a caller can tell a near-miss from an empty series.
@@ -102,12 +102,12 @@ def regularity(gaps: list[float]) -> SamplingRegularity:
         )
 
     # Step 3: measure how many gaps land within tolerance of that nominal interval.
-    tolerance = _TOLERANCE_FRACTION * nominal
+    tolerance = TOLERANCE_FRACTION * nominal
     on_grid = sum(1 for gap in gaps if abs(gap - nominal) <= tolerance)
     fraction_on_grid = on_grid / len(gaps)
     evidence = [
         f"{on_grid}/{len(gaps)} gaps ({fraction_on_grid:.0%}) within "
-        f"{_TOLERANCE_FRACTION:.0%} of the median gap {nominal!r}"
+        f"{TOLERANCE_FRACTION:.0%} of the median gap {nominal!r}"
     ]
 
     # Step 4: regular only if enough gaps cleared the tolerance band.

@@ -56,22 +56,33 @@ From the clock alone. Broken timing invalidates everything computed downstream: 
 
 | Metric | Level | Requires | Unit | Definition | Threshold |
 |---|---|---|---|---|---|
-| `effective_hz` | STREAM | regular sampling + producer capture evidence | Hz | Capture samples per second, from the median gap between timestamps. Median so one long gap cannot move it. | *candidate: within 10% of nominal good, 25% bad*; ungraded where the policy declares no nominal rate |
+| `effective_hz` | STREAM | regular sampling + producer capture evidence | Hz | Capture samples per second, from the median gap between timestamps. Median so one long gap cannot move it. Evidence carries the rate it was graded against as `target`. | *candidate: within 10% of nominal good, 25% bad*; ungraded where the policy declares no nominal rate |
 | `dt_jitter_ms` | STREAM | regular sampling + producer capture evidence | ms | Standard deviation of adjacent capture-time gaps. | *candidate: good < 5 ms at 100 Hz*; one-sided (no bad bound), so it stays report-only |
 | `drop_rate` | STREAM | regular sampling + producer capture evidence | fraction | Missing-sample estimate against the observed cadence; expected count is duration ÷ median gap + 1. | good < 1%, bad > 5% |
-| `monotonic_violations` | STREAM | | count | Adjacent steps whose timestamp is equal to (repeated) or below (backwards) the previous valid one, in source row order. A run of k equal timestamps counts k − 1. A clock that goes backwards means a reordered or merged log; one that repeats usually means a dropped simulation step. Evidence carries the fraction of steps, the repeated and backwards counts, the first offending sample and `sample_indices`, the offending row positions within the episode, at most 100 | good = 0.5, bad = 1: the count is a whole number, so any repeated or backwards step is critical · requests review |
+| `sample_gaps` | STREAM | known units, five samples, a steady or declared rate | of review limit | Missing samples on the recorded timeline, on any clock, as a ratio to the nearest limit for review: 0 without a gap, 1 at a limit. Evidence carries the timestamp field, the observed, missing and expected counts, the first 100 gaps by time with their start, end, length and the times of the missing samples, the worst 10 s window, and up to 5 streams on the same clock that kept recording during the longest gap | *candidate:* any missing sample warns, 1 or more is critical · requests review |
+| `monotonic_violations` | STREAM | | count | Adjacent steps whose timestamp is equal to (repeated) or below (backwards) the previous valid one, in source row order. A run of k equal timestamps counts k − 1. A clock that goes backwards means a reordered or merged log; one that repeats usually means a dropped simulation step. Evidence carries the fraction of steps, the repeated and backwards counts, the first offending sample and `sample_indices`, the offending row positions within the episode, at most 100. When a step goes backwards and the time units are known, `first_backwards` gives its row, the times before and after it, its size, and as `recorder_log_regular` whether the recorder's own log times stayed steady and never stepped back, `null` when there are none apart from the stream's | good = 0.5, bad = 1: the count is a whole number, so any repeated or backwards step is critical · requests review |
 
 **Clock provenance.** `effective_hz`, `dt_jitter_ms` and `drop_rate` require `ClockInfo.origin=capture` and `origin_evidence=producer`. Unknown, inferred, generated, receive, publish, log, presentation and simulation clocks cannot certify acquisition timing. An evenly spaced producer-declared capture clock is measurable; uniformity alone is no longer used to veto it. LeRobot's match to `frame_index / fps` is explicitly inferred generation, including when indices are skipped or reordered; HDF5's adapter-created grid is known generation, and an existing damaged time column is preserved rather than repaired. MCAP uses a complete header time column with unknown origin where one exists, otherwise a distinguishable nonzero publish-time column, otherwise log time, never mixing these fields row by row; a header time column certifies capture time only for `sensor_msgs/Image`, `CompressedImage` and `PointCloud2`, and for a `JointState` topic whose `name` list is the same in every message, non-empty, and without a repeated or blank name, and other header-timed topics keep origin `unknown`, as does a protobuf or JSON topic timed by its messages' own timestamp. A `trajectory_msgs/msg/JointTrajectory` point is timed at its message's chosen time plus its `time_from_start`, and a later message drops the earlier plan's points from its own start. A camera stream backed by LeRobot metadata retains that metadata clock — decoded media PTS are not inspected.
 
 | Recorded-axis metric | Meaning | Decision behavior |
 | --- | --- | --- |
-| `recorded_hz` | Reciprocal median adjacent interval | Report-only by default |
+| `recorded_hz` | Reciprocal of the mean adjacent interval, over those within 30% of the median. Evidence carries the rate it was graded against as `target` | Graded against the declared rate, *candidate:* within 1% good, 3% or more critical · requests review; ungraded where none is declared, not applicable to an HDF5 time column that steps by 1 or would match the declared rate in another unit |
 | `recorded_dt_spread_ms` | Sample standard deviation of recorded intervals | Report-only by default; not sensor jitter |
 | `recorded_drop_estimate` | Estimated holes relative to recorded median cadence | Report-only by default; not verified sensor frame loss |
 
 Recorded cadence requires a regular, strictly increasing axis with known units and no invalid timestamps. Spread needs five valid samples. `monotonic_violations` remains independent of clock origin and regularity. It counts adjacent repeated/backwards steps in source order and includes source row addresses. Null/NaN/Inf values break adjacency; they are never removed and bridged. Native integer ticks are subtracted before conversion to seconds, preserving small intervals at large epochs. These results establish neither cross-stream alignment nor calibration approval. A reordered third-party stream needs a source-row index map before any of these checks can run; without one they abstain.
 
-When several streams of an episode share one timeline (the same clock `domain` and `source_field`, and the same timestamps) and measure the same violations, the report carries one finding for them, on the first such stream, with the others listed in its evidence under `shared_by`.
+`sample_gaps` counts missing samples against the stream's median interval, and requests review at any of these limits, each with a 2% tolerance for rounded timestamps:
+
+- 3 or more samples missing in a row that together cover at least 100 ms;
+- a gap of 1 s or longer;
+- at least 3 samples, and 5% of those expected, missing within any 10 s, or within the whole recording when it is shorter.
+
+A smaller loss is a warning. The limits are candidates: 5% is the bad bound `drop_rate` uses, a convention rather than a measured value. Samples that a stall only delays are not missing: they arrive right after it, less than a quarter of the median interval apart. A slower burst reads as missing samples, since its timestamps are the same as those of a loss followed by a faster rate. On a topic of about 1 Hz, one message half a second late already reaches the 1 s limit. A stream needs a known rate: at least 80% of its intervals within 30% of the median, or a rate the dataset declares that is within 30% of the measured one. With a declared rate, strong timestamp jitter can read as loss. Without a known rate, `sample_gaps` is not applicable, with the reason, and the episode can still pass. It is also not applicable to a `JointTrajectory` topic whose messages hold several points, since those timestamps are when the points are due, or to an HDF5 file whose guessed time unit `recorded_hz` rejects, so samples missing there raise no finding. Without a declared rate, an HDF5 row index is read as milliseconds, so its times are not seconds. The declared rate never replaces the median interval, so a stream recorded steadily at half its declared rate has no gap; `recorded_hz` reports it. `recording_during_longest_gap` is `null` when the stream's clock is not known to be shared with another stream's.
+
+`recorded_hz` compares the recorded rate with the one the dataset declares, on any clock. It averages the intervals close to the median, since the median of timestamps rounded to 1 ms is itself rounded: 33 ms at 30 Hz. A difference above 1% is a warning, and 3% or more requests review. Both bounds are candidates. A mismatch doesn't say whether samples were lost, the device ran slower or the declared rate is wrong. An HDF5 time dataset doesn't name its unit, which is guessed from the size of the steps. The metric is not applicable there when the steps are 1, which can be a row number, or when another unit would match the declared rate to within 3%, unless the rates already agree to within 1%. Without a declared rate, as in every MCAP bag, the metric is ungraded. In a recording without one, evenly spread loss of about 1 sample in 3 to 1 in 5 makes the intervals unsteady and leaves `sample_gaps` not applicable.
+
+When several streams of an episode share one timeline (the same clock `domain` and `source_field`, and the same timestamps) and measure the same violations, gaps or rate with the same severity and consequence, the report carries one finding for them, on the first such stream, with the others listed in its evidence under `shared_by`.
 
 Reports carry `clock_info` and `source_order` for every stream, including metadata-only runs, so the origin, its evidence, the source field, native unit/dtype and any conversions are visible even where nothing was graded. A shared numeric epoch between two streams does not by itself establish clock synchronization.
 
@@ -644,7 +655,9 @@ The working defaults for the graded metrics, gathered in one place for orientati
 | Metric | Applies to | good | bad | Status |
 |---|---|---|---|---|
 | `drop_rate` | default | 1% | 5% | decided |
+| `sample_gaps` | default | 0.001 | 1 | candidate · a ratio to the nearest review limit, so any missing sample warns |
 | `effective_hz` | default (deviation from nominal) | 10% | 25% | candidate |
+| `recorded_hz` | default (deviation from the declared rate) | 1% | 3% | candidate |
 | `dt_jitter_ms` | default | 5 ms | — | candidate · one-sided, so report-only |
 | `monotonic_violations` | default | 0.5 | 1 | decided · the count is a whole number, so any repeated or backwards step is critical |
 | `missing_pct` | default | 0.5% | 5% | candidate |
@@ -764,10 +777,11 @@ The report records, per metric, how many subjects it graded and how many it flag
 |---|---|---|---|
 | timing | `effective_hz` | 5 | true |
 | timing | `drop_rate` | 4 | true |
+| timing | `sample_gaps` | 0 | false |
+| timing | `recorded_hz` | 0 | false |
 | timing | `monotonic_violations` | 4 | false |
 | timing | `dt_jitter_ms` | 3 | false |
 | timing | `recorded_drop_estimate` | 2 | false |
-| timing | `recorded_hz` | 1 | false |
 | timing | `recorded_dt_spread_ms` | 1 | false |
 | integrity | `missing_pct` | 4 | true |
 | integrity | `flatline_pct` | 4 | true |

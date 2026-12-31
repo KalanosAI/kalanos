@@ -361,6 +361,30 @@ _MULTI_ARRAY_MSGDEF = "\n".join(
 # Two publishers on `/tf` taking turns: a->b alone in 4 messages,
 # c->d with e->f in the 3 between them.
 _TWO_PUBLISHERS = [[("a", "b")], [("c", "d"), ("e", "f")]] * 3 + [[("a", "b")]]
+_NUMBER = {"type": "number"}
+_STRING = {"type": "string"}
+_JSON_STAMP = {
+    "type": "object",
+    "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}},
+}
+_JSON_XYZW = {
+    "type": "object",
+    "properties": {"x": _NUMBER, "y": _NUMBER, "z": _NUMBER, "w": _NUMBER},
+}
+_JSON_JOINT = {
+    "type": "object",
+    "properties": {
+        "name": _STRING,
+        "confidence": _NUMBER,
+        "pose": {
+            "type": "object",
+            "properties": {
+                "position": {"type": "array", "items": _NUMBER},
+                "orientation": _JSON_XYZW,
+            },
+        },
+    },
+}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -1106,6 +1130,77 @@ def _typed_metrics(report: Report, taxonomy_type: str) -> dict:
     [episode] = report.episodes
     [stream] = [s for s in episode.streams if s.taxonomy_type == taxonomy_type]
     return stream.metrics
+
+
+def _joint_topic(topic: str, messages: list[tuple[int, int, dict]]) -> tuple:
+    """A JointState topic for `_write_timed_bag`."""
+
+    return (topic, "sensor_msgs/msg/JointState", _JOINT_STATE_MSGDEF, messages)
+
+
+def _twist_topic(topic: str, times_ns: list[int]) -> tuple:
+    """A topic without a header for `_write_timed_bag`, so timed by its log time."""
+
+    messages = [
+        (
+            ns,
+            ns,
+            {
+                "linear": {"x": math.sin(ns / 1e9), "y": 0.0, "z": 0.0},
+                "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+            },
+        )
+        for ns in times_ns
+    ]
+    return (topic, "geometry_msgs/msg/Twist", _TWIST_MSGDEF, messages)
+
+
+def _swing(t: float) -> tuple[float, float]:
+    """Smooth motion for joints `a` and `b`."""
+
+    return math.sin(t), math.cos(t)
+
+
+def _graded_topics(tmp_path, topics: list[tuple]) -> tuple[Report, dict]:
+    """Grade a bag of `topics`; return the report and its streams by topic."""
+
+    _write_timed_bag(tmp_path / "bag" / "ep.mcap", topics)
+    report = grade(tmp_path / "bag")
+    [episode] = report.episodes
+    return report, {stream.source_field: stream for stream in episode.streams}
+
+
+def _verdict(report: Report) -> str:
+    """The eligibility status of a report's one episode."""
+
+    [episode] = report.episodes
+    assert episode.eligibility is not None
+    return episode.eligibility.status.value
+
+
+def _gap_findings(report: Report) -> list:
+    """The report's missing-samples findings."""
+
+    return [f for f in report.findings if f.metric_id == "timing.sample_gaps"]
+
+
+def _object(**properties: object) -> dict:
+    """Write the JSON schema of an object."""
+
+    return {"type": "object", "properties": properties}
+
+
+def _array(items: object) -> dict:
+    """Write the JSON schema of an array."""
+
+    return {"type": "array", "items": items}
+
+
+def _json_streams(path, caplog, messages, schema) -> tuple[dict[str, Stream], list]:
+    """Read one JSON topic `/json` as its streams and warnings."""
+
+    _write_encoded(path, [_json_topic(messages, schema=schema)])
+    return _streams_of(path, caplog)
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -5001,41 +5096,206 @@ def test_an_image_type_without_its_fields_drops_its_topic(
     assert "topic '/odd' could not be decoded" in caplog.text
 
 
-# ░▀▀█░█▀▀░█▀█░█▀█░░░█▀▀░█░░░█▀▀░█▄█░█▀▀░█▀█░▀█▀░█▀▀
-# ░░░█░▀▀█░█░█░█░█░░░█▀▀░█░░░█▀▀░█░█░█▀▀░█░█░░█░░▀▀█
-# ░▀▀░░▀▀▀░▀▀▀░▀░▀░░░▀▀▀░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀░▀░░▀░░▀▀▀
-
-
-_NUMBER = {"type": "number"}
-_STRING = {"type": "string"}
-
-
-def _object(**properties: object) -> dict:
-    """Write the JSON schema of an object."""
-
-    return {"type": "object", "properties": properties}
-
-
-def _array(items: object) -> dict:
-    """Write the JSON schema of an array."""
-
-    return {"type": "array", "items": items}
-
-
-_JSON_STAMP = _object(sec={"type": "integer"}, nsec={"type": "integer"})
-_JSON_XYZW = _object(x=_NUMBER, y=_NUMBER, z=_NUMBER, w=_NUMBER)
-_JSON_JOINT = _object(
-    name=_STRING,
-    confidence=_NUMBER,
-    pose=_object(position=_array(_NUMBER), orientation=_JSON_XYZW),
+@pytest.mark.parametrize(
+    ("n", "share"), [(100, 0.10), (600, 10 / 600)], ids=["10 s", "60 s"]
 )
+def test_missing_state_messages_go_to_review_with_their_times(tmp_path, n, share):
+    """Verify a gap is located, and the topic that kept recording is named."""
+
+    (tmp_path / "bag").mkdir()
+    state = _joint_state_messages(n, 100_000_000, _swing)
+    command = _joint_state_messages(n, 100_000_000, _swing)
+
+    report, _ = _graded_topics(
+        tmp_path,
+        [
+            _joint_topic("/joint_states", state[:40] + state[50:]),
+            _joint_topic("/joint_commands", command),
+        ],
+    )
+
+    [finding] = _gap_findings(report)
+    evidence = finding.evidence
+    assert finding.source_field == "/joint_states"
+    assert finding.consequence == "review"
+    assert _verdict(report) == "review"
+    assert evidence["timestamp_field"] == "header.stamp"
+    assert evidence["missing_samples"] == 10
+    assert evidence["missing_share"] == pytest.approx(share)
+    [gap] = evidence["gaps"]
+    assert gap["gap_s"] == pytest.approx(1.1)
+    assert gap["missing_from_s"] == pytest.approx(4.0)
+    assert gap["missing_to_s"] == pytest.approx(4.9)
+    assert evidence["recording_during_longest_gap"] == ["/joint_commands"]
 
 
-def _json_streams(path, caplog, messages, schema) -> tuple[dict[str, Stream], list]:
-    """Read one JSON topic `/json` as its streams and warnings."""
+@pytest.mark.parametrize("command_hz", [10, 20])
+def test_a_bag_without_missing_messages_raises_no_gap(tmp_path, command_hz):
+    (tmp_path / "bag").mkdir()
 
-    _write_encoded(path, [_json_topic(messages, schema=schema)])
-    return _streams_of(path, caplog)
+    report, streams = _graded_topics(
+        tmp_path,
+        [
+            _joint_topic(
+                "/joint_states", _joint_state_messages(100, 100_000_000, _swing)
+            ),
+            _joint_topic(
+                "/joint_commands",
+                _joint_state_messages(
+                    10 * command_hz, 1_000_000_000 // command_hz, _swing
+                ),
+            ),
+        ],
+    )
+
+    assert _gap_findings(report) == []
+    assert all(s.metrics["sample_gaps"].value == 0 for s in streams.values())
+
+
+def test_a_bag_declares_no_rate_to_compare_the_recorded_one_with(tmp_path):
+    (tmp_path / "bag").mkdir()
+
+    report, streams = _graded_topics(
+        tmp_path,
+        [
+            _joint_topic(
+                "/joint_states", _joint_state_messages(100, 100_000_000, _swing)
+            )
+        ],
+    )
+
+    result = streams["/joint_states"].metrics["recorded_hz"]
+    assert result.value == pytest.approx(10)
+    assert result.status is MetricStatus.REPORT_ONLY
+    assert "target" not in result.evidence
+    assert [f for f in report.findings if f.metric_id == "timing.recorded_hz"] == []
+    assert _verdict(report) == "pass"
+
+
+def test_a_log_timed_topic_is_checked_for_missing_messages(tmp_path):
+    (tmp_path / "bag").mkdir()
+    times = [2_000_000_000 + i * 100_000_000 for i in range(100)]
+
+    report, streams = _graded_topics(tmp_path, [_twist_topic("/cmd_vel", times)])
+
+    result = streams["/cmd_vel"].metrics["sample_gaps"]
+    assert result.value == 0
+    assert result.evidence["timestamp_field"] == "log_time"
+    assert _gap_findings(report) == []
+
+
+def test_the_time_between_two_plans_is_not_missing_samples(tmp_path):
+    """Verify planned waypoints are not read as samples, whose pauses would be gaps."""
+
+    (tmp_path / "bag").mkdir()
+    plan = [_point(i * 100_000_000, _swing(i / 10)) for i in range(30)]
+    _write_trajectory_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [(start * 1_000_000_000, _trajectory(plan)) for start in (2, 10, 18)],
+    )
+
+    report = grade(tmp_path / "bag")
+
+    [episode] = report.episodes
+    [stream] = episode.streams
+    result = stream.metrics["sample_gaps"]
+    assert result.status is MetricStatus.NOT_APPLICABLE
+    assert "planned" in result.evidence["reason"]
+    assert _gap_findings(report) == []
+
+
+def test_commands_of_one_point_each_are_checked_for_missing_messages(tmp_path):
+    (tmp_path / "bag").mkdir()
+    _write_trajectory_bag(
+        tmp_path / "bag" / "ep.mcap",
+        [
+            (2_000_000_000 + i * 100_000_000, _trajectory([_point(0, _swing(i / 10))]))
+            for i in range(100)
+            if not 40 <= i < 50
+        ],
+    )
+
+    [finding] = _gap_findings(grade(tmp_path / "bag"))
+
+    assert finding.evidence["missing_samples"] == 10
+
+
+def test_a_topic_without_a_steady_rate_leaves_the_verdict_alone(tmp_path):
+    """Verify an event-driven topic is not applicable, and its episode unaffected."""
+
+    steady = _twist_topic("/cmd_vel", [2_000_000_000 + i * 10**8 for i in range(100)])
+    uneven = _twist_topic(
+        "/events", [2_000_000_000 + i * i * 1_000_000 for i in range(100)]
+    )
+    for name in ("with", "without"):
+        (tmp_path / name / "bag").mkdir(parents=True)
+
+    mixed, streams = _graded_topics(tmp_path / "with", [steady, uneven])
+    alone, _ = _graded_topics(tmp_path / "without", [steady])
+
+    result = streams["/events"].metrics["sample_gaps"]
+    assert result.status is MetricStatus.NOT_APPLICABLE
+    assert "no steady sampling rate" in result.evidence["reason"]
+    assert _verdict(mixed) == _verdict(alone) == "pass"
+
+
+@pytest.mark.parametrize("steady", [True, False], ids=["steady log", "uneven log"])
+def test_a_backwards_header_stamp_says_when_and_if_the_log_kept_time(tmp_path, steady):
+    """Verify the step's times are given, with the state of the recorder's log times."""
+
+    (tmp_path / "bag").mkdir()
+    messages = _joint_state_messages(100, 100_000_000, _swing)
+    log_time, publish_time, message = messages[40]
+    stamp = _stamp(log_time - 400_000_000)
+    messages[40] = (
+        log_time,
+        publish_time,
+        {**message, "header": {**message["header"], "stamp": stamp}},
+    )
+    if not steady:
+        messages = [
+            (2_000_000_000 + i * i * 1_000_000, publish, message)
+            for i, (_, publish, message) in enumerate(messages)
+        ]
+
+    report, streams = _graded_topics(
+        tmp_path, [_joint_topic("/joint_states", messages)]
+    )
+
+    # Position, velocity and effort share one finding when the log clock is known.
+    finding = next(
+        f for f in report.findings if f.metric_id == "timing.monotonic_violations"
+    )
+    assert finding.source_field == "/joint_states"
+    step = finding.evidence["first_backwards"]
+    assert step["row"] == 40
+    assert step["previous_time_s"] == pytest.approx(3.9)
+    assert step["time_s"] == pytest.approx(3.6)
+    assert step["step_s"] == pytest.approx(-0.3)
+    assert step["recorder_log_regular"] is steady
+    assert streams["/joint_states"].clock_info.recorder_regular is steady
+
+
+def test_a_log_timed_topic_has_no_separate_recorder_clock(tmp_path):
+    (tmp_path / "bag").mkdir()
+    times = [2_000_000_000 + i * 100_000_000 for i in range(20)]
+    times[10] -= 400_000_000
+
+    _, streams = _graded_topics(tmp_path, [_twist_topic("/cmd_vel", times)])
+
+    stream = streams["/cmd_vel"]
+    assert stream.clock_info.recorder_regular is None
+    step = stream.metrics["monotonic_violations"].evidence["first_backwards"]
+    assert step["recorder_log_regular"] is None
+
+
+def test_a_recorder_log_that_steps_back_is_not_regular():
+    logs = [i * 100 for i in range(100)]
+
+    assert mcap_adapter._recorder_regular(False, logs) is True
+    assert mcap_adapter._recorder_regular(False, [*logs, 50]) is False
+    assert mcap_adapter._recorder_regular(True, logs) is None
+    assert mcap_adapter._recorder_regular(False, [0]) is None
 
 
 def test_json_elements_with_names_become_channels(tmp_path, caplog):
