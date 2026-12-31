@@ -361,6 +361,30 @@ _MULTI_ARRAY_MSGDEF = "\n".join(
 # Two publishers on `/tf` taking turns: a->b alone in 4 messages,
 # c->d with e->f in the 3 between them.
 _TWO_PUBLISHERS = [[("a", "b")], [("c", "d"), ("e", "f")]] * 3 + [[("a", "b")]]
+_NUMBER = {"type": "number"}
+_STRING = {"type": "string"}
+_JSON_STAMP = {
+    "type": "object",
+    "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}},
+}
+_JSON_XYZW = {
+    "type": "object",
+    "properties": {"x": _NUMBER, "y": _NUMBER, "z": _NUMBER, "w": _NUMBER},
+}
+_JSON_JOINT = {
+    "type": "object",
+    "properties": {
+        "name": _STRING,
+        "confidence": _NUMBER,
+        "pose": {
+            "type": "object",
+            "properties": {
+                "position": {"type": "array", "items": _NUMBER},
+                "orientation": _JSON_XYZW,
+            },
+        },
+    },
+}
 
 
 # ░█▄█░█▀▀░▀█▀░█░█░█▀█░█▀▄░█▀▀
@@ -1158,6 +1182,25 @@ def _gap_findings(report: Report) -> list:
     """The report's missing-samples findings."""
 
     return [f for f in report.findings if f.metric_id == "timing.sample_gaps"]
+
+
+def _object(**properties: object) -> dict:
+    """Write the JSON schema of an object."""
+
+    return {"type": "object", "properties": properties}
+
+
+def _array(items: object) -> dict:
+    """Write the JSON schema of an array."""
+
+    return {"type": "array", "items": items}
+
+
+def _json_streams(path, caplog, messages, schema) -> tuple[dict[str, Stream], list]:
+    """Read one JSON topic `/json` as its streams and warnings."""
+
+    _write_encoded(path, [_json_topic(messages, schema=schema)])
+    return _streams_of(path, caplog)
 
 
 # ░▀█▀░█▀▀░█▀▀░▀█▀░█▀▀
@@ -5233,43 +5276,6 @@ def test_a_recorder_log_that_steps_back_is_not_regular():
     assert mcap_adapter._recorder_regular(False, [*logs, 50]) is False
     assert mcap_adapter._recorder_regular(True, logs) is None
     assert mcap_adapter._recorder_regular(False, [0]) is None
-
-
-# ░▀▀█░█▀▀░█▀█░█▀█░░░█▀▀░█░░░█▀▀░█▄█░█▀▀░█▀█░▀█▀░█▀▀
-# ░░░█░▀▀█░█░█░█░█░░░█▀▀░█░░░█▀▀░█░█░█▀▀░█░█░░█░░▀▀█
-# ░▀▀░░▀▀▀░▀▀▀░▀░▀░░░▀▀▀░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀░▀░░▀░░▀▀▀
-
-
-_NUMBER = {"type": "number"}
-_STRING = {"type": "string"}
-
-
-def _object(**properties: object) -> dict:
-    """Write the JSON schema of an object."""
-
-    return {"type": "object", "properties": properties}
-
-
-def _array(items: object) -> dict:
-    """Write the JSON schema of an array."""
-
-    return {"type": "array", "items": items}
-
-
-_JSON_STAMP = _object(sec={"type": "integer"}, nsec={"type": "integer"})
-_JSON_XYZW = _object(x=_NUMBER, y=_NUMBER, z=_NUMBER, w=_NUMBER)
-_JSON_JOINT = _object(
-    name=_STRING,
-    confidence=_NUMBER,
-    pose=_object(position=_array(_NUMBER), orientation=_JSON_XYZW),
-)
-
-
-def _json_streams(path, caplog, messages, schema) -> tuple[dict[str, Stream], list]:
-    """Read one JSON topic `/json` as its streams and warnings."""
-
-    _write_encoded(path, [_json_topic(messages, schema=schema)])
-    return _streams_of(path, caplog)
 
 
 def test_json_elements_with_names_become_channels(tmp_path, caplog):
