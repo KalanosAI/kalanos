@@ -23,6 +23,7 @@ Before 1.0, a minor version can break the report schema or the CLI.
 ### Fixed
 
 - An HDF5 rate attribute that is NaN, infinite, zero or negative is now skipped, and the next declared rate is read.
+- A CSV, JSON or JSONL recording with a true/false column, such as `gripper_closed`, and no id column is no longer split in two by that column. Each half then had a gap wherever the other half's rows were, so a clean recording went to review for missing samples.
 
 ## [0.12.0] - 2026-12-29
 

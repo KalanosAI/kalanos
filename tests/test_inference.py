@@ -185,6 +185,19 @@ def test_a_list_column_is_not_an_entity_key_candidate():
     assert key.column == "id"
 
 
+def test_a_boolean_column_is_not_an_entity_key_candidate():
+    """Verify a flag that repeats on every row never splits a recording in two."""
+
+    frame = pl.DataFrame(
+        {
+            "t": [row * 0.02 for row in range(100)],
+            "gripper_closed": [30 <= row < 70 for row in range(100)],
+        }
+    )
+
+    assert entity_key(frame) is None
+
+
 def test_entity_key_scoring_carries_evidence_and_confidence():
     """Verify the entity-key sniffer returns evidence, not only an answer."""
 

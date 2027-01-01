@@ -240,6 +240,19 @@ def test_a_keyless_source_yields_one_single_group_with_no_instance(tmp_path):
         assert stream.attribution is Attribution.SINGLE
 
 
+def test_a_boolean_column_leaves_the_recording_whole(tmp_path):
+    """Verify a true/false flag isn't read as two instances, each with a gap."""
+
+    rows = "".join(f"{row * 10},{row}.5,{30 <= row < 70}\n" for row in range(100))
+    path = _csv(tmp_path, "flagged.csv", f"t_ms,x,gripper_closed\n{rows}")
+
+    [stream] = next(CsvAdapter().episodes(path)).streams
+
+    assert stream.attribution is Attribution.SINGLE
+    assert stream.instance is None
+    assert stream.timestamps.len() == 100
+
+
 def test_an_unknown_time_unit_leaves_the_time_column_unconverted(tmp_path):
     """Verify no conversion happens when inference cannot resolve a unit."""
 
